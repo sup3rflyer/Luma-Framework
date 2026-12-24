@@ -20,13 +20,14 @@
 //  1. Sprint (hold Shift / Right Trigger, tap L3 toggle, or Always Sprint):
 //     Hook at FMBrainUser::ComputeMove+0x7B (BLUE_REFLECTION.exe+0x0089AC6B) smoothly scales max_step ([rsp+0x28]),
 //     automatically scaling BOTH Real World and Common (Reflector) run speed & run animation rate with zero foot sliding.
+//     Up to 4x. The step per frame is limited, see GetSprintStep().
 //  2. Hinako True 360-Degree Analog Movement:
 //     At the same hook (0x0089AC6B), replaces Koei Tecmo's aggressive axial cross-deadzone (0x00C5B3F0 + 0x00C595C0)
 //     with a smooth circular radial deadzone from full 16-bit XInput (or raw DirectInput) analog stick values.
-//  3. Cutscene Autoplay (toggleable in ImGui or F7 hotkey):
-//     Hook at B3Balloon update (BLUE_REFLECTION.exe+0x00311A05) waits until typing finishes (state 4/5) AND any active
-//     voice clip finishes, waits configurable autoplay_delay_sec, and silently triggers native auto-advance (no click SFX).
-//     Never advances dialogue choice screens (BalloonSelectMode).
+//  3. Cutscene Autoplay (RB in dialogue, F7, or the settings):
+//     Hook at B3Balloon's input handling (BLUE_REFLECTION.exe+0x00311A05). Voiced lines move on a short beat after the voice really ended, the others after
+//     a reading time that depends on the text, see AutoplayPacer. Uses the game's own silent auto-advance (no click SFX).
+//     Choices belong to another class (BalloonSelectMode) that never runs this code, so they are never answered.
 //  4. Skip FMV (always allow skipping any FMV with Esc / Space / Start / B):
 //     Hooks at Movie::Update (BLUE_REFLECTION.exe+0x00748DF0 & +0x00748DFD) force m_bSkippable = 1 and accept standard skip inputs.
 //  5. Battle Speed (off by default, F6): scales the engine's own frame time controller during battles only.
@@ -37,11 +38,12 @@ namespace QoLTools
 {
    inline bool sprint_enabled = true;
    inline bool always_sprint = false;
-   inline float sprint_multiplier = 1.45f;      // 1.10x .. 2.00x (animation rate scales proportionally!)
+   inline float sprint_multiplier = 1.45f;      // 1x .. 4x (animation rate scales proportionally!)
    inline bool smooth_360_movement = true;      // Replaces axial cross-deadzone with smooth circular 360-degree analog control
    inline bool cutscene_autoplay = false;       // Toggleable via ImGui, RB (during cutscenes/dialogue), or F7 hotkey
-   inline float autoplay_delay_sec = 1.2f;      // Pause after voiced line finishes (also scales non-voiced reading time)
-   inline bool autoplay_indicator = true;       // Draws subtle Blue Reflection autoplay arrow indicator during dialogue/cutscenes
+   inline float autoplay_delay_sec = 1.0f;      // Pace: scales the pause after a voice (0.88 s at 1) and the reading time of unvoiced lines
+   inline bool autoplay_indicator = true;       // Draws the autoplay badge during dialogue/cutscenes
+   inline int autoplay_button_family = 1;       // Button name on the badge: 1 = RB, 2 = R1, 3 = R (as ControllerPrompts::GetActiveFamily())
    inline bool skip_fmv = true;                 // Unlocks skipping on all FMVs (Esc / Space / Start / B)
 
    inline bool battle_speed_enabled = false;    // Toggleable via ImGui or F6
@@ -52,11 +54,12 @@ namespace QoLTools
    inline bool mute_in_background = true;       // Mutes the game while another application has focus
    inline bool suppress_hotkeys = false;        // Set while native Settings menu is open so F6/F7/RB don't collide
 
-   // Snapshot of live Cutscene Autoplay state for the built-in OSD arrow or an external GUI skin
+   // Snapshot of live Cutscene Autoplay state for the built-in badge or an external GUI skin
    struct AutoplayHudState
    {
       bool enabled = false;             // Cutscene autoplay currently ON
       bool in_dialogue = false;         // Active dialogue balloon or cutscene
+      bool line_active = false;         // A line is on screen (not just a cutscene, or a choice)
       bool visible = false;             // Indicator should be drawn right now (also briefly true on toggle off)
       bool voice_playing = false;       // Waiting for spoken voice clip to finish
       bool waiting_to_advance = false;  // Counting down delay after typing + voice finish
@@ -91,8 +94,12 @@ namespace QoLTools
    inline std::atomic<int32_t> live_battle_speed_pct = 100;  // What the engine's speed controller currently holds
    inline std::atomic<bool> live_draw_distance_extended = false;
    inline std::atomic<bool> live_background_muted = false;   // We are currently muting the game
+#if DEVELOPMENT // Both belong to event_launcher.h
+   inline std::atomic<bool> external_speed_override = false; // Somebody else owns the speed of the game, so UpdateBattleSpeed doesn't write it
+   inline std::atomic<bool> dev_instant_dialogue = false;    // Every line moves on as soon as the game lets it
+#endif
 
-   using FnIsVoicePlaying = uint8_t(__fastcall*)(void*);
+   using FnIsVoicePlaying = uint8_t(__fastcall*)(int32_t);
 
    struct ActiveCallGuard
    {
@@ -104,6 +111,226 @@ namespace QoLTools
    // Distances in cm, in the order the stage file names them: chara, obj1, obj2, obj3, eff. "objLandmark" (+0x158, 2000 m) is left alone.
    constexpr uintptr_t kDrawDistanceOffsets[5] = { 0x148u, 0x14Cu, 0x150u, 0x154u, 0x15Cu };
 
+   inline float ClampSetting(float value, float low, float high, float fallback)
+   {
+      return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+   }
+
+   // Sprint. The character controller (0x00AEB9D0) sweeps the move against the stage, so walls hold at any speed, but it seems to gather small separate
+   // colliders (doors, props) around the start position only. Vanilla never steps further than 32.5 cm (650 cm/s with the engine's longest 50 ms frame),
+   // so sprinting stops growing at 45 cm per frame: 4x is complete from 60 fps in the school (26.7 cm) and in The Common (43.3 cm), and is reduced below that.
+   constexpr float kMinSprint = 1.f;
+   constexpr float kMaxSprint = 4.f;
+   constexpr float kMaxSprintStepCm = 45.f;
+   inline float GetSprintStep(float vanilla_step, float scale)
+   {
+      if (!std::isfinite(vanilla_step) || vanilla_step <= 0.f || vanilla_step >= 5000.f) return vanilla_step;
+      const float step = vanilla_step * ClampSetting(scale, kMinSprint, kMaxSprint, 1.f);
+      return (std::min)(step, (std::max)(vanilla_step, kMaxSprintStepCm));
+   }
+
+   // Reading weight of a UTF-8 dialogue line: 1 per letter or space, 2.2 per kana, kanji or hangul, 1.5 per button icon. <CR>, <CLxx>... count as nothing.
+   inline float CountReadingChars(const char* text, size_t length)
+   {
+      float count = 0.f;
+      for (size_t i = 0; i < length;)
+      {
+         const uint8_t c = uint8_t(text[i]);
+         if (c == '<')
+         {
+            size_t end = i + 1;
+            while (end < length && end - i <= 8 && ((text[end] >= 'A' && text[end] <= 'Z') || (text[end] >= '0' && text[end] <= '9'))) end++;
+            if (end < length && end > i + 1 && text[end] == '>')
+            {
+               if (text[i + 1] == 'I' && text[i + 2] == 'M') count += 1.5f;
+               i = end + 1;
+               continue;
+            }
+         }
+         if (c < 0x20)
+         {
+            i++;
+            continue;
+         }
+         const size_t bytes = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+         uint32_t code = bytes == 1 ? c : c & (0x7Fu >> bytes);
+         size_t used = 1;
+         while (used < bytes && i + used < length && (uint8_t(text[i + used]) & 0xC0) == 0x80) code = (code << 6) | (uint8_t(text[i + used++]) & 0x3Fu);
+         i += used;
+         const bool wide = used == bytes && ((code >= 0x3041 && code <= 0x30FF) || (code >= 0x3400 && code <= 0x9FFF) || (code >= 0xAC00 && code <= 0xD7A3) ||
+                                             (code >= 0xF900 && code <= 0xFAFF) || (code >= 0x20000 && code <= 0x3FFFF));
+         count += wide ? 2.2f : 1.f;
+      }
+      return count;
+   }
+
+   // Decides when autoplay moves on. Knows nothing about the game's memory, so it can be tested on its own
+   struct AutoplayPacer
+   {
+      enum class Phase : int { Idle, Text, Voice, Countdown };
+
+      struct Input
+      {
+         uintptr_t balloon = 0;
+         int32_t line = -1;
+         int32_t state = 0;          // B3Balloon+0x710: 1 opening, 2 and 3 line starting, 4 ready, 5 ready (last line), 6 closing
+         bool can_advance = false;
+         bool held = false;          // Paused by the game, or a menu is open
+         bool advancing = false;     // Something else already moves on: manual confirm, an advance on its way, or fast skip
+         bool has_voice = false;     // The line has a voice clip
+         bool voice_playing = false; // That clip is audible right now
+         bool other_voice = false;   // A voice that doesn't belong to the line (event script)
+         float reading_chars = 0.f;
+         float dt = 0.f;
+         float pace = 1.f;           // "autoplay_delay_sec"
+         bool enabled = false;
+      };
+
+      static constexpr float kVoiceBeat = 0.88f;       // From the end of the voice to the next line
+      static constexpr float kVoiceDebounce = 0.15f;   // Silence shorter than this isn't the end of the voice
+      static constexpr float kVoiceStartWait = 1.5f;   // A clip that didn't start by then is missing: the line is paced as unvoiced
+      static constexpr float kOtherVoiceLimit = 20.f;
+      static constexpr float kVoicedReading = 0.6f;    // Part of the reading time that also applies to voiced lines (short clip, long text)
+      static constexpr float kAdvanceLatch = 1.f;      // The game takes a frame or two to react to an advance. Never ask twice for the same line
+
+      uintptr_t balloon = 0;
+      int32_t line = -1;
+      int32_t state = 0;
+      bool voice_heard = false;
+      float line_sec = 0.f;
+      float ready_sec = 0.f;
+      float quiet_sec = 0.f;
+      float other_voice_sec = 0.f;
+      float latch_sec = 0.f;
+      float countdown_sec = 0.f;
+      Phase phase = Phase::Idle;
+      float progress = 0.f;
+
+      static float GetReadingTime(float chars, float pace) { return std::clamp(1.35f + chars * 0.055f, 2.f, 9.5f) * pace; }
+
+      bool IsNewLine(uintptr_t new_balloon, int32_t new_line, int32_t new_state) const
+      {
+         return new_balloon != balloon || new_line != line || (new_state < 4 && state >= 4);
+      }
+
+      void Stop(Phase new_phase)
+      {
+         phase = new_phase;
+         progress = quiet_sec = countdown_sec = 0.f;
+      }
+
+      // Call once per game frame. True = move on now
+      bool Step(const Input& in)
+      {
+         if (IsNewLine(in.balloon, in.line, in.state))
+         {
+            *this = {};
+            balloon = in.balloon;
+            line = in.line;
+         }
+         state = in.state;
+         const float dt = std::clamp(in.dt, 0.f, 0.1f);
+         line_sec += dt;
+
+         if (in.advancing)
+         {
+            latch_sec = kAdvanceLatch;
+            Stop(Phase::Idle);
+            return false;
+         }
+         if (latch_sec > 0.f)
+         {
+            latch_sec -= dt;
+            Stop(Phase::Idle);
+            return false;
+         }
+
+         const bool own_voice = in.has_voice && in.voice_playing;
+         voice_heard |= own_voice;
+         const bool voice_pending = in.has_voice && !voice_heard && line_sec < kVoiceStartWait;
+         const bool other_voice = !in.has_voice && in.other_voice && other_voice_sec < kOtherVoiceLimit;
+         if (other_voice) other_voice_sec += dt;
+
+         if ((in.state != 4 && in.state != 5) || !in.can_advance || in.held)
+         {
+            Stop(own_voice || other_voice ? Phase::Voice : Phase::Text);
+            return false;
+         }
+         ready_sec += dt;
+         if (own_voice || voice_pending || other_voice)
+         {
+            Stop(Phase::Voice);
+            return false;
+         }
+         if (!in.enabled)
+         {
+            Stop(Phase::Idle);
+            return false;
+         }
+
+         quiet_sec += dt;
+         const float pace = ClampSetting(in.pace, 0.2f, 5.f, 1.f);
+         const float reading = GetReadingTime(in.reading_chars, pace) * (voice_heard ? kVoicedReading : 1.f);
+         const float beat = (std::max)(kVoiceBeat * pace, kVoiceDebounce + 0.1f);
+         const float remaining = (std::max)(beat - quiet_sec, reading - ready_sec);
+         countdown_sec = (std::max)(countdown_sec, remaining + dt);
+         if (remaining <= 0.f)
+         {
+            latch_sec = kAdvanceLatch;
+            Stop(Phase::Idle);
+            return true;
+         }
+         const bool debounce = (voice_heard || other_voice_sec > 0.f) && quiet_sec < kVoiceDebounce;
+         phase = debounce ? Phase::Voice : Phase::Countdown;
+         progress = debounce ? 0.f : std::clamp(1.f - remaining / countdown_sec, 0.f, 1.f);
+         return false;
+      }
+   };
+
+   // The game has its own "Text Auto-Advance" setting, and while it is on, RB also flips the game's flag. This keeps the flag and our toggle the same,
+   // whichever of the two sees the button first, and also follows pads and keys that only the game can read.
+   struct AutoplayNativeSync
+   {
+      static constexpr float kHoldTime = 0.3f;
+
+      bool started = false;
+      bool agreed = false;
+      float push_sec = 0.f;
+      float differs_sec = 0.f;
+
+      // Returns true when "ours" was changed. Every dialogue starts with the flag from the save file, which isn't somebody pressing a button
+      bool Step(bool& ours, bool& native, bool dialogue_starts, float dt)
+      {
+         if (!started)
+         {
+            started = true;
+            agreed = ours || native;
+            const bool changed = ours != agreed;
+            ours = native = agreed;
+            return changed;
+         }
+         if (ours != agreed || dialogue_starts) // We were toggled: insist for a moment, as the game may still react to the same button
+         {
+            agreed = ours;
+            push_sec = kHoldTime;
+         }
+         if (push_sec > 0.f)
+         {
+            push_sec -= dt;
+            differs_sec = 0.f;
+            native = agreed;
+         }
+         else if (native == agreed) differs_sec = 0.f;
+         else if ((differs_sec += dt) >= kHoldTime) // Only the game was toggled
+         {
+            differs_sec = 0.f;
+            ours = agreed = native;
+            return true;
+         }
+         return false;
+      }
+   };
+
    struct State
    {
       safetyhook::MidHook move_hook;
@@ -114,7 +341,9 @@ namespace QoLTools
       bool logo_install_done = false;
       uint32_t logo_install_tries = 0;
       uintptr_t exe_base = 0;
-      FnIsVoicePlaying fn_is_voice_playing = nullptr;
+      FnIsVoicePlaying fn_is_voice_playing = nullptr;      // By voice handle
+      FnIsVoicePlaying fn_is_voice_slot_playing = nullptr; // By slot. 0 is used by dialogue and by event scripts
+      const int32_t* auto_setting = nullptr;               // The game's "Text Auto-Advance" setting, 1 = on
 
       // Sprint & hotkey state (updated on Present, read in hooks)
       std::atomic<bool> want_sprint = false;
@@ -130,12 +359,11 @@ namespace QoLTools
       std::chrono::steady_clock::time_point last_move_tick = std::chrono::steady_clock::now();
 
       // Cutscene autoplay state (game thread only inside B3Balloon hook)
-      const void* last_balloon = nullptr;
-      int32_t last_line_idx = -1;
-      int32_t last_state = -1;
-      bool line_had_voice = false;
-      float line_typing_sec = 0.f;
-      float line_wait_sec = 0.f;
+      AutoplayPacer pacer;
+      AutoplayNativeSync native_sync;
+      int32_t line_voice = -1;
+      bool line_has_voice = false;
+      float line_chars = 0.f;
       std::chrono::steady_clock::time_point last_balloon_tick = std::chrono::steady_clock::now();
 
       // Atomic HUD bridge (written by B3Balloon hook & OnPresent, read by OSD overlay & DevIPC)
@@ -143,8 +371,12 @@ namespace QoLTools
       std::atomic<bool> hud_waiting = false;
       std::atomic<float> hud_progress = 0.f;
       std::atomic<uint64_t> last_toggle_ms = 0;
-      std::atomic<bool> last_toggle_value = false;
       std::chrono::steady_clock::time_point start_tp = std::chrono::steady_clock::now();
+
+      // Badge (Present thread only)
+      float hud_opacity = 0.f;
+      float hud_shown_progress = 0.f;
+      float hud_draw_time = 0.f;
 
       // Battle speed (Present thread only)
       bool we_modified_battle_speed = false;
@@ -274,20 +506,50 @@ namespace QoLTools
 
       const bool want = sprint_enabled && !CameraTools::free_cam && !CameraTools::in_cutscene_last.load(std::memory_order_relaxed) &&
                         is_moving && (s.want_sprint.load(std::memory_order_relaxed) || force_sprint_test.load(std::memory_order_relaxed));
-      const float target_scale = want ? std::clamp(sprint_multiplier, 1.0f, 2.2f) : 1.0f;
+      const float target_scale = want ? ClampSetting(sprint_multiplier, kMinSprint, kMaxSprint, 1.45f) : 1.0f;
       const float damp = 1.f - std::exp(-10.f * dt);
       s.cur_sprint_scale += (target_scale - s.cur_sprint_scale) * damp;
       if (std::fabs(s.cur_sprint_scale - 1.f) < 1e-3f && !want) s.cur_sprint_scale = 1.f;
 
-      if (std::isfinite(*max_step) && *max_step > 0.f && *max_step < 5000.f)
-         *max_step *= s.cur_sprint_scale;
+      const float vanilla_step = *max_step;
+      *max_step = GetSprintStep(vanilla_step, s.cur_sprint_scale);
+      const float applied_scale = vanilla_step > 0.f ? *max_step / vanilla_step : s.cur_sprint_scale;
 
       live_sprinting.store(want, std::memory_order_relaxed);
-      live_sprint_scale.store(s.cur_sprint_scale, std::memory_order_relaxed);
+      live_sprint_scale.store(std::isfinite(applied_scale) ? applied_scale : 1.f, std::memory_order_relaxed);
    }
 
-   // Runs inside B3Balloon update (0x00311A05) right before native m_bAutoMode check:
+   inline void StopAutoplayHud(State& s)
+   {
+      s.hud_voice_playing.store(false, std::memory_order_relaxed);
+      s.hud_waiting.store(false, std::memory_order_relaxed);
+      s.hud_progress.store(0.f, std::memory_order_relaxed);
+   }
+
+   // The line on screen: [balloon+0x6F0] = vector of 0x50 byte entries, entry+0x1C = voice index (-1 = none), entry+0x28 = std::string (inline below 16 bytes)
+   inline bool ReadBalloonLine(uintptr_t balloon, int32_t line, bool& has_voice, float& reading_chars)
+   {
+      const uintptr_t vec = *reinterpret_cast<const uintptr_t*>(balloon + 0x6F0u);
+      if (line < 0 || !IsAddressReadable(vec, 0x10)) return false;
+      const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(vec);
+      const uintptr_t end = *reinterpret_cast<const uintptr_t*>(vec + 8u);
+      const uintptr_t entry = begin + uintptr_t(line) * 0x50u;
+      if (end <= begin || entry + 0x50u > end || !IsAddressReadable(entry, 0x50)) return false;
+      has_voice = *reinterpret_cast<const int32_t*>(balloon + 0x724u) != -1 && *reinterpret_cast<const int32_t*>(entry + 0x1Cu) != -1;
+      const size_t size = *reinterpret_cast<const size_t*>(entry + 0x38u);
+      const size_t capacity = *reinterpret_cast<const size_t*>(entry + 0x40u);
+      if (size > capacity || size > 4096u) return false;
+      const uintptr_t text = capacity < 16u ? entry + 0x28u : *reinterpret_cast<const uintptr_t*>(entry + 0x28u);
+      if (size != 0 && !IsAddressReadable(text, size)) return false;
+      reading_chars = CountReadingChars(reinterpret_cast<const char*>(text), size);
+      return true;
+   }
+
+   // Runs once per frame inside B3Balloon's input handling (0x00311A05), right before the game's own auto-advance check:
    //  [rsp+0x50] = B3Balloon*, [rsp+0x20] = uint8 confirm_advance, [rsp+0x21] = uint8 is_auto_advance (suppresses click SFX!)
+   // B3Balloon: +0x710 state, +0x714 line, +0x720 voice handle (-1 once it ended), +0x724 voice base of the message (-1 = unvoiced),
+   //  +0x730 can advance, +0x731 advance on its way, +0x733 paused, +0x737 fast skip, +0x739 game's auto flag, +0x73B voice playing, +0x740 game's countdown.
+   // The whole line is shown at once (there is no typewriter), and state 4/5 means that it is on screen and waits for a button.
    inline void OnBalloonAutoplayHook(safetyhook::Context& ctx)
    {
       const ActiveCallGuard guard;
@@ -296,106 +558,83 @@ namespace QoLTools
       if (ctx.rsp < 0x10000u) return;
 
       const auto now = std::chrono::steady_clock::now();
-      const float dt = std::clamp(std::chrono::duration<float>(now - s.last_balloon_tick).count(), 0.001f, 0.1f);
+      const float since_last = std::chrono::duration<float>(now - s.last_balloon_tick).count();
+      const float dt = std::clamp(since_last, 0.f, 0.1f);
       s.last_balloon_tick = now;
 
       const uintptr_t balloon = *reinterpret_cast<const uintptr_t*>(ctx.rsp + 0x50u);
-      if (balloon < 0x10000u || !IsAddressReadable(balloon + 0x6D8u, 0x70u)) return;
-
+      if (balloon < 0x10000u || !IsAddressWritable(balloon + 0x6D8u, 0x70u))
+      {
+         StopAutoplayHud(s);
+         return;
+      }
+      const auto byte_at = [balloon](uintptr_t offset) -> uint8_t& { return *reinterpret_cast<uint8_t*>(balloon + offset); };
+      const auto int_at = [balloon](uintptr_t offset) { return *reinterpret_cast<const int32_t*>(balloon + offset); };
       auto* const confirm_flag = reinterpret_cast<uint8_t*>(ctx.rsp + 0x20u);
       auto* const auto_flag = reinterpret_cast<uint8_t*>(ctx.rsp + 0x21u);
 
-      const int32_t state = *reinterpret_cast<const int32_t*>(balloon + 0x710u);
-      const int32_t line_idx = *reinterpret_cast<const int32_t*>(balloon + 0x714u);
-      const uint8_t can_advance = *reinterpret_cast<const uint8_t*>(balloon + 0x730u);
-      const uint8_t is_paused = *reinterpret_cast<const uint8_t*>(balloon + 0x733u);
-
-      // Detect a new dialogue line (distinct from typing state 2/3 -> ready state 4/5 on the same line!)
-      const bool new_line = (reinterpret_cast<const void*>(balloon) != s.last_balloon) ||
-                            (line_idx != s.last_line_idx) ||
-                            (*confirm_flag != 0) ||
-                            (state < 4 && s.last_state >= 4);
-      if (new_line)
+      // Follow the game's own auto-advance (only if it is turned on in the game's settings)
+      if (s.auto_setting != nullptr && *s.auto_setting == 1)
       {
-         s.last_balloon = reinterpret_cast<const void*>(balloon);
-         s.last_line_idx = line_idx;
-         s.last_state = state;
-         s.line_had_voice = false;
-         s.line_typing_sec = 0.f;
-         s.line_wait_sec = 0.f;
-         s.hud_voice_playing.store(false, std::memory_order_relaxed);
-         s.hud_waiting.store(false, std::memory_order_relaxed);
-         s.hud_progress.store(0.f, std::memory_order_relaxed);
-         return;
+         bool ours = cutscene_autoplay;
+         bool native = byte_at(0x739u) != 0;
+         if (s.native_sync.Step(ours, native, since_last > 0.4f || int_at(0x710u) == 1, dt))
+         {
+            cutscene_autoplay = ours;
+            s.last_toggle_ms.store(GetTickCount64(), std::memory_order_relaxed);
+         }
+         byte_at(0x739u) = native ? 1 : 0;
       }
+      else s.native_sync = {};
+      // The game's pacing (0.1 s per byte of text, nothing after a voice) must not cut in while ours is active
+      if (cutscene_autoplay && byte_at(0x739u) != 0) *reinterpret_cast<float*>(balloon + 0x740u) = 1.f;
 
-      if (state != s.last_state)
+      AutoplayPacer::Input in;
+      in.balloon = balloon;
+      in.line = int_at(0x714u);
+      in.state = int_at(0x710u);
+      if (s.pacer.IsNewLine(balloon, in.line, in.state) || in.state != s.pacer.state)
       {
-         s.last_state = state;
-         s.line_wait_sec = 0.f;
+         if (s.pacer.IsNewLine(balloon, in.line, in.state)) s.line_voice = -1;
+         s.line_has_voice = false;
+         s.line_chars = 40.f; // Average line, in case it can't be read
+         if (!ReadBalloonLine(balloon, in.line, s.line_has_voice, s.line_chars)) s.line_has_voice = int_at(0x720u) >= 0;
       }
+      if (int_at(0x720u) >= 0) s.line_voice = int_at(0x720u);
 
-      // Check voice playback continuously (even while text is still typing) so we know whether this line is voiced.
-      // Note: balloon+0x6D8 is the persistent voice channel object (always non-null), NOT per-line presence!
-      void* const voice_obj = *reinterpret_cast<void* const*>(balloon + 0x6D8u);
-      const bool voice_now = (voice_obj != nullptr && s.fn_is_voice_playing != nullptr && s.fn_is_voice_playing(voice_obj) != 0);
-      if (voice_now) s.line_had_voice = true;
-      s.hud_voice_playing.store(voice_now, std::memory_order_relaxed);
-
-      // Accumulate typing duration while typewriter is active (directly proportional to text length for unvoiced reading time)
-      if (state < 4 && is_paused == 0)
-         s.line_typing_sec = (std::min)(s.line_typing_sec + dt, 10.f);
-
-      if (!cutscene_autoplay)
+      in.can_advance = byte_at(0x730u) != 0;
+      in.held = byte_at(0x733u) != 0 || suppress_hotkeys;
+      in.advancing = *confirm_flag != 0 || byte_at(0x731u) != 0 || byte_at(0x737u) != 0;
+      in.has_voice = s.line_has_voice;
+      if (s.line_has_voice && in.state >= 3) // Before that, the handle can still be the one of the previous line
       {
-         s.line_wait_sec = 0.f;
-         s.hud_waiting.store(false, std::memory_order_relaxed);
-         s.hud_progress.store(0.f, std::memory_order_relaxed);
-         return;
+         // The game forgets the handle as soon as it sees the voice stopped, so ask about the one this line started with
+         if (s.fn_is_voice_playing) in.voice_playing = s.line_voice >= 0 && s.fn_is_voice_playing(s.line_voice) != 0;
+         else in.voice_playing = int_at(0x720u) >= 0 && byte_at(0x73Bu) != 0;
       }
+      else if (!s.line_has_voice) in.other_voice = s.fn_is_voice_slot_playing != nullptr && s.fn_is_voice_slot_playing(0) != 0;
+      in.reading_chars = s.line_chars;
+      in.dt = dt;
+      in.pace = autoplay_delay_sec;
+      in.enabled = cutscene_autoplay;
 
-      // Only auto-advance in state 4 (ready for next line) or state 5 (ready to close balloon) when advance is allowed and unpaused
-      if ((state != 4 && state != 5) || can_advance == 0 || is_paused != 0)
+      bool advance = s.pacer.Step(in);
+#if DEVELOPMENT
+      if (dev_instant_dialogue.load(std::memory_order_acquire) && !advance && in.can_advance && !in.held && !in.advancing && (in.state == 4 || in.state == 5) && s.pacer.latch_sec <= 0.f)
       {
-         s.line_wait_sec = 0.f;
-         s.hud_waiting.store(false, std::memory_order_relaxed);
-         s.hud_progress.store(0.f, std::memory_order_relaxed);
-         return;
+         s.pacer.latch_sec = AutoplayPacer::kAdvanceLatch;
+         advance = true;
       }
-
-      // Voice-aware: never cut off spoken dialogue lines
-      if (voice_now)
-      {
-         s.line_wait_sec = 0.f;
-         s.hud_waiting.store(false, std::memory_order_relaxed);
-         s.hud_progress.store(0.f, std::memory_order_relaxed);
-         return;
-      }
-
-      s.line_wait_sec += dt;
-      // Voiced lines wait autoplay_delay_sec after speech ends; unvoiced lines wait proportional to typing duration
-      // (~2.6s for short remarks up to ~6.0s for full multi-line textboxes at default 1.2s delay, scaled by the slider).
-      const float base_delay = std::clamp(autoplay_delay_sec, 0.2f, 5.0f);
-      float required_delay = base_delay;
-      if (!s.line_had_voice)
-      {
-         const float scale = base_delay / 1.2f;
-         const float read_sec = 2.0f + std::clamp(s.line_typing_sec * 1.6f, 0.6f, 4.0f);
-         required_delay = std::clamp(read_sec * scale, 1.5f, 8.0f);
-      }
-
-      s.hud_waiting.store(true, std::memory_order_relaxed);
-      s.hud_progress.store(std::clamp(s.line_wait_sec / (std::max)(required_delay, 0.05f), 0.f, 1.f), std::memory_order_relaxed);
-
-      if (s.line_wait_sec >= required_delay)
+#endif
+      if (advance)
       {
          *confirm_flag = 1;
          *auto_flag = 1; // Suppresses manual confirm click SFX (0x103)
-         s.line_wait_sec = 0.f;
-         s.hud_waiting.store(false, std::memory_order_relaxed);
-         s.hud_progress.store(0.f, std::memory_order_relaxed);
          autoplay_advances.fetch_add(1, std::memory_order_relaxed);
       }
+      s.hud_voice_playing.store(s.pacer.phase == AutoplayPacer::Phase::Voice, std::memory_order_relaxed);
+      s.hud_waiting.store(s.pacer.phase == AutoplayPacer::Phase::Countdown, std::memory_order_relaxed);
+      s.hud_progress.store(s.pacer.progress, std::memory_order_relaxed);
    }
 
    inline AutoplayHudState GetAutoplayHudState(bool hide_hud = false)
@@ -409,103 +648,223 @@ namespace QoLTools
 
       out.enabled = cutscene_autoplay;
       out.in_dialogue = in_dialogue;
+      out.line_active = balloon_active;
       out.voice_playing = balloon_active && s.hud_voice_playing.load(std::memory_order_relaxed);
       out.waiting_to_advance = balloon_active && cutscene_autoplay && s.hud_waiting.load(std::memory_order_relaxed);
       out.advance_progress = out.waiting_to_advance ? s.hud_progress.load(std::memory_order_relaxed) : 0.f;
 
+      constexpr uint64_t toggle_ms = 1100u;
       const uint64_t tog_ms = s.last_toggle_ms.load(std::memory_order_relaxed);
-      if (tog_ms != 0u && now_ms >= tog_ms && (now_ms - tog_ms) < 1600u)
-         out.toggle_flash = 1.f - float(now_ms - tog_ms) / 1600.f;
+      if (tog_ms != 0u && now_ms >= tog_ms && (now_ms - tog_ms) < toggle_ms)
+         out.toggle_flash = 1.f - float(now_ms - tog_ms) / float(toggle_ms);
 
       out.anim_time_sec = std::chrono::duration<float>(std::chrono::steady_clock::now() - s.start_tp).count();
-      const bool suppressed = hide_hud || CameraTools::free_cam || !autoplay_indicator;
+      const bool suppressed = hide_hud || suppress_hotkeys || CameraTools::free_cam || !autoplay_indicator;
       // Show while enabled in dialogue/cutscene, or briefly on RB/F7 toggle so player gets immediate feedback
       out.visible = !suppressed && ((out.enabled && in_dialogue) || out.toggle_flash > 0.01f);
       return out;
    }
 
-   // Minimal Blue Reflection-styled OSD arrow badge (drawn via ReShade "OSD" foreground draw list).
-   // External GUI themes can override this cleanly by assigning QoLTools::custom_autoplay_hud_renderer.
-   inline void DrawAutoplayOverlay(bool hide_hud = false)
+   // The badge's own letters, as thin round strokes: the overlay font is whatever the user picked for ReShade, and never looks like the game's.
+   // Returns the width. "y" is the top of the capitals, "size" their height. Nothing is drawn without a draw list.
+   inline float DrawStrokeText(ImDrawList* dl, const char* text, float x, float y, float size, float tracking, float thickness, ImU32 color)
    {
+      const float start = x;
+      const auto line = [&](float x0, float y0, float x1, float y1)
+      {
+         if (dl) dl->AddLine(ImVec2(x + x0 * size, y + y0 * size), ImVec2(x + x1 * size, y + y1 * size), color, thickness);
+      };
+      const auto arc = [&](float cx, float cy, float rx, float ry, float from, float to) // In quarter turns, clockwise from the right
+      {
+         constexpr int steps = 5;
+         const float overlap = 0.35f * thickness / size; // Closes the gaps between the pieces
+         const int count = int(std::lround((to - from) * steps));
+         float px = 0.f, py = 0.f;
+         for (int i = 0; i <= count; i++)
+         {
+            const float angle = (from + float(i) / steps) * 1.5707963f;
+            const float qx = cx + std::cos(angle) * rx, qy = cy + std::sin(angle) * ry;
+            if (i > 0)
+            {
+               const float dx = qx - px, dy = qy - py;
+               const float extend = overlap / (std::max)(std::sqrt(dx * dx + dy * dy), 1e-4f);
+               line(px - dx * extend, py - dy * extend, qx + dx * extend, qy + dy * extend);
+            }
+            px = qx;
+            py = qy;
+         }
+      };
+      for (const char* c = text; *c; c++)
+      {
+         float width = 0.f;
+         switch (*c)
+         {
+         case 'A': line(0.f, 1.f, 0.42f, 0.f); line(0.42f, 0.f, 0.84f, 1.f); line(0.15f, 0.65f, 0.69f, 0.65f); width = 0.84f; break;
+         case 'U': line(0.f, 0.f, 0.f, 0.64f); arc(0.37f, 0.64f, 0.37f, 0.36f, 0.f, 2.f); line(0.74f, 0.64f, 0.74f, 0.f); width = 0.74f; break;
+         case 'T': line(0.f, 0.f, 0.74f, 0.f); line(0.37f, 0.f, 0.37f, 1.f); width = 0.74f; break;
+         case 'O': arc(0.47f, 0.5f, 0.47f, 0.5f, 0.f, 4.f); width = 0.94f; break;
+         case 'F': line(0.f, 0.f, 0.f, 1.f); line(0.f, 0.f, 0.58f, 0.f); line(0.f, 0.48f, 0.5f, 0.48f); width = 0.58f; break;
+         case 'R': line(0.f, 0.f, 0.f, 1.f); line(0.f, 0.f, 0.38f, 0.f); arc(0.38f, 0.27f, 0.25f, 0.27f, -1.f, 1.f); line(0.38f, 0.54f, 0.f, 0.54f); line(0.36f, 0.54f, 0.66f, 1.f); width = 0.66f; break;
+         case 'B': line(0.f, 0.f, 0.f, 1.f); line(0.f, 0.f, 0.36f, 0.f); arc(0.36f, 0.24f, 0.23f, 0.24f, -1.f, 1.f); line(0.f, 0.48f, 0.38f, 0.48f); arc(0.38f, 0.74f, 0.26f, 0.26f, -1.f, 1.f); line(0.38f, 1.f, 0.f, 1.f); width = 0.64f; break;
+         case '1': line(0.f, 0.2f, 0.26f, 0.f); line(0.26f, 0.f, 0.26f, 1.f); width = 0.3f; break;
+         default: width = 0.45f; break;
+         }
+         x += width * size + tracking;
+      }
+      return x - start - tracking;
+   }
+
+   // As "NativeSettingsUI::GetBrightness()": the overlay is drawn at ReShade's HDR overlay brightness, the game's own interface at our paper white
+   inline float GetAutoplayHudBrightness(reshade::api::effect_runtime* runtime)
+   {
+      if (cb_luma_global_settings.DisplayMode == DisplayModeType::SDR) return 1.f;
+      static float overlay_white = 203.f;
+      static uint32_t calls = 0;
+      if (calls++ % 240u == 0u && (!reshade::get_config_value(runtime, "OVERLAY", "HdrOverlayBrightness", overlay_white) || !(overlay_white > 0.f))) overlay_white = 203.f;
+      float paper_white = cb_luma_global_settings.ScenePaperWhite;
+      if (!(paper_white > 0.f)) paper_white = 116.f;
+      return std::clamp(std::pow(paper_white / overlay_white, 1.f / 2.2f), 0.35f, 1.f);
+   }
+
+   // The autoplay badge: a diamond with a play mark, on a dark plate with a pointed end, in the top right corner. Subtitles, choices and button prompts are all
+   // in the lower half of the screen, and in letterboxed cutscenes the badge is inside of the upper bar. The rim of the diamond fills up until the next line,
+   // and sends out soft rings while a voice is speaking.
+   // External GUI themes can override this cleanly by assigning QoLTools::custom_autoplay_hud_renderer.
+   inline void DrawAutoplayIndicator(bool hide_hud = false, reshade::api::effect_runtime* runtime = nullptr)
+   {
+      auto& s = Get();
       const AutoplayHudState hud = GetAutoplayHudState(hide_hud);
-      if (!hud.visible) return;
-
       const ImVec2 disp = ImGui::GetIO().DisplaySize;
-      if (disp.x < 320.f || disp.y < 240.f) return;
-
+      if (!hud.visible || disp.x < 320.f || disp.y < 240.f)
+      {
+         s.hud_opacity = 0.f;
+         s.hud_shown_progress = 0.f;
+         return;
+      }
       if (custom_autoplay_hud_renderer)
       {
          custom_autoplay_hud_renderer(hud, disp.x, disp.y);
          return;
       }
-
       ImDrawList* const dl = ImGui::GetForegroundDrawList(static_cast<ImGuiViewport*>(nullptr));
       if (!dl) return;
 
+      // Quiet while nobody speaks (cutscene without a line, or a choice), and fading out at the end of the toggle message
+      const float dt = std::clamp(hud.anim_time_sec - s.hud_draw_time, 0.f, 0.1f);
+      s.hud_draw_time = hud.anim_time_sec;
+      const float toast = std::clamp(hud.toggle_flash * 2.5f, 0.f, 1.f);
+      const float target = hud.enabled && hud.in_dialogue ? (std::max)(hud.line_active ? 1.f : 0.55f, toast) : toast;
+      s.hud_opacity += (target - s.hud_opacity) * (1.f - std::exp(-14.f * dt));
+      s.hud_shown_progress = hud.advance_progress < s.hud_shown_progress ? hud.advance_progress : s.hud_shown_progress + (hud.advance_progress - s.hud_shown_progress) * (1.f - std::exp(-30.f * dt));
+      const float opacity = (std::min)(s.hud_opacity, hud.enabled && hud.in_dialogue ? 1.f : toast);
+      if (opacity <= 0.01f) return;
+
+      const ImDrawListFlags old_flags = dl->Flags;
+      dl->Flags |= ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AntiAliasedLines;
+
       const float sc = disp.y / 1080.f;
-      const float alpha = hud.enabled ? 1.f : std::clamp(hud.toggle_flash * 1.4f, 0.f, 1.f);
-      if (alpha <= 0.01f) return;
-
-      // Sleek angled Blue Reflection parallelogram pill in bottom-right above prompt bar
-      const float w = (hud.enabled ? 114.f : 134.f) * sc;
-      const float h = 30.f * sc;
-      const float skew = 9.f * sc;
-      const float x1 = disp.x - 42.f * sc;
-      const float y1 = disp.y - 68.f * sc;
-      const float x0 = x1 - w;
-      const float y0 = y1 - h;
-
-      const ImVec2 p0(x0 + skew, y0);
-      const ImVec2 p1(x1, y0);
-      const ImVec2 p2(x1 - skew, y1);
-      const ImVec2 p3(x0, y1);
-
-      const auto rgba = [alpha](uint8_t r, uint8_t g, uint8_t b, float a) -> ImU32
+      const float brightness = GetAutoplayHudBrightness(runtime);
+      const auto color = [&](uint32_t rgb, float a) -> ImU32
       {
-         return IM_COL32(r, g, b, int(std::clamp(a * alpha, 0.f, 1.f) * 255.f));
+         const auto channel = [&](uint32_t shift) { return ImU32(std::lround(float((rgb >> shift) & 0xFFu) * brightness)); };
+         return IM_COL32(channel(16), channel(8), channel(0), ImU32(std::lround(std::clamp(a * opacity, 0.f, 1.f) * 255.f)));
+      };
+      constexpr uint32_t accent = 0x4AA8E8, ice = 0xD6EEFF, cyan = 0x7FDCFF, slate = 0x14233A, grey = 0xA9B4C4;
+      const float cx = disp.x - 188.f * sc, cy = 63.f * sc, right = disp.x - 36.f * sc;
+      const auto diamond = [&](float half, ImVec2 (&p)[4])
+      {
+         p[0] = ImVec2(cx, cy - half * sc);
+         p[1] = ImVec2(cx + half * sc, cy);
+         p[2] = ImVec2(cx, cy + half * sc);
+         p[3] = ImVec2(cx - half * sc, cy);
+      };
+      const auto outline = [&](float half, ImU32 col, float thickness)
+      {
+         ImVec2 p[4];
+         diamond(half, p);
+         for (int i = 0; i < 4; i++) dl->AddLine(p[i], p[(i + 1) & 3], col, thickness * sc);
       };
 
-      // Frosted dark-blue backdrop + crisp Kishida sky-blue accent border
-      dl->AddQuadFilled(p0, p1, p2, p3, rgba(12, 24, 44, 0.72f));
-      dl->AddQuad(p0, p1, p2, p3, hud.enabled ? rgba(96, 196, 255, 0.85f) : rgba(160, 175, 195, 0.65f), 1.5f * sc);
-
-      // Animated double-chevron play arrow (>>) on the left side of the pill
-      const float cy = 0.5f * (y0 + y1);
-      const float tri_h = 6.2f * sc;
-      const float tri_w = 8.2f * sc;
-      const float pulse = 0.5f + 0.5f * std::sin(hud.anim_time_sec * (hud.voice_playing ? 4.5f : 3.0f));
-      const float shift = hud.enabled ? (pulse * 2.2f * sc) : 0.f;
-      const float ax = x0 + 18.f * sc + shift;
-
-      const ImU32 arrow_col1 = hud.enabled ? rgba(110, 212, 255, 0.55f + 0.45f * pulse) : rgba(170, 180, 195, 0.55f);
-      const ImU32 arrow_col2 = hud.enabled ? rgba(215, 244, 255, 0.95f) : rgba(170, 180, 195, 0.55f);
-      dl->AddTriangleFilled(ImVec2(ax, cy - tri_h), ImVec2(ax + tri_w, cy), ImVec2(ax, cy + tri_h), arrow_col1);
-      dl->AddTriangleFilled(ImVec2(ax + tri_w * 0.82f, cy - tri_h), ImVec2(ax + tri_w * 1.82f, cy), ImVec2(ax + tri_w * 0.82f, cy + tri_h), arrow_col2);
-
-      // Crisp label
-      const char* const label = hud.enabled ? "AUTO" : "AUTO OFF";
-      ImFont* const font = ImGui::GetFont();
-      const float font_sz = 16.5f * sc;
-      const ImVec2 text_pos(x0 + 44.f * sc, cy - font_sz * 0.52f);
-      dl->AddText(font, font_sz, ImVec2(text_pos.x + 1.f * sc, text_pos.y + 1.f * sc), rgba(0, 0, 0, 0.65f), label, nullptr, 0.f, nullptr);
-      dl->AddText(font, font_sz, text_pos, hud.enabled ? rgba(235, 248, 255, 0.96f) : rgba(190, 200, 215, 0.85f), label, nullptr, 0.f, nullptr);
-
-      // Bottom edge progress bar when counting down, or soft breathing glow while waiting on voice
-      if (hud.enabled)
+      // Plate, with a light upper and an accented lower edge. It starts at the edge of the diamond, so nothing shows through while both fade out
+      constexpr float half = 24.f;
+      for (const float side : { -1.f, 1.f })
       {
-         const float bar_y = y1 - 2.0f * sc;
-         const float bar_x0 = x0 + 4.f * sc;
-         const float bar_w = (w - skew - 6.f * sc);
-         if (hud.waiting_to_advance && hud.advance_progress > 0.01f)
+         const float h = 16.f * sc;
+         const float left = cx + half * sc;
+         const ImVec2 plate[] = { ImVec2(left, cy), ImVec2(left - h, cy + side * h), ImVec2(right - h, cy + side * h), ImVec2(right, cy) };
+         const ImVec2 clockwise[] = { plate[0], plate[side < 0.f ? 1 : 3], plate[2], plate[side < 0.f ? 3 : 1] };
+         dl->AddConvexPolyFilled(clockwise, 4, color(slate, 0.76f));
+         if (side < 0.f) dl->AddConvexPolyFilled(clockwise, 4, color(ice, 0.06f));
+         const ImU32 edge = side < 0.f ? color(ice, 0.28f) : color(hud.enabled ? accent : grey, 0.8f);
+         dl->AddLine(plate[1], plate[2], edge, 1.2f * sc);
+         dl->AddLine(plate[2], plate[3], edge, 1.2f * sc);
+      }
+
+      // Diamond
+      const float pulse = 0.5f + 0.5f * std::sin(hud.anim_time_sec * 3.f);
+      const bool listening = hud.enabled && hud.voice_playing;
+      if (listening)
+      {
+         for (int i = 0; i < 2; i++)
          {
-            dl->AddLine(ImVec2(bar_x0, bar_y), ImVec2(bar_x0 + bar_w * hud.advance_progress, bar_y), rgba(110, 215, 255, 0.95f), 2.2f * sc);
-         }
-         else if (hud.voice_playing)
-         {
-            dl->AddLine(ImVec2(bar_x0, bar_y), ImVec2(bar_x0 + bar_w, bar_y), rgba(110, 215, 255, 0.25f + 0.35f * pulse), 1.8f * sc);
+            const float t = std::fmod(hud.anim_time_sec * 0.55f + 0.5f * float(i), 1.f);
+            outline(half + 9.f * t, color(cyan, 0.5f * (1.f - t) * (std::min)(t * 6.f, 1.f)), 1.4f);
          }
       }
+      else if (hud.enabled && hud.toggle_flash > 0.f)
+      {
+         const float t = 1.f - hud.toggle_flash;
+         outline(half + 10.f * t, color(ice, 0.6f * hud.toggle_flash), 1.6f);
+      }
+      {
+         ImVec2 p[4];
+         diamond(half, p);
+         dl->AddConvexPolyFilled(p, 4, color(slate, 0.92f));
+         const ImVec2 upper[] = { p[3], p[0], p[1] };
+         dl->AddConvexPolyFilled(upper, 3, color(ice, 0.08f));
+         if (listening) dl->AddConvexPolyFilled(p, 4, color(cyan, 0.05f + 0.09f * pulse));
+         outline(half, color(hud.enabled ? accent : grey, listening ? 0.55f + 0.4f * pulse : 0.5f), 1.6f);
+      }
+      if (hud.enabled && s.hud_shown_progress > 0.f) // Clockwise from the top
+      {
+         ImVec2 p[4];
+         diamond(half, p);
+         const float sides = std::clamp(s.hud_shown_progress, 0.f, 1.f) * 4.f;
+         for (int i = 0; i < 4 && float(i) < sides; i++)
+         {
+            const ImVec2 a = p[i], b = p[(i + 1) & 3];
+            const float t = (std::min)(sides - float(i), 1.f);
+            dl->AddLine(a, ImVec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t), color(cyan, 1.f), 3.f * sc);
+         }
+      }
+      {
+         const float shift = hud.enabled && !listening ? (pulse - 0.5f) * 2.f : 0.f;
+         const auto arrow = [&](float x, ImU32 col)
+         {
+            const ImVec2 p[] = { ImVec2(cx + (x + shift) * sc, cy - 6.5f * sc), ImVec2(cx + (x + 8.5f + shift) * sc, cy), ImVec2(cx + (x + shift) * sc, cy + 6.5f * sc) };
+            dl->AddConvexPolyFilled(p, 3, col);
+         };
+         arrow(-8.f, color(hud.enabled ? accent : grey, hud.enabled ? 0.65f + 0.35f * pulse : 0.6f));
+         arrow(0.5f, color(hud.enabled ? ice : grey, hud.enabled ? 0.95f : 0.6f));
+      }
+
+      // Label and button
+      const float text_x = cx + 33.f * sc;
+      const float width = DrawStrokeText(dl, hud.enabled ? "AUTO" : "AUTO OFF", text_x, cy - 6.5f * sc, 13.f * sc, 4.2f * sc, 1.7f * sc, color(hud.enabled ? 0xFFFFFF : 0xD3DAE4, 0.95f));
+      if (hud.enabled)
+      {
+         const char* const button = autoplay_button_family == 2 ? "R1" : autoplay_button_family == 3 ? "R" : "RB";
+         const float button_width = DrawStrokeText(nullptr, button, 0.f, 0.f, 7.5f * sc, 1.8f * sc, 0.f, 0);
+         const float x0 = text_x + width + 9.f * sc, x1 = x0 + button_width + 9.f * sc;
+         dl->AddRect(ImVec2(x0, cy - 7.5f * sc), ImVec2(x1, cy + 7.5f * sc), color(ice, 0.45f), 3.5f * sc, 0, 1.f * sc);
+         DrawStrokeText(dl, button, x0 + 4.5f * sc, cy - 3.75f * sc, 7.5f * sc, 1.8f * sc, 1.1f * sc, color(ice, 0.7f));
+      }
+      dl->Flags = old_flags;
+   }
+
+   inline void DrawAutoplayOverlay(bool hide_hud = false, reshade::api::effect_runtime* runtime = nullptr)
+   {
+      DrawAutoplayIndicator(hide_hud, runtime);
    }
 
    // Runs at Movie::Update+0x40 (0x00748DF0) right after the game's skip-button query:
@@ -606,6 +965,14 @@ namespace QoLTools
       }
 
       int32_t& speed = *reinterpret_cast<int32_t*>(ctrl + 0xCu);
+#if DEVELOPMENT
+      if (external_speed_override.load(std::memory_order_acquire))
+      {
+         s.we_modified_battle_speed = false;
+         live_battle_speed_pct.store(speed, std::memory_order_relaxed);
+         return;
+      }
+#endif
       // Never touch a value that is neither the default nor our own
       const bool ours = s.we_modified_battle_speed && speed == s.battle_speed_written;
       if (allow && battle_speed_enabled && in_battle)
@@ -944,8 +1311,22 @@ namespace QoLTools
       bool ok_auto = false;
       if (CameraTools::VerifyReadableBytes(base + 0x00311A05u, kBalloonBytes, sizeof(kBalloonBytes)))
       {
-         if (IsAddressReadable(s.exe_base + 0x00322400u, 8))
-            s.fn_is_voice_playing = reinterpret_cast<FnIsVoicePlaying>(const_cast<uint8_t*>(base + 0x00322400u));
+         // uint8 IsVoicePlaying(int handle), uint8 IsVoiceSlotPlaying(int slot), int GetTextAutoAdvance() { return [0x0185685C]; }
+         static constexpr uint8_t kVoiceBytes[24] = {
+            0x89, 0x4C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x48, 0xC6, 0x44, 0x24, 0x20,
+            0x00, 0x33, 0xC0, 0x66, 0x89, 0x44, 0x24, 0x24, 0xEB, 0x0D, 0x0F, 0xB7
+         };
+         static constexpr uint8_t kVoiceSlotBytes[24] = {
+            0x89, 0x4C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x38, 0xE8, 0x1A, 0xA8, 0xAD,
+            0xFF, 0x8B, 0x54, 0x24, 0x40, 0x48, 0x8B, 0xC8, 0xE8, 0x07, 0x26, 0x73
+         };
+         static constexpr uint8_t kAutoSettingBytes[7] = { 0x8B, 0x05, 0x76, 0x72, 0x53, 0x01, 0xC3 };
+         if (CameraTools::VerifyReadableBytes(base + 0x00548720u, kVoiceBytes, sizeof(kVoiceBytes)))
+            s.fn_is_voice_playing = reinterpret_cast<FnIsVoicePlaying>(const_cast<uint8_t*>(base + 0x00548720u));
+         if (CameraTools::VerifyReadableBytes(base + 0x005487D0u, kVoiceSlotBytes, sizeof(kVoiceSlotBytes)))
+            s.fn_is_voice_slot_playing = reinterpret_cast<FnIsVoicePlaying>(const_cast<uint8_t*>(base + 0x005487D0u));
+         if (CameraTools::VerifyReadableBytes(base + 0x0031F5E0u, kAutoSettingBytes, sizeof(kAutoSettingBytes)) && IsAddressReadable(s.exe_base + 0x0185685Cu, 4))
+            s.auto_setting = reinterpret_cast<const int32_t*>(base + 0x0185685Cu);
          auto res = safetyhook::MidHook::create(const_cast<uint8_t*>(base + 0x00311A05u), OnBalloonAutoplayHook, safetyhook::MidHook::StartDisabled);
          if (res) { s.autoplay_hook = std::move(*res); ok_auto = static_cast<bool>(s.autoplay_hook.enable()); }
       }
@@ -1021,7 +1402,6 @@ namespace QoLTools
       {
          cutscene_autoplay = !cutscene_autoplay;
          s.last_toggle_ms.store(now_ms, std::memory_order_relaxed);
-         s.last_toggle_value.store(cutscene_autoplay, std::memory_order_relaxed);
       }
       s.prev_f7 = f7;
       s.prev_rb = rb;

@@ -28,6 +28,7 @@ namespace DevIPC
    inline int pending_wait_frames = 0;
    inline bool pending_snapshot = false;
    inline bool pending_hud_dump = false;
+   inline bool pending_event = false;
    inline int pending_tap_release_wait = 0;
    inline int pending_burst_total = 0;
    inline int pending_burst_idx = 0;
@@ -198,6 +199,7 @@ namespace DevIPC
          << "    \"override_count\": " << cutscene_dof.override_count << ",\n"
          << "    \"override_errors\": " << cutscene_dof.override_errors << "\n"
          << "  },\n"
+         << "  \"event_launcher\": " << EventLauncher::GetStatusJson() << ",\n"
          << "  \"vfx_lights\": {\n"
          << "    \"enabled\": " << (VfxLights::enabled ? "true" : "false") << ",\n"
          << "    \"strength\": " << VfxLights::strength << ",\n"
@@ -261,6 +263,9 @@ namespace DevIPC
          << "    \"cutscene_autoplay\": " << (QoLTools::cutscene_autoplay ? "true" : "false") << ",\n"
          << "    \"autoplay_indicator\": " << (QoLTools::autoplay_indicator ? "true" : "false") << ",\n"
          << "    \"autoplay_visible\": " << (QoLTools::GetAutoplayHudState(DebugTools::hide_hud).visible ? "true" : "false") << ",\n"
+         << "    \"autoplay_delay_sec\": " << QoLTools::autoplay_delay_sec << ",\n"
+         << "    \"autoplay_voice\": " << (QoLTools::Get().hud_voice_playing.load() ? "true" : "false") << ",\n"
+         << "    \"autoplay_progress\": " << QoLTools::Get().hud_progress.load() << ",\n"
          << "    \"autoplay_advances\": " << QoLTools::autoplay_advances.load() << ",\n"
          << "    \"battle_speed_enabled\": " << (QoLTools::battle_speed_enabled ? "true" : "false") << ",\n"
          << "    \"battle_speed_scale\": " << QoLTools::battle_speed_scale << ",\n"
@@ -322,7 +327,11 @@ namespace DevIPC
          << "    \"total_vram_mb\": " << VectorFonts::TotalVramMB() << ",\n"
          << "    \"scaled_passes_count\": " << VectorFonts::scaled_passes_count.load() << ",\n"
          << "    \"scaled_icons_count\": " << VectorFonts::scaled_icons_count.load() << ",\n"
-         << "    \"exact_glyphs_count\": " << VectorFonts::exact_glyphs_count.load() << "\n"
+         << "    \"exact_glyphs_count\": " << VectorFonts::exact_glyphs_count.load() << ",\n"
+         << "    \"exact_rejects\": \"" << VectorFonts::ExactRejects() << "\",\n"
+         << "    \"line_squashed\": " << VectorFonts::line_squashed.load() << ",\n"
+         << "    \"line_faded\": " << VectorFonts::line_faded.load() << ",\n"
+         << "    \"line_min_scale_x\": " << VectorFonts::line_min_scale_x.load() << "\n"
          << "  },\n"
          << "  \"frame_pacing\": {\n"
          << "    \"mode\": " << int(FramePacing::present_mode) << ",\n"
@@ -355,6 +364,9 @@ namespace DevIPC
          << "    \"read_map_rva_3\": " << FramePacing::Get().read_map_rvas[3].load() << ",\n"
          << "    \"particle_hook_ok\": " << (FramePacing::Get().particle_hook_ok.load() ? "true" : "false") << ",\n"
          << "    \"particle_stalls_avoided\": " << FramePacing::Get().particle_stalls_avoided.load() << ",\n"
+         << "    \"buffer_lock_hook_ok\": " << (FramePacing::Get().buffer_lock_hook_ok.load() ? "true" : "false") << ",\n"
+         << "    \"buffer_lock_no_stall\": " << (FramePacing::buffer_lock_no_stall ? "true" : "false") << ",\n"
+         << "    \"buffer_stalls_avoided\": " << FramePacing::Get().buffer_stalls_avoided.load() << ",\n"
          << "    \"xinput_skips\": " << FramePacing::Get().xinput_cached_skips.load() << ",\n"
          << "    \"fast_loading_icon\": " << (FramePacing::fast_loading_icon ? "true" : "false") << ",\n"
          << "    \"loading_icon_patched\": " << (FramePacing::Get().loading_icon_applied.load() ? "true" : "false") << ",\n";
@@ -500,7 +512,7 @@ namespace DevIPC
       else if (key == "hide_hud") DebugTools::hide_hud = bv;
       else if (key == "fix_school_map_hud") DebugTools::fix_school_map_hud = bv;
       else if (key == "present_mode") FramePacing::present_mode = FramePacing::PresentMode(std::clamp(int(fv), 0, 2));
-      else if (key == "unlock_cutscene_30fps") FramePacing::unlock_cutscene_30fps = bv;
+      else if (key == "buffer_lock_no_stall") FramePacing::buffer_lock_no_stall = bv;
       else if (key == "particle_nonblocking_readback") FramePacing::particle_nonblocking_readback = bv;
       else if (key == "fast_loading_icon") FramePacing::fast_loading_icon = bv;
       else if (key == "sampler_upgrades") SamplerUpgrades::enabled = bv;
@@ -520,6 +532,7 @@ namespace DevIPC
       else if (key == "battle_depth_precision") DepthPrecision::enabled = bv;
       else if (key == "text_resolution") VectorFonts::text_resolution_enabled = bv;
       else if (key == "exact_glyphs") VectorFonts::exact_glyphs_enabled = bv;
+      else if (key == "vector_fonts_reset_line") VectorFonts::ResetLineMetrics();
       else if (key == "fast_load") FastLoad::enabled = bv;
       else if (key == "fast_load_log") FastLoad::log_archives = bv;
       else if (key == "virtual_pad") { CameraTools::virtual_pad_active = bv; if (!bv) { CameraTools::virtual_rx = CameraTools::virtual_ry = 0.f; CameraTools::virtual_r3 = false; } }
@@ -541,7 +554,7 @@ namespace DevIPC
       else if (key == "full_res_freeze_frames") FreezeFrame::enabled = bv;
       else if (key == "sprint_enabled") QoLTools::sprint_enabled = bv;
       else if (key == "always_sprint") QoLTools::always_sprint = bv;
-      else if (key == "sprint_multiplier") QoLTools::sprint_multiplier = std::clamp(fv, 1.0f, 2.2f);
+      else if (key == "sprint_multiplier") QoLTools::sprint_multiplier = std::clamp(fv, 1.0f, 4.0f);
       else if (key == "force_sprint_test") QoLTools::force_sprint_test.store(bv, std::memory_order_relaxed);
       else if (key == "smooth_360_movement") QoLTools::smooth_360_movement = bv;
       else if (key == "cutscene_autoplay") QoLTools::cutscene_autoplay = bv;
@@ -689,6 +702,18 @@ namespace DevIPC
          {
             pending_hud_dump = false;
             WriteAtomic(resp_path, BuildStatusJson(pending_seq, true, DebugTools::GetLastHudDumpPath(), device_data, dxr_state));
+            pending_seq = 0;
+         }
+         return;
+      }
+      if (pending_event)
+      {
+         bool event_ok = false;
+         std::string event_msg;
+         if (EventLauncher::Poll(event_ok, event_msg))
+         {
+            pending_event = false;
+            WriteAtomic(resp_path, BuildStatusJson(pending_seq, event_ok, event_msg, device_data, dxr_state));
             pending_seq = 0;
          }
          return;
@@ -938,6 +963,10 @@ namespace DevIPC
          std::string written;
          ok = src && !out_p.empty() && DumpTextureImmediate(dev, src, out_p, written);
          msg = ok ? written : ("grab_aov failed for " + which);
+      }
+      else if (EventLauncher::HandleCommand(cmd, ss, ok, msg, pending_event))
+      {
+         if (pending_event) { pending_seq = seq; return; }
       }
       else
       {

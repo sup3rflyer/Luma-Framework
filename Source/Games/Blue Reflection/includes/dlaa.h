@@ -1,5 +1,7 @@
 #pragma once
 #include "constant_watch.h"
+#include <algorithm>
+#include <numeric>
 
 // DLAA: DLSS (or FSR) at the full resolution, through Luma's super resolution code. The game has neither camera jitter nor motion vectors, so both are made here, without patching a shader:
 //  - Jitter: every draw of the scene's geometry gets a viewport that is moved by less than a pixel. Passes over the whole screen, shadow maps and the interface stay where they are.
@@ -25,6 +27,7 @@ namespace DLAA
    constexpr uint32_t max_failures = 8; // In a row, then it stays off until another Super Resolution or preset is chosen
    constexpr uint32_t max_job_age = 60; // In presents. A list that wasn't executed by then never will be
    inline std::atomic<uint32_t> frames = 0, resets = 0, dropped_jobs = 0, repaired_buffers = 0, jittered_draws = 0, captured_draws = 0, moving_draws = 0, captured_vertices = 0; // Of the last frame, apart from the first four
+   inline std::atomic<uint32_t> early_draws = 0, early_vertices = 0, reused_draws = 0, reused_vertices = 0; // Of the last frame. See "CaptureEarly()"
 
    // What the game's vertex shaders do, from their reflection data
    struct VertexShader
@@ -34,6 +37,7 @@ namespace DLAA
       uint32_t camera = invalid;   // Offset of "mW2P"
       uint32_t place = invalid, place_size = 0; // "mL2W": one matrix, or all bones
       uint32_t constants_size = 0;
+      uint32_t shape_end = 0;      // From "mL2W" to here is all that the position depends on, besides "mW2P". 0 if there is more to it
       bool deforms = false;        // Moves its vertices by more than matrices (characters, wind foliage, water)
       bool char_deforms = false;   // True character/enemy skinning or cloth control points (BLENDINDICES / vCtrl / bone palette)
       bool effect = false;         // Particles and the like. They are drawn into their own layer, which DLAA never sees
@@ -123,8 +127,15 @@ namespace DLAA
       {
          uint32_t current, previous, count;
       };
+      struct EarlyCapture
+      {
+         uint64_t key;          // See "HashShape()"
+         uint32_t first, count; // In the buffer of this frame
+         bool ambiguous;        // Two draws have the same key
+      };
       Frame frame_data[2];
       std::vector<Move> moves;
+      std::vector<EarlyCapture> early; // Of this frame
       uint64_t frame = 1;
       uint32_t wanted_vertices = 0;
       uint32_t matched = 0; // Draws that the last frame had as well
@@ -142,7 +153,7 @@ namespace DLAA
       bool jitter = false; // In this frame
       float jitter_x = 0.f, jitter_y = 0.f; // In pixels
       uint32_t phase = 0;
-      uint32_t frame_jittered = 0, frame_captured = 0;
+      uint32_t frame_jittered = 0, frame_captured = 0, frame_reused = 0, frame_reused_vertices = 0;
 
       // Recorder-thread view of the most recent stream-output capture (float4 SV_Position, stride 16)
       // so downstream passes (e.g. DXR dynamic skinning) can reuse the exact SO slice without a second capture draw.
@@ -270,18 +281,23 @@ namespace DLAA
             const size_t buffer = body + first_buffer;
             const uint32_t variables = read(buffer + 4), first_variable = read(buffer + 8);
             shader.constants_size = read(buffer + 12);
+            uint32_t shape_end = 0;
+            bool shape_known = true;
             for (uint32_t j = 0; j < variables && j < 256; j++)
             {
                const size_t variable = body + first_variable + j * variable_size;
                const std::string name = text(body + read(variable));
                const uint32_t offset = read(variable + 4), bytes = read(variable + 8);
                if ((read(variable + 12) & 2) == 0) continue; // Not used
+               if (name == "mL2W" || name == "bSkin" || name == "vCtrl" || name == "ksgClipPlane") shape_end = (std::max)(shape_end, offset + bytes);
+               else if (name == "vDepthBiasParams") shape_known = false; // Moves it towards the camera
                if (name == "mW2P") shader.camera = offset;
                else if (name == "mL2W") shader.place = offset, shader.place_size = bytes;
                else if (name == "vSPort" || name == "vDPort" || name == "zbias") shader.effect = true;
                else if (name == "vCtrl") { shader.deforms = true; shader.char_deforms = true; } // Character cloth/hair control points
-               else if (name.starts_with("g_") || name.starts_with("cw") || name.starts_with("sw") || name.starts_with("wt")) shader.deforms = true; // Wind, grass, water
+               else if (name.starts_with("g_") || name.starts_with("cw") || name.starts_with("sw") || name.starts_with("wt")) { shader.deforms = true; shape_known = false; } // Wind, grass, water
             }
+            shader.shape_end = shape_known ? shape_end : 0;
          }
          else if (tag == 0x4E47534F) // "OSGN"
          {
@@ -440,6 +456,85 @@ namespace DLAA
       return true;
    }
 
+   // The same object is drawn from the same buffers in every frame
+   inline uint64_t HashGeometry(ID3D11DeviceContext* context, uint32_t shader_hash, const DrawDispatchData& call)
+   {
+      com_ptr<ID3D11Buffer> vertices, indices;
+      UINT stride, offset, index_offset = 0;
+      DXGI_FORMAT index_format = DXGI_FORMAT_UNKNOWN;
+      context->IAGetVertexBuffers(0, 1, &vertices, &stride, &offset);
+      if (call.indexed) context->IAGetIndexBuffer(&indices, &index_format, &index_offset);
+      uint64_t key = shader_hash;
+      for (const uint64_t part : { reinterpret_cast<uint64_t>(vertices.get()), uint64_t(offset), reinterpret_cast<uint64_t>(indices.get()), uint64_t(index_offset), uint64_t(call.indexed ? call.index_count : call.vertex_count), uint64_t(call.indexed ? call.first_index : call.first_vertex), uint64_t(call.vertex_offset), uint64_t(call.instance_count), uint64_t(call.first_instance) }) key = Mix(key, part);
+      return key;
+   }
+
+   // Adds what decides where the vertices of this draw end up: the shader that is really bound, the camera, and the matrices and control points of the object. 0 if that isn't known.
+   // Two draws of a frame with the same result have the same vertices on the screen. The jitter doesn't matter, it is only in the viewport
+   inline uint64_t HashShape(ID3D11DeviceContext* context, const VertexShader& shader, uint64_t geometry)
+   {
+      if (shader.shape_end == 0 || shader.camera == invalid || shader.place == invalid) return 0;
+      com_ptr<ID3D11Buffer> constants;
+      context->VSGetConstantBuffers(0, 1, &constants);
+      const size_t length = constants ? ConstantWatch::GetLength(constants.get()) : 0;
+      const size_t end = (std::min)({ (size_t(shader.shape_end) + 15) & ~size_t(15), ConstantWatch::size, length }); // There are more control points than that. But the first of them are enough to tell two characters apart
+      std::byte data[ConstantWatch::size];
+      const size_t bytes = (std::max)(end, size_t(shader.camera) + 64);
+      if (end < size_t(shader.place) + 48 || !ConstantWatch::Get(constants.get(), bytes, data)) return 0;
+      com_ptr<ID3D11VertexShader> bound;
+      context->VSGetShader(&bound, nullptr, nullptr);
+      const uint64_t key = Mix(Mix(Mix(geometry, reinterpret_cast<uint64_t>(bound.get())), HashBytes(data + shader.camera, 64)), HashBytes(data + shader.place, end - shader.place));
+      return key != 0 ? key : 1;
+   }
+
+   // Draws once more into the buffer of this frame. False if it is full, or if the shader can't do that
+   inline bool StreamOut(ID3D11Device* device, ID3D11DeviceContext* context, DeviceState& state, uint32_t shader_hash, const VertexShader& shader, uint32_t count, std::function<void()>* original_draw, uint32_t& first)
+   {
+      DeviceState::Frame& frame = state.Current();
+      ID3D11GeometryShader* const capture = count <= frame.capacity - frame.size ? state.captures.Get(device, shader_hash, shader) : nullptr;
+      com_ptr<ID3D11GeometryShader> original;
+      context->GSGetShader(&original, nullptr, nullptr);
+      if (!capture || original) return false;
+      ID3D11Buffer* const target = frame.buffer.get();
+      const UINT start = frame.size * vertex_size;
+      context->GSSetShader(capture, nullptr, 0);
+      context->SOSetTargets(1, &target, &start);
+      (*original_draw)();
+      context->SOSetTargets(0, nullptr, nullptr);
+      context->GSSetShader(nullptr, nullptr, 0);
+      first = frame.size;
+      frame.size += count;
+      return true;
+   }
+
+   // The game draws the hair, blouses and eyes of the characters twice: first into the copy of the scene that the reflections read ("rlr"), with a copy of the depth buffer, and then into the scene itself.
+   // DXR needs their vertices at the first one, DLAA at the second. So DXR calls this for the first, and "Track()" uses the same vertices for the second instead of capturing them again.
+   // For a list of triangles with "count" vertices. False if DLAA is off or has no room, then the caller has to capture them itself
+   inline bool CaptureEarly(ID3D11Device* device, ID3D11DeviceContext* context, DeviceState& state, uint32_t shader_hash, const VertexShader& shader, const DrawDispatchData& call, uint32_t count, std::function<void()>* original_draw, DeviceState::LastCapture& result)
+   {
+      if (state.recorder != GetCurrentThreadId() || !state.open || state.done || !state.depth || !state.Current().buffer) return false; // The buffer is there once anything moved
+      const uint64_t key = HashShape(context, shader, HashGeometry(context, shader_hash, call));
+      if (key == 0) return false;
+      uint32_t first = invalid;
+      if (!StreamOut(device, context, state, shader_hash, shader, count, original_draw, first)) return false;
+      state.wanted_vertices += count;
+      bool ambiguous = false;
+      for (DeviceState::EarlyCapture& other : state.early) if (other.key == key) other.ambiguous = ambiguous = true;
+      state.early.push_back({ key, first, count, ambiguous });
+      result = { state.Current().buffer.get(), first, count, shader_hash };
+      return true;
+   }
+
+   // What "CaptureEarly()" already has of this draw. Null if nothing
+   inline const DeviceState::EarlyCapture* FindEarly(ID3D11DeviceContext* context, const DeviceState& state, const VertexShader& shader, uint64_t geometry, uint32_t count)
+   {
+      if (state.early.empty()) return nullptr;
+      const uint64_t key = HashShape(context, shader, geometry);
+      if (key == 0) return nullptr;
+      const auto found = std::find_if(state.early.begin(), state.early.end(), [&](const DeviceState::EarlyCapture& other) { return other.key == key; });
+      return found != state.early.end() && !found->ambiguous && found->count == count ? &*found : nullptr;
+   }
+
    // A draw that writes the depth of the scene: finds out whether the object moved, and if so saves where its vertices are
    inline void Track(ID3D11Device* device, ID3D11DeviceContext* context, DeviceState& state, uint32_t shader_hash, const VertexShader& shader, const DrawDispatchData& call, std::function<void()>* original_draw)
    {
@@ -477,15 +572,7 @@ namespace DLAA
          }
       }
 
-      // The same object is drawn from the same buffers in every frame
-      com_ptr<ID3D11Buffer> vertices, indices;
-      UINT stride, offset, index_offset = 0;
-      DXGI_FORMAT index_format = DXGI_FORMAT_UNKNOWN;
-      context->IAGetVertexBuffers(0, 1, &vertices, &stride, &offset);
-      if (call.indexed) context->IAGetIndexBuffer(&indices, &index_format, &index_offset);
-      uint64_t key = shader_hash;
-      for (const uint64_t part : { reinterpret_cast<uint64_t>(vertices.get()), uint64_t(offset), reinterpret_cast<uint64_t>(indices.get()), uint64_t(index_offset), uint64_t(call.indexed ? call.index_count : call.vertex_count), uint64_t(call.indexed ? call.first_index : call.first_vertex), uint64_t(call.vertex_offset), uint64_t(call.instance_count), uint64_t(call.first_instance) }) key = Mix(key, part);
-
+      const uint64_t key = HashGeometry(context, shader_hash, call);
       DeviceState::Draw* before = nullptr; // Its counterpart in the last frame: the nearest one that isn't taken yet
       float nearest = FLT_MAX;
       if (const auto entry = previous.by_key.find(key); entry != previous.by_key.end())
@@ -528,24 +615,22 @@ namespace DLAA
          draw.count *= (std::max)(call.instance_count, 1u);
          if (draw.count != 0 && draw.count <= max_vertices)
          {
-            state.wanted_vertices += draw.count;
-            if (frame.size == 0 && frame.capacity == 0) ResizeBuffer(device, frame, min_vertices);
-            ID3D11GeometryShader* const capture = draw.count <= frame.capacity - frame.size ? state.captures.Get(device, shader_hash, shader) : nullptr;
-            com_ptr<ID3D11GeometryShader> original;
-            context->GSGetShader(&original, nullptr, nullptr);
-            if (capture && !original)
+            if (const DeviceState::EarlyCapture* const early = FindEarly(context, state, shader, key, draw.count))
             {
-               ID3D11Buffer* const target = frame.buffer.get();
-               const UINT start = frame.size * vertex_size;
-               context->GSSetShader(capture, nullptr, 0);
-               context->SOSetTargets(1, &target, &start);
-               (*original_draw)();
-               context->SOSetTargets(0, nullptr, nullptr);
-               context->GSSetShader(nullptr, nullptr, 0);
-               draw.first = frame.size;
-               frame.size += draw.count;
+               draw.first = early->first;
+               state.frame_reused++;
+               state.frame_reused_vertices += draw.count;
+            }
+            else
+            {
+               state.wanted_vertices += draw.count;
+               if (frame.size == 0 && frame.capacity == 0) ResizeBuffer(device, frame, min_vertices);
+               StreamOut(device, context, state, shader_hash, shader, draw.count, original_draw, draw.first);
+            }
+            if (draw.first != invalid)
+            {
                state.frame_captured++;
-               state.last_capture = { target, draw.first, draw.count, shader_hash };
+               state.last_capture = { frame.buffer.get(), draw.first, draw.count, shader_hash };
                if (before && before->first != invalid && before->count == draw.count) state.moves.push_back({ draw.first, before->first, draw.count });
             }
          }
@@ -592,8 +677,9 @@ namespace DLAA
       state.last_view = nullptr;
       state.last_view_is_scene = state.last_view_is_depth = false;
       state.last_capture = {};
-      state.frame_jittered = state.frame_captured = state.matched = 0;
+      state.frame_jittered = state.frame_captured = state.frame_reused = state.frame_reused_vertices = state.matched = 0;
       state.moves.clear();
+      state.early.clear();
 
       state.frame++;
       DeviceState::Frame& next = state.Current();
@@ -630,6 +716,10 @@ namespace DLAA
       captured_draws = state.frame_captured;
       moving_draws = uint32_t(state.moves.size());
       captured_vertices = state.Current().size;
+      early_draws = uint32_t(state.early.size());
+      early_vertices = std::accumulate(state.early.begin(), state.early.end(), 0u, [](uint32_t sum, const DeviceState::EarlyCapture& early) { return sum + early.count; });
+      reused_draws = state.frame_reused;
+      reused_vertices = state.frame_reused_vertices;
       state.scheduled_before = state.scheduled;
       state.last_capture = {};
       state.open = false;

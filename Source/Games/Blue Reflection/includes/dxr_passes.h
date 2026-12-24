@@ -513,7 +513,7 @@ namespace DXRPasses
       std::atomic<uint32_t> stat_so_budgeted = 0;   // Draws of the characters that the budget left out
       std::atomic<uint32_t> stat_so_left_out = 0;   // How many characters that were in the last frame
       std::atomic<uint32_t> stat_so_oversized = 0;  // Draws with more vertices than kMaxSkinDrawVertices / kMaxHairDrawVertices. They cast no shadows and have no reflection
-      std::atomic<uint32_t> stat_hair_so_shared = 0; // Hair draws that reused the vertices that DLAA had captured
+      std::atomic<uint32_t> stat_hair_so_shared = 0; // Hair draws with their vertices in the buffer of DLAA, captured once for both
       std::atomic<uint32_t> stat_tex_rejects = 0;   // Draws with a t0 texture that can't be captured
       std::atomic<uint32_t> stat_tex_reject_reason = 0; // Of the last one, see QueueGpuTextureCaptureIfMissing()
       std::atomic<uint32_t> stat_refl_cpu_us = 0;   // CPU time to record and submit the reflections batch (moving average)
@@ -1455,7 +1455,8 @@ namespace DXRPasses
    // Called on every 3D geometry draw when any DXR toggle is active:
    //  - Before ds-cll: records rigid solid GBuffer meshes (0x03 = shadows + reflections + GI, skipping grass/flower billboards & decals)
    //    and captures GBuffer skinned character bodies via SharedSO copy (when DLAA already streamed it) or Stream Output into skin_so_buf (0x04).
-   //  - Between ds-cll and rlr: captures forward character hair, sheer cloth, and eyes into hair_so_buf so reflections never look bald! Shares the captures of DLAA too
+   //  - Between ds-cll and rlr: captures forward character hair, sheer cloth, and eyes into hair_so_buf so reflections never look bald!
+   //    DLAA only gets to these meshes after mrlr, when the game draws them into the scene itself. So they are captured into its buffer, and it reuses them, see "DLAA::CaptureEarly()"
    // "dlaa_state": to share its stream-output shaders, instead of compiling the same ones again
    inline void OnGeometryDraw(ID3D11Device* dev11, ID3D11DeviceContext* ctx, DeviceState& state, uint32_t vs_hash, uint32_t ps_hash, const DrawDispatchData& draw_data, std::function<void()>* original_draw, const SharedSO* shared_so = nullptr, DLAA::DeviceState* dlaa_state = nullptr)
    {
@@ -1521,7 +1522,15 @@ namespace DXRPasses
             state.hair_topo_hash = (state.hair_topo_hash ^ ((uint64_t(vs_hash) << 32) | uint64_t(out_verts))) * 1099511628211ull;
          };
 
-         // Fast path: DLAA has already captured the draws that write depth. The others (e.g. blended strands) are drawn again below
+         // One capture for both: into the buffer of DLAA, copied to hair_so_buf at rlr. Without DLAA it goes there directly, below.
+         // "shared_so" is only there in frames without rlr, where this runs for the draws after mrlr
+         DLAA::DeviceState::LastCapture early;
+         SharedSO early_so;
+         if (!shared_so && dlaa_state && DLAA::CaptureEarly(dev11, ctx, *dlaa_state, vs_hash, *vs_info, draw_data, out_verts, original_draw, early))
+         {
+            early_so = { early.buffer, early.first, early.count, early.vs_hash };
+            shared_so = &early_so;
+         }
          if (QueueSharedSO(state.shared_hair_so_slices, shared_so, vs_hash, state.hair_so_verts, out_verts))
          {
             state.stat_hair_so_shared++;
@@ -3480,6 +3489,8 @@ namespace DXRPasses
             << "  \"so_left_out_characters\": " << state.stat_so_left_out.load() << ",\n"
             << "  \"so_oversized_draws\": " << state.stat_so_oversized.load() << ",\n"
             << "  \"hair_so_shared_draws\": " << state.stat_hair_so_shared.load() << ",\n"
+            << "  \"hair_so_early\": { \"draws\": " << DLAA::early_draws.load() << ", \"verts\": " << DLAA::early_vertices.load() << " },\n"
+            << "  \"hair_so_reused_by_dlaa\": { \"draws\": " << DLAA::reused_draws.load() << ", \"verts\": " << DLAA::reused_vertices.load() << " },\n"
             << "  \"cutout_instances\": " << sc.stat_cutout_inst.load() << ",\n"
             << "  \"cutout_textures\": " << sc.stat_cutout_tex.load() << ",\n"
             << "  \"instances_without_t0\": " << sc.stat_inst_no_handle.load() << ",\n"

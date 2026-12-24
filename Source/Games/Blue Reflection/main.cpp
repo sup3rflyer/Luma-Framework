@@ -56,6 +56,7 @@
 #include "includes\frame_pacing.h"
 #include "includes\native_settings_ui.h"
 #if DEVELOPMENT
+#include "includes\event_launcher.h"
 #include "includes\dev_ipc.h"
 #endif
 
@@ -249,7 +250,8 @@ namespace
 
    inline void OnAutoplayHudOverlay(reshade::api::effect_runtime* runtime)
    {
-      QoLTools::DrawAutoplayOverlay(DebugTools::hide_hud);
+      QoLTools::autoplay_button_family = ControllerPrompts::GetActiveFamily();
+      QoLTools::DrawAutoplayIndicator(DebugTools::hide_hud, runtime);
       if (DeviceData* const device_data = runtime->get_device()->get_private_data<DeviceData>()) NativeSettingsUI::DrawOverlay(runtime, *device_data);
    }
 
@@ -743,6 +745,12 @@ public:
       PostUpgrades::OnFrameTick(game_device_data.post_upgrades_state, CameraTools::Get().last_dt);
       WindowFix::OnPresent();
       ControllerPrompts::OnPresent();
+      {
+         static int last_prompt_family = 0;
+         const int family = ControllerPrompts::GetActiveFamily();
+         if (last_prompt_family != 0 && family != last_prompt_family) VectorFonts::NotifyIconsChanged();
+         last_prompt_family = family;
+      }
       if (!game_device_data.seen_deferred_context.load(std::memory_order_acquire))
       {
          game_device_data.post_composite_drawn = false;
@@ -797,6 +805,7 @@ public:
       }
       CullingFix::OnPresent(buffer_upgrades && DXRPasses::AnyEnabled() && game_device_data.dxr_state.dev.ready && game_device_data.dxr_state.pipelines_loaded, buffer_upgrades && Shadows::camera_fade_sphere);
 #if DEVELOPMENT
+      EventLauncher::OnPresent();
       DevIPC::OnPresent(native_device, device_data, game_device_data.dxr_state);
       FrameSnapshot::extra_writer = [&](const std::filesystem::path& folder) { DXRPasses::WriteSnapshotExtras(folder, game_device_data.dxr_state); };
       FrameSnapshot::OnPresent(native_device, cb_luma_global_settings.FrameIndex);
@@ -1158,7 +1167,7 @@ public:
          if (QoLTools::sprint_enabled)
          {
             ImGui::Indent();
-            draw_slider("Sprint Speed", QoLTools::sprint_multiplier, 1.10f, 2.00f, 1.45f, "QoLSprintSpeed", nullptr, "%.2fx");
+            draw_slider("Sprint Speed", QoLTools::sprint_multiplier, 1.00f, 4.00f, 1.45f, "QoLSprintSpeed", nullptr, "%.2fx");
             draw_checkbox("Always Sprint", QoLTools::always_sprint, "QoLAlwaysSprint", "Automatically sprints whenever moving at full tilt.");
             ImGui::Unindent();
          }
@@ -1172,9 +1181,9 @@ public:
          if (QoLTools::cutscene_autoplay)
          {
             ImGui::Indent();
-            draw_slider("Autoplay Pause Delay", QoLTools::autoplay_delay_sec, 0.2f, 4.0f, 1.2f, "QoLAutoplayDelay", nullptr, "%.1f s");
+            draw_slider("Autoplay Pauses", QoLTools::autoplay_delay_sec, 0.2f, 4.0f, 1.0f, "QoLAutoplayDelay", nullptr, "%.2fx");
             draw_checkbox("Autoplay On-Screen Indicator", QoLTools::autoplay_indicator, "QoLAutoplayIndicator",
-               "Shows a subtle '>> AUTO' indicator in the bottom-right corner while Cutscene Autoplay is active during dialogue.");
+               "Shows an AUTO badge in the top right corner during dialogue. Its diamond fills up until the next line, and pulses while a voice is speaking.");
             ImGui::Unindent();
          }
          draw_checkbox("Faster Battles (F6)", QoLTools::battle_speed_enabled, "QoLBattleSpeed",
@@ -1417,6 +1426,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       reshade::unregister_event<reshade::addon_event::update_texture_region_command>(OnUpdateTextureRegionCommandEvent);
       const bool process_terminating = (lpReserved != nullptr);
       NativeSettingsUI::Shutdown(process_terminating);
+#if DEVELOPMENT
+      EventLauncher::Shutdown(process_terminating);
+#endif
       QoLTools::Shutdown(process_terminating);
       FastLoad::Shutdown(process_terminating);
       VectorFonts::Shutdown(process_terminating);

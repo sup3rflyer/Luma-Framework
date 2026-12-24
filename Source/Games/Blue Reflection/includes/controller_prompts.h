@@ -369,10 +369,30 @@ namespace ControllerPrompts
       reshade::unregister_event<reshade::addon_event::update_texture_region_command>(OnUpdateTextureRegionCommand);
    }
 
-   // All pixel shaders of the game's "layout" package that sample a picture, always from t0. The layouts are drawn with nothing else
+   // All pixel shaders that draw controller button icons (layout, vertexcolormodtex*, and BLUE_REFLECTION 2D textured shaders, all sample t0)
    constexpr bool IsLayoutShader(uint32_t pixel_shader_hash)
    {
-      return pixel_shader_hash == 0xE2A52FDEu || pixel_shader_hash == 0xC470F509u || pixel_shader_hash == 0xEF34DEF9u || pixel_shader_hash == 0x44DEA51Bu || pixel_shader_hash == 0x0EE451C3u;
+      switch (pixel_shader_hash)
+      {
+      case 0xE2A52FDEu: // layout ps#34
+      case 0xC470F509u: // layout ps#33
+      case 0xEF34DEF9u: // layout ps#35
+      case 0x44DEA51Bu: // layout ps#36
+      case 0x0EE451C3u: // layout ps#37
+      case 0xECB3BF43u: // vertexcolormodtex2d
+      case 0xA254AC39u: // vertexcolormodtexhdroff2d
+      case 0xA679E920u: // vertexcolormodtex / vertexcolormodtexhdroff
+      case 0x5D15CFEEu: // BLUE_REFLECTION ps#2
+      case 0xF169ED6Cu: // BLUE_REFLECTION ps#3
+      case 0x987DC89Cu: // BLUE_REFLECTION ps#4
+      case 0x9C6A6911u: // BLUE_REFLECTION ps#5
+      case 0xC08AEF45u: // BLUE_REFLECTION ps#6
+      case 0x679E15B7u: // BLUE_REFLECTION ps#31
+      case 0x639234B9u: // ipu ps#1
+         return true;
+      default:
+         return false;
+      }
    }
 
    // 1 to 3
@@ -418,7 +438,34 @@ namespace ControllerPrompts
 
       DrawScope(ID3D11Device* device, ID3D11DeviceContext* native_context, uint32_t pixel_shader_hash)
       {
-         if (!IsLayoutShader(pixel_shader_hash) || matched_textures.load(std::memory_order_acquire) == 0) return;
+         if (matched_textures.load(std::memory_order_acquire) == 0) return;
+         if (!IsLayoutShader(pixel_shader_hash))
+         {
+#if DEVELOPMENT
+            // Diagnostic: catch any unknown shader that binds a tagged button icon at t0 so we never miss a UI pass
+            if (pixel_shader_hash != 0 && swapped_draws.load(std::memory_order_relaxed) == 0)
+            {
+               com_ptr<ID3D11ShaderResourceView> probe;
+               native_context->PSGetShaderResources(0, 1, &probe);
+               if (probe)
+               {
+                  com_ptr<ID3D11Resource> res;
+                  probe->GetResource(&res);
+                  if (res && GetSlot(res.get()) != icon_count)
+                  {
+                     static std::atomic<uint32_t> logged_hash = 0;
+                     if (logged_hash.exchange(pixel_shader_hash) != pixel_shader_hash)
+                     {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "Blue Reflection ControllerPrompts: tagged icon drawn by unlisted PS 0x%08X", pixel_shader_hash);
+                        reshade::log::message(reshade::log::level::warning, msg);
+                     }
+                  }
+               }
+            }
+#endif
+            return;
+         }
          native_context->PSGetShaderResources(0, 1, &original);
          if (!original) return;
          com_ptr<ID3D11Resource> resource;

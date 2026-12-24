@@ -369,6 +369,8 @@ void main(uint3 id : SV_DispatchThreadID)
                      float3 col = max(texSample.rgb, 0.0);
                      // Smoothly blend wispy hair/alpha-cutout dark fringes toward sub.albedo rather than turning black
                      float alphaGuard = ((sub.flags & 1u) != 0u) ? (1.0 - smoothstep(0.05, 0.35, texSample.a)) : (1.0 - smoothstep(0.02, 0.15, texSample.a));
+                     // Alpha is only opacity for hair and cutouts. On skin it is a mask, 0 around the eyes: the dark lashes there have to stay dark
+                     if ((sub.flags & 7u) == 4u) alphaGuard = 0.0;
                      float isDarkMargin = alphaGuard * (1.0 - smoothstep(0.002, 0.04, dot(col, col)));
                      albedo = lerp(col, albedo, isDarkMargin);
                   }

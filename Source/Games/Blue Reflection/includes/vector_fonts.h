@@ -20,8 +20,8 @@
 // The game draws every text box into three textures (text, outline, shadow) that have one pixel per unit of its 1920x1080 layout, from glyphs that
 // are about twice as large as that. At 4K those textures are stretched again when they are drawn on the screen, which is what makes text soft.
 //  - Phase 1: the textures of new text boxes are S times larger (S = output height / 1080), and all that is drawn into them is scaled by S.
-//    The layout never finds out: everything that reads the size of such a texture gets the logical size. Outlines and shadows are offsets in
-//    logical units that the game adds to the glyph positions before we scale them, so they keep their size on the screen.
+//    The layout never finds out: everything that reads the size of such a texture gets the logical size. The game gives all three textures the
+//    same glyph positions (0x00DB3330 only adds the offsets of outlines and shadows when it isn't called by 0x00DB34B0), so they stay aligned.
 //  - Phase 2: the game cuts the bearings and the size of every glyph down to whole logical units, which are S pixels now. We put the fractions back.
 //    The pen stays where the game has it, so spacing and line breaks don't change.
 // All sites are only used if all of their bytes are the expected ones.
@@ -49,6 +49,7 @@ namespace VectorFonts
       int32_t logical_width = 0, logical_height = 0;
       Plan wanted; // Before the budget was checked, so that a box that didn't fit isn't created again each time
       Plan actual;
+      uint32_t icon_generation = 0; // Redraws cached inline button icons when controller prompt family changes
       uint64_t Bytes() const { return uint64_t(actual.width) * uint64_t(actual.height) * 4u; } // 8 bits per channel, no mips
    };
 
@@ -85,6 +86,8 @@ namespace VectorFonts
    }
 
    inline std::atomic<bool> scale_active = false, exact_active = false; // Copies of the settings for the game's threads
+   inline std::atomic<uint32_t> icon_generation = 0;
+   inline void NotifyIconsChanged() { icon_generation.fetch_add(1, std::memory_order_relaxed); }
    inline std::atomic<uint32_t> active_calls = 0;
    // For the interface and the dev tools
    inline std::atomic<bool> phase1_ok = false, phase2_ok = false;
@@ -92,6 +95,31 @@ namespace VectorFonts
    inline std::atomic<uint32_t> tracked_textures = 0, native_fallbacks = 0;
    inline std::atomic<uint64_t> tracked_bytes = 0;
    inline std::atomic<uint64_t> scaled_passes_count = 0, exact_glyphs_count = 0, scaled_icons_count = 0;
+   // Why glyphs of scaled text boxes stayed at the game's positions. Off: switched off. Squashed, Vertical, Faded: not supported (see "OnGlyphTransformed").
+   // NoGlyph: the font's record wasn't found, which should never happen. Small: less than a pixel. Mismatch: not where the font's record puts it, which should never happen either
+   enum ExactReject : uint32_t { Off, Squashed, Vertical, Faded, NoGlyph, Small, Mismatch, ExactRejectCount };
+   constexpr const char* kExactRejectNames[ExactRejectCount] = { "off", "squashed", "vertical", "faded", "no_glyph", "small", "mismatch" };
+   inline std::atomic<uint64_t> exact_rejects[ExactRejectCount] = {};
+   inline std::atomic<uint32_t> line_squashed = 0, line_faded = 0;
+   inline std::atomic<float> line_min_scale_x = 1.f;
+   inline void ResetLineMetrics()
+   {
+      line_squashed.store(0, std::memory_order_relaxed);
+      line_faded.store(0, std::memory_order_relaxed);
+      line_min_scale_x.store(1.f, std::memory_order_relaxed);
+   }
+   inline void RecordLineScaleX(float sx)
+   {
+      if (!(sx > 0.f && sx < 1.f)) return;
+      float cur = line_min_scale_x.load(std::memory_order_relaxed);
+      while (sx < cur && !line_min_scale_x.compare_exchange_weak(cur, sx, std::memory_order_relaxed)) {}
+   }
+   inline void Reject(ExactReject reason)
+   {
+      exact_rejects[reason].fetch_add(1, std::memory_order_relaxed);
+      if (reason == Squashed) line_squashed.fetch_add(1, std::memory_order_relaxed);
+      else if (reason == Faded) line_faded.fetch_add(1, std::memory_order_relaxed);
+   }
 
    inline float TotalVramMB() { return float(double(tracked_bytes.load(std::memory_order_relaxed)) / (1024. * 1024.)); }
 
@@ -131,7 +159,7 @@ namespace VectorFonts
    struct ExactQuad
    {
       const int32_t* owner = nullptr; // The game's integer positions
-      float positions[8] = {};
+      float positions[8] = {}, uvs[8] = {};
    };
    inline thread_local ExactQuad exact_quad;
 
@@ -213,6 +241,7 @@ namespace VectorFonts
       box.logical_width = width;
       box.logical_height = height;
       box.wanted = box.actual = PlanFor(width, height, WantedScale());
+      box.icon_generation = icon_generation.load(std::memory_order_relaxed);
       if (box.actual.scale > 1.f && tracked_bytes.load(std::memory_order_relaxed) + box.Bytes() > kMaxTotalBytes)
       {
          box.actual = { width, height, 1.f };
@@ -262,7 +291,8 @@ namespace VectorFonts
       const ActiveCallGuard guard;
       BoxTexture box;
       if (!Find(ctx.rax, box)) return;
-      const bool outdated = box.wanted != PlanFor(box.logical_width, box.logical_height, WantedScale());
+      const bool outdated = box.wanted != PlanFor(box.logical_width, box.logical_height, WantedScale())
+         || box.icon_generation != icon_generation.load(std::memory_order_relaxed);
       fake_texture.width = outdated ? uint16_t(0xFFFF) : uint16_t(box.logical_width);
       fake_texture.height = uint16_t(box.logical_height);
       ctx.rax = reinterpret_cast<uintptr_t>(&fake_texture);
@@ -289,7 +319,7 @@ namespace VectorFonts
       UseLogicalSize(ctx.r15);
    }
 
-   // 0x00DB34B0: draws one of the three textures (1 outline, 2 shadow, 4 text). The viewport is the real size of the texture
+   // 0x00DB34B0: draws one of the three textures (1 shadow, 2 outline, 4 text), all with the same glyph positions. The viewport is the real size of the texture
    inline uint8_t OnTextPass(void* renderer, uint32_t mask, void* cache, void* texture, uintptr_t a5, void* style, void* a7)
    {
       const ActiveCallGuard guard;
@@ -314,7 +344,7 @@ namespace VectorFonts
       float scaled[8];
       for (uint32_t i = 0; i < 8; i++)
          scaled[i] = (exact ? exact_quad.positions[i] : float(positions[i])) * (i % 2 == 0 ? active_scale_x : active_scale_y);
-      s.emit_float(context, scaled, uvs, colors, z);
+      s.emit_float(context, scaled, exact ? exact_quad.uvs : uvs, colors, z);
       if (exact) exact_glyphs_count.fetch_add(1, std::memory_order_relaxed);
    }
 
@@ -337,19 +367,25 @@ namespace VectorFonts
       int8_t left, baseline;
    };
 
-   // The game: x0 = pen + trunc(left * scale_x), y0 = pen - trunc(baseline * scale_y), x1 = x0 + trunc(width * scale_x), y1 = y0 + trunc(height * scale_y).
-   // False if the quad doesn't have that size, because it was clipped or comes from something else
-   inline bool ExactPositions(const GlyphMetrics& glyph, float scale_x, float scale_y, const int32_t p[8], float out[8])
+   // One axis of a glyph. The game's edges (before clipping), the exact ones, what the box shows, and the texture coordinates of the glyph
+   struct ExactAxis
    {
-      if (p[2] != p[6] || p[3] != p[1] || p[4] != p[0] || p[5] != p[7]) return false;
-      const float width = float(glyph.width) * scale_x, height = float(glyph.height) * scale_y;
-      if (!(width >= 1.f && width < 4096.f && height >= 1.f && height < 4096.f)) return false;
-      if (p[6] - p[0] != int32_t(width) || p[7] - p[1] != int32_t(height)) return false;
-      const float left = float(glyph.left) * scale_x, baseline = float(glyph.baseline) * scale_y;
-      const float x0 = float(p[0]) + (left - std::trunc(left)), y0 = float(p[1]) - (baseline - std::trunc(baseline));
-      const float x1 = x0 + width, y1 = y0 + height;
-      const float exact[8] = { x0, y0, x1, y0, x0, y1, x1, y1 };
-      std::memcpy(out, exact, sizeof(exact));
+      int32_t game[2];
+      float exact[2];
+      int32_t clip[2];
+      float uv[2];
+   };
+
+   // Cuts the glyph off where the game does. Where the game shows all of it the fractions must not push it out of the box (letters have no margin at the
+   // bottom of their cell), so that edge stops there. "edges" are the ones that the game is about to draw. False if they are not from this glyph
+   inline bool ClipAxis(const ExactAxis& a, int32_t edge0, int32_t edge1, float out_edges[2], float out_uvs[2])
+   {
+      if (edge0 != (std::max)(a.game[0], a.clip[0]) || edge1 != (std::min)(a.game[1], a.clip[1])) return false;
+      const float uv_per_unit = (a.uv[1] - a.uv[0]) / (a.exact[1] - a.exact[0]);
+      out_edges[0] = (std::max)(a.exact[0], float(a.clip[0]));
+      out_edges[1] = (std::min)(a.exact[1], float(a.clip[1]));
+      out_uvs[0] = a.game[0] < a.clip[0] ? a.uv[0] + (out_edges[0] - a.exact[0]) * uv_per_unit : a.uv[0];
+      out_uvs[1] = a.game[1] > a.clip[1] ? a.uv[0] + (out_edges[1] - a.exact[0]) * uv_per_unit : a.uv[1];
       return true;
    }
 
@@ -361,10 +397,12 @@ namespace VectorFonts
       return value;
    }
 
-   // Finds the glyph that a quad was made from, the same way as the game does (0x00DC9DD0)
-   inline bool FindGlyph(uintptr_t renderer, uintptr_t quad, GlyphMetrics& out)
+   // Finds the glyph that a quad was made from, the same way as the game does (0x00DC9DD0).
+   // The renderer has its glyph cache at +0x88 only while quads are added. 0x00DC9280 moves it to +0x80 and clears +0x88 before anything is drawn, and
+   // that is also where the code that draws gets the texture of the glyphs from
+   inline bool FindGlyph(uintptr_t renderer, uintptr_t quad, GlyphMetrics& out, float out_uv[4])
    {
-      const uintptr_t cache = Read<uintptr_t>(renderer + 0x88u), node = Read<uintptr_t>(quad + 0x10u);
+      const uintptr_t cache = Read<uintptr_t>(renderer + 0x80u), node = Read<uintptr_t>(quad + 0x10u);
       if (cache == 0 || node == 0) return false;
       const uintptr_t file = Read<uintptr_t>(cache + 0x10u);
       const uintptr_t font = file != 0 ? Read<uintptr_t>(file + 0x18u) : 0;
@@ -373,18 +411,51 @@ namespace VectorFonts
       const uintptr_t face = font + Read<uint32_t>(font + 0x20u + ((key >> 16) & 0xFFu) * 4u);
       const uint32_t index = Read<uint16_t>(face + (key & 0xFFFFu) * 2u);
       out = Read<GlyphMetrics>(face + 0x20000u + index * 12u);
+      std::memcpy(out_uv, reinterpret_cast<const void*>(node), 16);
       return true;
    }
 
-   inline void PrepareExactQuad(uintptr_t renderer, uintptr_t quad, const int32_t* positions, const uint32_t* colors)
+   // The game: x0 = pen + trunc(left * scale_x), y0 = pen - trunc(baseline * scale_y), x1 = x0 + trunc(width * scale_x), y1 = y0 + trunc(height * scale_y).
+   // "offset_x", "offset_y": of the line. "positions" are the sum, clipped
+   inline void PrepareExactQuad(uintptr_t renderer, uintptr_t quad, int32_t offset_x, int32_t offset_y, const int32_t* positions, const uint32_t* colors)
    {
       exact_quad.owner = nullptr;
-      if (!(active_text_scale > kMinScale) || !exact_active.load(std::memory_order_relaxed)) return;
-      if (Read<uint32_t>(renderer + 0x50u) != 0) return; // Vertical text has other bearings
-      if (std::memcmp(colors, reinterpret_cast<const void*>(quad + 0x1Cu), 16) != 0) return; // Fades out at the edge of the box, which was calculated from these positions
+      if (!(active_text_scale > kMinScale)) return;
+      if (!exact_active.load(std::memory_order_relaxed)) return Reject(Off);
+      if (Read<uint32_t>(renderer + 0x50u) != 0) return Reject(Vertical); // Has other bearings
+      if (std::memcmp(colors, reinterpret_cast<const void*>(quad + 0x1Cu), 16) != 0) return Reject(Faded); // At the edge of the box, which was calculated from these positions
       GlyphMetrics glyph;
-      if (!FindGlyph(renderer, quad, glyph)) return;
-      if (ExactPositions(glyph, Read<float>(renderer + 0x24u), Read<float>(renderer + 0x28u), positions, exact_quad.positions)) exact_quad.owner = positions;
+      float uv[4]; // u0, v0, u1, v1
+      if (!FindGlyph(renderer, quad, glyph, uv)) return Reject(NoGlyph);
+      const float scale_x = Read<float>(renderer + 0x24u), scale_y = Read<float>(renderer + 0x28u);
+      const float width = float(glyph.width) * scale_x, height = float(glyph.height) * scale_y;
+      if (!(width >= 1.f && width < 4096.f && height >= 1.f && height < 4096.f)) return Reject(Small);
+      const float left = float(glyph.left) * scale_x, baseline = float(glyph.baseline) * scale_y;
+
+      ExactAxis x = { { Read<int32_t>(quad) + offset_x, Read<int32_t>(quad + 8u) + offset_x }, {}, { -(1 << 24), 1 << 24 }, { uv[0], uv[2] } };
+      ExactAxis y = { { Read<int32_t>(quad + 4u) + offset_y, Read<int32_t>(quad + 12u) + offset_y }, {}, { -(1 << 24), 1 << 24 }, { uv[1], uv[3] } };
+      if (x.game[1] - x.game[0] != int32_t(width) || y.game[1] - y.game[0] != int32_t(height)) return Reject(Mismatch);
+      x.exact[0] = float(x.game[0]) + (left - std::trunc(left));
+      x.exact[1] = x.exact[0] + width;
+      y.exact[0] = float(y.game[0]) - (baseline - std::trunc(baseline));
+      y.exact[1] = y.exact[0] + height;
+      if (Read<uint8_t>(renderer + 0x44u) != 0)
+      {
+         x.clip[0] = Read<int32_t>(renderer + 0x34u);
+         y.clip[0] = Read<int32_t>(renderer + 0x38u);
+         x.clip[1] = Read<int32_t>(renderer + 0x3Cu);
+         y.clip[1] = Read<int32_t>(renderer + 0x40u);
+      }
+      float px[2], py[2], u[2], v[2];
+      if (!ClipAxis(x, positions[0], positions[6], px, u) || !ClipAxis(y, positions[1], positions[7], py, v)) return Reject(Mismatch);
+      for (uint32_t i = 0; i < 4; i++)
+      {
+         exact_quad.positions[i * 2] = px[i % 2];
+         exact_quad.positions[i * 2 + 1] = py[i / 2];
+         exact_quad.uvs[i * 2] = u[i % 2];
+         exact_quad.uvs[i * 2 + 1] = v[i / 2];
+      }
+      exact_quad.owner = positions;
    }
 
    // 0x00DC9191 in 0x00DC8CF0, which draws a line of text: movss xmm0, [rbx+rsi+0x18], after the quad was clipped and colored, and right before 0x00A18AF0
@@ -393,15 +464,22 @@ namespace VectorFonts
       const ActiveCallGuard guard;
       exact_quad.owner = nullptr;
       // The last arguments of the function: lines that are too long for their box are squashed, and have their glyphs at rounded positions
-      if (Read<float>(ctx.rbp + 0xB0u) != 1.f || Read<float>(ctx.rbp + 0xB8u) != 1.f) return;
-      PrepareExactQuad(ctx.rdi, ctx.rbx + ctx.rsi, reinterpret_cast<const int32_t*>(ctx.rsp + 0x58u), reinterpret_cast<const uint32_t*>(ctx.rsp + 0x48u));
+      const float line_sx = Read<float>(ctx.rbp + 0xB0u), line_sy = Read<float>(ctx.rbp + 0xB8u);
+      if (line_sx != 1.f || line_sy != 1.f)
+      {
+         RecordLineScaleX(line_sx);
+         if (active_text_scale > kMinScale) Reject(Squashed);
+         else line_squashed.fetch_add(1, std::memory_order_relaxed);
+         return;
+      }
+      PrepareExactQuad(ctx.rdi, ctx.rbx + ctx.rsi, Read<int32_t>(ctx.rbp + 0xA0u), Read<int32_t>(ctx.rbp + 0xA8u), reinterpret_cast<const int32_t*>(ctx.rsp + 0x58u), reinterpret_cast<const uint32_t*>(ctx.rsp + 0x48u));
    }
 
    // 0x00DC8C48 in 0x00DC8AA0: the same without a transform. Nothing in the game calls it
    inline void OnGlyphPlain(safetyhook::Context& ctx)
    {
       const ActiveCallGuard guard;
-      PrepareExactQuad(ctx.rdi, ctx.rbx + ctx.rsi, reinterpret_cast<const int32_t*>(ctx.rbp - 0x19u), reinterpret_cast<const uint32_t*>(ctx.rbp - 0x29u));
+      PrepareExactQuad(ctx.rdi, ctx.rbx + ctx.rsi, 0, 0, reinterpret_cast<const int32_t*>(ctx.rbp - 0x19u), reinterpret_cast<const uint32_t*>(ctx.rbp - 0x29u));
    }
 
    // --- Installation ---
@@ -440,9 +518,11 @@ namespace VectorFonts
       // The end of 0x00A18AF0 with its call of 0x00A18660. Two other functions start with the same 129 bytes
       { 0x00A18B5Du, 0, 29, { 0xF3, 0x0F, 0x10, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x48, 0xF4, 0xF3, 0x0F, 0x11, 0x40, 0xC8, 0xE8, 0xEB, 0xFA, 0xFF, 0xFF, 0x48, 0x83, 0xC4, 0x58, 0xC3 } },
    };
-   // How a glyph is placed (0x00DCA680: scale, bearing, pen)
+   // How a glyph is placed (0x00DCA680: scale, bearing, pen), and where its cache is when it is drawn (0x00DC9280 moves it from +0x88 to +0x80, 0x00DC8CF0 reads it)
    constexpr Signature kPhase2Checks[] = {
       { 0x00DCA6BDu, 0, 32, { 0x41, 0x0F, 0xBE, 0x40, 0x02, 0x66, 0x0F, 0x6E, 0xC0, 0x0F, 0x5B, 0xC0, 0xF3, 0x0F, 0x59, 0xC1, 0xF3, 0x0F, 0x2C, 0xD0, 0x03, 0x51, 0x48, 0x03, 0x91, 0x90, 0x00, 0x00, 0x00, 0x41, 0x89, 0x12 } },
+      { 0x00DC92BAu, 0, 25, { 0x48, 0x8B, 0x83, 0x88, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x83, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x83, 0x80, 0x00, 0x00, 0x00 } },
+      { 0x00DC8D4Bu, 0, 20, { 0x4C, 0x8B, 0x89, 0x80, 0x00, 0x00, 0x00, 0x4D, 0x89, 0x7B, 0xC8, 0x41, 0x8B, 0xF0, 0x4C, 0x8B, 0xEA, 0x48, 0x8B, 0xF9 } },
    };
 
    inline bool Matches(const uint8_t* address, const uint8_t* expected, size_t size)
@@ -623,9 +703,18 @@ namespace VectorFonts
       }
    }
 
+   // For the interface and the dev tools, like "squashed 3, small 12"
+   inline std::string ExactRejects()
+   {
+      std::string text;
+      for (uint32_t i = 0; i < ExactRejectCount; i++)
+         if (const uint64_t n = exact_rejects[i].load(std::memory_order_relaxed)) text += std::format("{}{} {}", text.empty() ? "" : ", ", kExactRejectNames[i], n);
+      return text.empty() ? "none" : text;
+   }
+
    inline void DrawImGuiStatus()
    {
-      ImGui::Text("Text: %s | scale %.2fx, %u textures (%.0f MB, %u kept small) | %llu passes, %llu exact glyphs, %llu icons", Get().status.c_str(), output_scale.load(), tracked_textures.load(), TotalVramMB(),
-         native_fallbacks.load(), static_cast<unsigned long long>(scaled_passes_count.load()), static_cast<unsigned long long>(exact_glyphs_count.load()), static_cast<unsigned long long>(scaled_icons_count.load()));
+      ImGui::Text("Text: %s | scale %.2fx, %u textures (%.0f MB, %u kept small) | %llu passes, %llu exact glyphs (others: %s), %llu icons", Get().status.c_str(), output_scale.load(), tracked_textures.load(), TotalVramMB(),
+         native_fallbacks.load(), static_cast<unsigned long long>(scaled_passes_count.load()), static_cast<unsigned long long>(exact_glyphs_count.load()), ExactRejects().c_str(), static_cast<unsigned long long>(scaled_icons_count.load()));
    }
 }

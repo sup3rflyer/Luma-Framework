@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Package a Luma game addon locally, replicating the CI packaging
     (.github/workflows/build_and_release.yml "Create ZIP per addon").
@@ -52,6 +52,8 @@ function Copy-PackageShaders {
         if ($entry.PSIsContainer) {
             if ($Mount -eq $Project -and $entry.Name -like "Dump*") { continue }
             if ($entry.Name -in @("Unused", "Dev", "Sample", "Compiled")) { continue }
+            # DXR SM 6.5 shaders ship precompiled in root DXR\*.cso; omit duplicate .hlsl sources & dev-only Luma_BR_DXR_Viewport.hlsl from release zips.
+            if ($Mount -eq "Blue Reflection" -and -not $RelativePath -and $entry.Name -eq "DXR" -and $Config -notlike "Development-*") { continue }
             if (-not $RelativePath -and $Mount -eq "Global" -and $entry.Name -eq "Textures" -and -not $useLumaFastNoise) { continue }
             Copy-PackageShaders -Source $entry.FullName -Destination $destinationPath -Mount $Mount -RelativePath $relative
             continue

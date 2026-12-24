@@ -11,7 +11,7 @@ cbuffer Settings : register(b0)
 	float DepthOffset;  // 1 / distance = DepthOffset + depth * DepthScale
 	float DepthScale;
 	float SampleCount;
-	float Unused;
+	uint CutId;
 }
 
 #if STEP == 0
@@ -61,6 +61,6 @@ void main()
 	float place = 0.0;
 	for (uint k = 0; k < 7; k++) place += float(Weights[first + k]) * (float(first + k) + 0.5);
 	const bool seen = float(total) > SampleCount * 0.02; // As much as 0.1% of the picture in the middle, 2% in a corner
-	State.Store3(Result, uint3(seen && best > 0 ? asuint(Nearest * exp(place / float(best) / BinsPerLog)) : 0, best, total));
+	State.Store4(Result, uint4(seen && best > 0 ? asuint(Nearest * exp(place / float(best) / BinsPerLog)) : 0, best, total, CutId));
 }
 #endif

@@ -594,6 +594,7 @@ namespace CutsceneFocus
       uint32_t last_shot_sum = 0;
       std::atomic<uint32_t> game_thread = 0;
       std::atomic<uint64_t> last_tick_ms = 0;
+      std::atomic<bool> reset_requested = false;
 
       std::mutex mutex;                   // Of all below. Only held to copy, never during a call of D3D11 or of the game
       GameState published;
@@ -787,9 +788,29 @@ namespace CutsceneFocus
       g.cut_serial++;
    }
 
+   inline void RequestReset()
+   {
+      auto& s = Get();
+      s.reset_requested.store(true, std::memory_order_release);
+      const std::lock_guard lock(s.mutex);
+      SetEvent(s.published, -1);
+      s.published.line = s.published.speaker = -1;
+   }
+
+   inline void ConsumeReset(State& s)
+   {
+      if (!s.reset_requested.exchange(false, std::memory_order_acq_rel)) return;
+      SetEvent(s.live, -1);
+      s.live.line = s.live.speaker = -1;
+      s.last_shot_words = nullptr;
+      const std::lock_guard lock(s.mutex);
+      s.published = s.live;
+   }
+
    // On the thread of the game. "camera" is 0 if it isn't known
    inline void Tick(State& s, uintptr_t camera)
    {
+      ConsumeReset(s);
       GameState& g = s.live;
       if (camera) g.camera = camera;
       uintptr_t event = 0;
@@ -829,6 +850,7 @@ namespace CutsceneFocus
    {
       const ActiveCallGuard guard;
       auto& s = Get();
+      ConsumeReset(s);
       uint32_t operation, sum;
       int32_t argument;
       const void* words;
@@ -848,6 +870,7 @@ namespace CutsceneFocus
    {
       const ActiveCallGuard guard;
       auto& s = Get();
+      ConsumeReset(s);
       uint32_t operation, sum;
       int32_t argument;
       const void* words;
@@ -868,6 +891,7 @@ namespace CutsceneFocus
    {
       const ActiveCallGuard guard;
       auto& s = Get();
+      ConsumeReset(s);
       int line, speaker;
       if (!ReadBalloon(ctx.rcx, line, speaker)) return;
       s.live.line = line;
@@ -893,7 +917,11 @@ namespace CutsceneFocus
       auto& focus = *reinterpret_cast<float*>(stack + 0x44);
       auto& aperture = *reinterpret_cast<float*>(stack + 0x68);
       const float fov = *reinterpret_cast<const float*>(stack + 0x70);
+#ifndef BR_CUTSCENE_FOCUS_TEST
+      if (fix_4k_dof_scale && DepthOfField::enabled && OpaqueAlpha::enabled && height > 0) height = int32_t(kReferenceHeight);
+#else
       if (fix_4k_dof_scale && height > 0) height = int32_t(kReferenceHeight);
+#endif
       near_cm.store(*reinterpret_cast<const float*>(stack + 0x7C), std::memory_order_relaxed);
       far_cm.store(*reinterpret_cast<const float*>(stack + 0x5C), std::memory_order_relaxed);
 
@@ -1173,13 +1201,16 @@ namespace CutsceneFocus
       {
          com_ptr<ID3D11Buffer> buffer;
          std::atomic<uint32_t> cut = 0;
+         std::atomic<uint32_t> serial = 0;
          std::atomic<bool> pending = false;
+         uint32_t stale_polls = 0;
       };
       com_ptr<ID3D11Buffer> settings, bins;
       com_ptr<ID3D11UnorderedAccessView> bins_uav;
       Readback readbacks[3];
       uint32_t write_next = 0;
       uint32_t read_next = 0;
+      uint32_t next_serial = 1;
    };
 
    inline void RegisterShaders()
@@ -1202,10 +1233,13 @@ namespace CutsceneFocus
       {
          readback.buffer = nullptr;
          readback.cut.store(0, std::memory_order_relaxed);
+         readback.serial.store(0, std::memory_order_relaxed);
          readback.pending.store(false, std::memory_order_relaxed);
+         readback.stale_polls = 0;
       }
       state.write_next = 0;
       state.read_next = 0;
+      state.next_serial = 1;
       if (FAILED(device->CreateBuffer(&settings_desc, nullptr, &state.settings)) || FAILED(device->CreateBuffer(&bins_desc, nullptr, &state.bins))) return false;
       for (auto& readback : state.readbacks)
          if (FAILED(device->CreateBuffer(&staging_desc, nullptr, &readback.buffer))) return false;
@@ -1228,18 +1262,31 @@ namespace CutsceneFocus
          D3D11_MAPPED_SUBRESOURCE data;
          const HRESULT result = immediate->Map(readback.buffer.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &data);
          if (result == DXGI_ERROR_WAS_STILL_DRAWING) break;
-         const uint32_t cut = readback.cut.load(std::memory_order_relaxed);
-         float focus = 0.f;
+         const uint32_t expected_cut = readback.cut.load(std::memory_order_relaxed);
+         const uint32_t expected_serial = readback.serial.load(std::memory_order_relaxed);
+         uint32_t words[4] = {};
          if (SUCCEEDED(result))
          {
-            std::memcpy(&focus, data.pData, sizeof(focus));
+            std::memcpy(words, data.pData, sizeof(words));
             immediate->Unmap(readback.buffer.get(), 0);
          }
+         // On deferred contexts the command list may not have executed yet; wait until the GPU has written this dispatch's serial
+         if (SUCCEEDED(result) && words[3] != expected_serial)
+         {
+            if (++readback.stale_polls < 6) break;
+            readback.stale_polls = 0;
+            readback.pending.store(false, std::memory_order_release);
+            state.read_next = (slot + 1) % uint32_t(std::size(state.readbacks));
+            continue;
+         }
+         readback.stale_polls = 0;
          readback.pending.store(false, std::memory_order_release);
          state.read_next = (slot + 1) % uint32_t(std::size(state.readbacks));
          if (FAILED(result)) continue;
+         float focus = 0.f;
+         std::memcpy(&focus, &words[0], sizeof(focus));
          gpu_focus_cm.store(std::isfinite(focus) ? focus : 0.f, std::memory_order_relaxed);
-         gpu_focus_cut.store(cut, std::memory_order_release);
+         gpu_focus_cut.store(expected_cut, std::memory_order_release);
          gpu_reads.fetch_add(1, std::memory_order_relaxed);
       }
    }
@@ -1277,9 +1324,11 @@ namespace CutsceneFocus
       if (!views || FAILED(resource->QueryInterface(&texture))) return;
       D3D11_TEXTURE2D_DESC desc;
       texture->GetDesc(&desc);
+      const uint32_t dispatch_cut = cut_count.load(std::memory_order_acquire);
+      const uint32_t dispatch_serial = state.next_serial ? state.next_serial++ : (state.next_serial = 2, 1u);
       const UINT width = desc.Width / 8, height = desc.Height / 8;
-      const float settings_data[4] = { 1.f / zn, 1.f / zf - 1.f / zn, float(width * height), 0.f };
-      context->UpdateSubresource(state.settings.get(), 0, nullptr, settings_data, 0, 0);
+      struct { float offset, scale, count; uint32_t serial; } settings_data = { 1.f / zn, 1.f / zf - 1.f / zn, float(width * height), dispatch_serial };
+      context->UpdateSubresource(state.settings.get(), 0, nullptr, &settings_data, 0, 0);
 
       context->OMSetRenderTargets(0, nullptr, nullptr); // The depth buffer is an input
       DrawStateStack<DrawStateStackType::Compute> compute_state;
@@ -1303,7 +1352,8 @@ namespace CutsceneFocus
 
       const CD3D11_BOX box(result_offset, 0, 0, result_offset + result_size, 1, 1);
       context->CopySubresourceRegion(readback.buffer.get(), 0, 0, 0, 0, state.bins.get(), 0, &box);
-      readback.cut.store(cut_count.load(std::memory_order_acquire), std::memory_order_relaxed);
+      readback.cut.store(dispatch_cut, std::memory_order_relaxed);
+      readback.serial.store(dispatch_serial, std::memory_order_relaxed);
       readback.pending.store(true, std::memory_order_release);
       state.write_next = (state.write_next + 1) % uint32_t(std::size(state.readbacks));
       gpu_dispatches.fetch_add(1, std::memory_order_relaxed);

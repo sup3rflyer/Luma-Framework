@@ -729,7 +729,7 @@ namespace NativeSettingsUI
             c.settings.push_back(s);
          }
          c.settings.push_back(MakeToggle("QoLSprint", "Sprint", "Hold Shift or Right Trigger (or tap L3) to sprint across School and The Common with scaled run animation.", &QoLTools::sprint_enabled, true));
-         c.settings.push_back(MakeToggle("QoLAlwaysSprint", "Always Sprint", "Automatically sprints whenever moving at full tilt.", &QoLTools::always_sprint, false, needs_sprint));
+         c.settings.push_back(MakeSlider("QoLSprintSpeed", "Sprint Speed", "How much faster than running a sprint is (up to 4x). The run animation speeds up with it.", &QoLTools::sprint_multiplier, 1.45f, 1.f, 4.f, 0.05f, "%.2fx", needs_sprint));
          c.settings.push_back(MakeToggle("QoLCutsceneAutoplay", "Cutscene Autoplay", "Automatically advances dialogue after text and voice finish (also toggleable with RB in cutscenes or F7). Pauses on choices.", &QoLTools::cutscene_autoplay, false));
          c.settings.push_back(MakeToggle("QoLBattleSpeed", "Faster Battles", "Speeds up battles only (also toggleable anytime with F6). Exploration and cutscenes stay at normal speed.", &QoLTools::battle_speed_enabled, false));
          c.settings.push_back(MakeToggle("QoLDrawDistance", "Extended Draw Distance", "Increases NPC, prop, and effect visibility distance beyond the game's 100 m limit. Moderate GPU/CPU cost outdoors.", &QoLTools::extended_draw_distance, true));

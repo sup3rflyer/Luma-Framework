@@ -50,7 +50,7 @@ namespace DXR
       uint32_t tri_attr_offset = UINT32_MAX;
       uint32_t tex_index = 0;
       float    albedo[3] = { 0.55f, 0.52f, 0.50f };
-      uint32_t flags = 0; // bit 0 = is_hair
+      uint32_t flags = 0; // bit 0 = is_hair, bit 1 = alpha is opacity (cutout), bit 2 = true character
    };
    static_assert(sizeof(SubmeshMetaCPU) == 32, "SubmeshMetaCPU must match HLSL DXRSubmeshMeta (32 bytes)");
 
@@ -301,7 +301,7 @@ namespace DXR
       BlasKey uv_key;               // Static source VB/IB + TEXCOORD0 layout (UVs never deform during skinning!)
       uintptr_t tex_handle = 0;     // Bound PS t0 diffuse texture resource handle
       float albedo[3] = { 0.55f, 0.52f, 0.50f }; // Fallback linear average RGB from t0
-      uint32_t flags = 0;           // bit 0 = is_hair, bit 1 = has_uv_key
+      uint32_t flags = 0;           // bit 0 = is_hair, bit 1 = has_uv_key, bit 2 = true character, bit 3 = the pixel shader discards by the alpha of t0
    };
 
    struct DynUvEntry
@@ -2039,7 +2039,11 @@ namespace DXR
                   m.tri_attr_offset = EnsureDynamicSubmeshUVs(dev, s.uv_key, s.tri_count);
                // Tag alpha-cutout dynamic submeshes in skin_blas (e.g. wind-swaying Courtyard tree foliage cards!)
                // with bit 1 so RTReflections alpha-tests individual leaves instead of committing opaque diamond quads!
-               if ((m.flags & 1u) == 0u && m.tex_index > 0u && m.tri_attr_offset != UINT32_MAX && IsTextureAlphaCutout(s.tex_handle))
+               // Not for characters: the alpha of a face is a mask for its skin shading, and it is 0 all over the whites of the eyes and the lashes. The game's skin
+               // shaders never discard. Tested as a cutout, rays go through the eyes into the dark head, and reflections show an iris in a black hole.
+               // Only a draw that is recorded with bit 3 has alpha that means opacity.
+               const bool alpha_is_opacity = (s.flags & 4u) == 0u || (s.flags & 8u) != 0u;
+               if (alpha_is_opacity && (m.flags & 1u) == 0u && m.tex_index > 0u && m.tri_attr_offset != UINT32_MAX && IsTextureAlphaCutout(s.tex_handle))
                   m.flags |= 2u;
                dst[write_idx++] = m;
             }

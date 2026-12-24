@@ -10,7 +10,7 @@
 //  - The shadow mask of the whole screen (package "wid") is made by our shader instead, see "Luma_BR_ShadowMask". The same pass also writes the ambient light, which stays the game's.
 //  - Our mask reads its own set of maps: every caster is drawn a second time, into a map with four times the texels that stay on the same spot of the world, see "shadow_window.h".
 //  - Changing the render target for every draw is what costs time on the graphics card (10 ms and more per frame), not the drawing. So all versions of a map are drawn into one large texture, the sheet.
-//  - Every other shader that reads the maps is redirected to the sheet too ("OnShader", "ForwardScope"). So the game's own maps stay empty: nothing is drawn into them, or copied. As soon as something needs them they are filled again, see "need_legacy_shadow_copy".
+//  - Every other shader that reads the maps is redirected to the sheet too ("OnShader", "ForwardScope"). That includes the light that shines through skin, which finds the maps under other names ("sSSSTransmitMap"). So the game's own maps stay empty: nothing is drawn into them, or copied. As soon as something needs them they are filled again, see "need_legacy_shadow_copy".
 //  - The game only draws the maps that have casters. The others keep what was drawn into them last, until they are cleared. The sheets do the same, see "IsSharp" and "OnClear".
 //  - In the Heartscape the first map reaches 1600 to 3200 units far, so one texel covers up to 9 pixels in front of the camera. There, its casters are drawn a third time: the part of the map that is close to the camera, 2 to 4 times as large.
 namespace Shadows
@@ -20,6 +20,8 @@ namespace Shadows
    constexpr UINT game_left = sharp_size, game_size_max = 2048; // Columns of the sheet: our map, the game's, the enlarged part. The last two are missing where they aren't needed
    constexpr UINT depth_slot = 5, stencil_slot = 9, near_slot = 10, caster_constants_slot = 2; // Of the shadow mask pass. Our settings follow after the constants of the maps
    constexpr UINT forward_cb_slot = 6; // Free in forward _cll shaders (holds vSMOf[4], scSMD[4], scSM2D[4])
+   constexpr uint32_t skin_hash = 0x7F0FD154; // "dscharas4-cll", the light on skin. It measures in the shadow maps how much skin the light has to pass
+   constexpr UINT skin_slot = 5, skin_constants_size = 73 * 16, skin_offsets = 57 * 16; // "sSSSTransmitMap1" to 4, and "vCOffset[4]" in its constants: position in a map * xy + zw
    constexpr UINT gbuf_fade_cb_slot = 7; // Free in 4-MRT GBuffer shaders (holds universal near-lens fade sphere params)
 
    inline bool enabled = true, distance_blur = true, close_up = true, camera_fade_sphere = true;
@@ -31,7 +33,7 @@ namespace Shadows
    inline std::atomic<bool> game_maps_filled = false;   // In this frame
    inline bool keep_game_maps = false;                  // For snapshots whose shadow maps are read by the offline tests
 
-   // Pixel shaders that read the game's shadow maps, but couldn't be redirected. In none of the 299 that the game has
+   // Pixel shaders that read the game's shadow maps, but couldn't be redirected. In none of the 299 that the game has, and none of the 25 with "sSSSTransmitMap"
    inline std::atomic<uint32_t> unredirected_readers = 0;
    // The texture slots of all other pixel shaders. Now and then it is checked whether one of them has a shadow map in there, see "FindHiddenReader"
    inline std::shared_mutex texture_slots_mutex;
@@ -62,6 +64,8 @@ namespace Shadows
       uint8_t cascade_count = 4;
       bool has_spc_scl = false;
       bool has_fade_sphere = false;
+      int8_t transmit_slot = -1; // "sSSSTransmitMap", only in "pbb-*snsss_cll"
+      uint32_t other_slots = 0;  // The 2D textures that aren't redirected, see "FindHiddenReader"
       std::vector<uint8_t> code;
    };
    inline std::shared_mutex forward_code_mutex;
@@ -91,7 +95,7 @@ namespace Shadows
       return skinned_caster_vs.contains(vs_hash);
    }
 
-   struct ForwardSettings // Bound to cb6 in patched forward shaders (0..11 = cascades 0..3, 12..15 = Cascade 0 near_window, 16 = mrlr vAmbSpcScl, 17 = per-pixel Camera Fade-Sphere)
+   struct ForwardSettings // Bound to cb6 in patched forward shaders (0..11 = cascades 0..3, 12..15 = Cascade 0 near_window, 16 = mrlr vAmbSpcScl, 17 = per-pixel Camera Fade-Sphere, 18 = place of "sSSSTransmitMap")
    {
       float vSMOf[map_count][4];
       float scSMD[map_count][4];
@@ -102,6 +106,7 @@ namespace Shadows
       float near_window[4]; // xy = near width/height in texels, zw = near left/top (0 when inactive)
       float amb_spc_scl[4]; // rgb = mrlr vAmbSpcScl so stage camera-fade props match deferred twilight/indoor reflections
       float fade_sphere[4]; // x = R_inner (cm), y = 1 / (R_outer - R_inner), z = enabled (0/1), w = 0. Always off, see "ForwardScope"
+      float transmit[4];    // Position in the game's map * xy + zw is the one in the sheet
    };
 
    struct GBufferFadeSettings // Bound to cb7 in patched 4-MRT GBuffer shaders of the stage for the near-lens fade sphere
@@ -163,6 +168,8 @@ namespace Shadows
       uint64_t view_frame = 0;
       com_ptr<ID3D11BlendState> only_alpha, no_alpha;
       com_ptr<ID3D11Buffer> settings, forward_settings, gbuf_fade_cb;
+      com_ptr<ID3D11Buffer> skin_constants, skin_work, skin_places; // The game's constants of "skin_hash" with other "vCOffset", what they are put together in, and those
+      UINT skin_size = 0;
       std::unordered_map<uint32_t, com_ptr<ID3D11PixelShader>> forward_shaders;
       std::unordered_map<uint32_t, com_ptr<ID3D11PixelShader>> gbuf_fade_shaders;
       ID3D11Resource* last_mask_maps[map_count] = {};
@@ -229,6 +236,12 @@ namespace Shadows
       {
          const std::shared_lock lock(texture_slots_mutex);
          if (const auto it = texture_slots.find(shader_hash); it != texture_slots.end()) slots = it->second;
+      }
+      if (shader_hash == skin_hash) slots &= ~(15u << skin_slot); // "ForwardScope" takes care of these
+      else if (slots == 0)
+      {
+         const std::shared_lock lock(forward_code_mutex);
+         if (const auto it = forward_patched_code.find(shader_hash); it != forward_patched_code.end()) slots = it->second.other_slots;
       }
       if (slots == 0) return;
       com_ptr<ID3D11ShaderResourceView> srvs[32];
@@ -306,6 +319,65 @@ namespace Shadows
          if (i.opcode == op_dcl_resource && i.length >= 4 && (t[0] >> 11 & 31) == texture_2d && t[2] < 32) slots |= 1u << t[2];
       }
       return slots;
+   }
+
+   // The slot of a texture with this name, or -1
+   inline int FindTexture(const std::byte* shader_object, size_t shader_object_size, std::string_view name)
+   {
+      const auto read = [&](size_t offset)
+      {
+         uint32_t value = 0;
+         if (offset + 4 <= shader_object_size) std::memcpy(&value, shader_object + offset, 4);
+         return value;
+      };
+      const std::string_view object(reinterpret_cast<const char*>(shader_object), shader_object_size);
+      const uint32_t chunks = (std::min)(read(28), 32u);
+      for (uint32_t i = 0; i < chunks; i++)
+      {
+         const size_t chunk = read(32 + i * 4), body = chunk + 8;
+         if (read(chunk) != 0x46454452u) continue; // "RDEF"
+         const uint32_t count = (std::min)(read(body + 8), 256u);
+         for (uint32_t j = 0; j < count; j++)
+         {
+            const size_t binding = body + read(body + 12) + size_t(j) * 32, text = body + read(binding);
+            if (read(binding + 4) == 2u && text + name.size() < object.size() && object.substr(text, name.size()) == name && object[text + name.size()] == 0) return int(read(binding + 20)); // 2: texture
+         }
+      }
+      return -1;
+   }
+
+   // "pbb-*snsss_cll" (skin in the forward pass) has a single "sample" of "sSSSTransmitMap". Moves its position to the sheet. Only after "RedirectForwardShadows"
+   inline CharacterPatches::Tokens RedirectTransmit(const CharacterPatches::Tokens& source, uint32_t slot)
+   {
+      using namespace CharacterPatches;
+      std::vector<Instruction> code;
+      if (!Parse(source.data(), source.size(), code)) return {};
+      std::vector<Edit> edits;
+      uint32_t position = 0;
+      bool has_buffer = false, has_sample = false;
+      for (const Instruction& i : code)
+      {
+         const uint32_t* const t = source.data() + i.start;
+         if (i.opcode == op_dcl_constant_buffer && i.length == 4 && t[2] == forward_cb_slot)
+         {
+            edits.push_back({ i.start + 3, 1, { uint32_t(sizeof(ForwardSettings) / 16) } });
+            has_buffer = true;
+         }
+         if (i.opcode != op_sample) continue;
+         size_t operand = 1; // Then: result, position, texture, sampler. Two tokens each
+         while (operand < i.length && (t[operand - 1] >> 31) != 0) operand++;
+         if (operand + 8 != i.length || (t[operand + 4] & 0x000FF000u) != 0x00007000u || t[operand + 5] != slot) continue;
+         if (has_sample || !IsTemp(t + operand + 2)) return {};
+         has_sample = true;
+         if (!AddTemp(source.data(), code, edits, position)) return {};
+         Tokens move;
+         Add(move, op_mad, { Write(temp, position, mask_xy), Read(temp, t[operand + 3], (t[operand + 2] >> 4) & 0xFFu), Buffer(forward_cb_slot, 18u, xyxx), Buffer(forward_cb_slot, 18u, zwzz) });
+         edits.push_back({ i.start, 0, std::move(move) });
+         edits.push_back({ i.start + operand + 2, 2, Read(temp, position, xyxx) });
+      }
+      if (!has_buffer || !has_sample) return {};
+      std::stable_sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.start < b.start; });
+      return Apply(source.data(), source.size(), edits);
    }
 
    inline bool PatchIsgnSvPositionMask(std::vector<uint8_t>& container, uint8_t add_mask)
@@ -429,12 +501,16 @@ namespace Shadows
          return false;
       }
       bool fade_patched = false;
-      const CharacterPatches::Tokens patched = CharacterPatches::RedirectForwardShadows(reinterpret_cast<const uint32_t*>(code), size / sizeof(uint32_t), vsmof, scsmd, scsm2d, forward_cb_slot, vamb_param_reg, veye_reg, atcolor_reg, &fade_patched);
+      CharacterPatches::Tokens patched = CharacterPatches::RedirectForwardShadows(reinterpret_cast<const uint32_t*>(code), size / sizeof(uint32_t), vsmof, scsmd, scsm2d, forward_cb_slot, vamb_param_reg, veye_reg, atcolor_reg, &fade_patched);
+      const int transmit_slot = FindTexture(shader_object, shader_object_size, "sSSSTransmitMap");
+      if (transmit_slot >= 0 && !patched.empty()) patched = RedirectTransmit(patched, uint32_t(transmit_slot));
       if (patched.empty()) return false;
       std::vector<uint8_t> container = Patch::BuildPatchedContainer(shader_object, shader_object_size, size_t(code - shader_object), patched.data(), patched.size() * sizeof(uint32_t));
       if (container.empty()) return false;
+      uint32_t other_slots = GetTextureSlots(reinterpret_cast<const uint32_t*>(code), size / sizeof(uint32_t)) & ~(((1u << cascade_count) - 1u) << first_slot);
+      if (transmit_slot >= 0) other_slots &= ~(1u << transmit_slot);
       const std::unique_lock lock(forward_code_mutex);
-      if (forward_patched_code.emplace(shader_hash, ForwardShaderInfo{ first_slot, cascade_count, vamb_param_reg >= 0, fade_patched, std::move(container) }).second)
+      if (forward_patched_code.emplace(shader_hash, ForwardShaderInfo{ first_slot, cascade_count, vamb_param_reg >= 0, fade_patched, int8_t(transmit_slot), other_slots, std::move(container) }).second)
       {
          forward_patched++;
          if (fade_patched) fade_sphere_patched++;
@@ -1032,13 +1108,31 @@ namespace Shadows
       return true;
    }
 
+   // Where a position in the game's map (0 to 1) is in the sheet: * xy + zw. The upper end belongs to the last texel of the map, not to whatever is next to it in the sheet
+   inline void GetPlace(const DeviceState::Map& map, float place[4])
+   {
+      const ShadowWindow::Viewport& window = map.window.viewport;
+      constexpr double inside = 1. / 256.; // Texels
+      place[0] = float((double(window.width) - inside) / map.width);
+      place[1] = float((double(window.height) - inside) / sharp_size);
+      place[2] = float(double(window.left) / map.width);
+      place[3] = float(double(window.top) / sharp_size);
+   }
+
    // Redirects forward shadow-receiving shaders (glass, forward cloth, hair, stage camera-fade props) via cb6.
+   // The skin of the deferred pass ("skin_hash") too, by its own constants: so it doesn't matter whether the game's shader draws it or the one of "CharacterShading".
    struct ForwardScope
    {
       ForwardScope(ID3D11Device* device, ID3D11DeviceContext* new_context, DeviceState& state, uint32_t shader_hash, bool skip_shader_swap = false, float cam_dist = 320.f)
       {
+         if (shader_hash == skin_hash)
+         {
+            if (state.active) RedirectSkin(device, new_context, state);
+            return;
+         }
          if (!state.active && !camera_fade_sphere) return;
          uint8_t first_slot = 0, cascade_count = 0;
+         int transmit_slot = -1;
          bool has_spc_scl = false;
          ID3D11PixelShader* patched_ps = nullptr;
          {
@@ -1048,6 +1142,7 @@ namespace Shadows
             first_slot = it->second.first_slot;
             cascade_count = it->second.cascade_count;
             has_spc_scl = it->second.has_spc_scl;
+            if (!skip_shader_swap) transmit_slot = it->second.transmit_slot;
             if (!skip_shader_swap)
             {
                const auto [entry, added] = state.forward_shaders.try_emplace(shader_hash);
@@ -1149,6 +1244,21 @@ namespace Shadows
             fs.scSMD[i][0] = 1.f / sz; fs.scSMD[i][1] = 1.f / sz; fs.scSMD[i][2] = sz; fs.scSMD[i][3] = sz;
             fs.scSM2D[i][0] = -1.5f / sz; fs.scSM2D[i][1] = -1.5f / sz; fs.scSM2D[i][2] = 0.5f / sz; fs.scSM2D[i][3] = 0.5f / sz;
          }
+         com_ptr<ID3D11ShaderResourceView> transmit;
+         ID3D11ShaderResourceView* transmit_sheet = nullptr;
+         fs.transmit[0] = fs.transmit[1] = 1.f;
+         if (transmit_slot >= 0)
+         {
+            new_context->PSGetShaderResources(transmit_slot, 1, &transmit);
+            if (DeviceState::Map* const map = FindSharp(state, transmit.get()))
+            {
+               GetPlace(*map, fs.transmit);
+               // The game's position is half a texel of its map too far, as in "RedirectSkin"
+               for (int j = 0; j < 2; j++) fs.transmit[2 + j] -= 0.5f / map->size * fs.transmit[j];
+               transmit_sheet = map->sheet_srv.get();
+               any_sharp = true;
+            }
+         }
          const bool custom_spc_scl = has_spc_scl && (std::fabs(fs.amb_spc_scl[0] - 1.f) > 1e-3f || std::fabs(fs.amb_spc_scl[1] - 1.f) > 1e-3f || std::fabs(fs.amb_spc_scl[2] - 1.f) > 1e-3f);
          if (!any_sharp && !custom_spc_scl) return;
 
@@ -1176,6 +1286,12 @@ namespace Shadows
          ID3D11Buffer* cb = state.forward_settings.get();
          context->PSSetConstantBuffers(forward_cb_slot, 1, &cb);
          context->PSSetShaderResources(first_slot, cascade_count, bound);
+         if (transmit_sheet)
+         {
+            single_slot = transmit_slot;
+            orig_single = transmit;
+            context->PSSetShaderResources(single_slot, 1, &transmit_sheet);
+         }
          if (!skip_shader_swap)
          {
             context->PSGetShader(&orig_ps, nullptr, nullptr);
@@ -1190,16 +1306,107 @@ namespace Shadows
          ID3D11ShaderResourceView* srvs[map_count];
          for (UINT i = 0; i < slot_count; i++) srvs[i] = orig_srvs[i].get();
          context->PSSetShaderResources(slot_start, slot_count, srvs);
+         srvs[0] = orig_single.get();
+         if (single_slot >= 0) context->PSSetShaderResources(single_slot, 1, srvs);
          ID3D11Buffer* cb = orig_cb.get();
-         context->PSSetConstantBuffers(forward_cb_slot, 1, &cb);
+         context->PSSetConstantBuffers(cb_slot, 1, &cb);
       }
       ForwardScope(const ForwardScope&) = delete;
 
       ID3D11DeviceContext* context = nullptr;
-      UINT slot_start = 0, slot_count = 0;
+      UINT slot_start = 0, slot_count = 0, cb_slot = forward_cb_slot;
+      int single_slot = -1;
       com_ptr<ID3D11PixelShader> orig_ps;
       com_ptr<ID3D11Buffer> orig_cb;
-      com_ptr<ID3D11ShaderResourceView> orig_srvs[map_count];
+      com_ptr<ID3D11ShaderResourceView> orig_srvs[map_count], orig_single;
+
+   private:
+      static DeviceState::Map* FindSharp(DeviceState& state, ID3D11ShaderResourceView* srv)
+      {
+         if (!srv) return nullptr;
+         com_ptr<ID3D11Resource> resource;
+         srv->GetResource(&resource);
+         const auto it = state.maps.find(resource.get());
+         return it != state.maps.end() && IsSharp(state, it->second) ? &it->second : nullptr;
+      }
+
+      // The shader reads all four maps with "position * vCOffset.xy + vCOffset.zw" of the one that it needs, which nothing else uses. So the sheets take the place of the maps, and a copy
+      // of its constants with other "vCOffset" that of the game's. The copy is made on the graphics card, so it is complete even if "ConstantWatch" doesn't know the buffer yet
+      void RedirectSkin(ID3D11Device* device, ID3D11DeviceContext* new_context, DeviceState& state)
+      {
+         com_ptr<ID3D11ShaderResourceView> srvs[map_count];
+         new_context->PSGetShaderResources(skin_slot, map_count, &srvs[0]);
+         ID3D11ShaderResourceView* bound[map_count];
+         const DeviceState::Map* sharp[map_count];
+         bool any_sharp = false, any_skipped = false;
+         for (UINT i = 0; i < map_count; i++)
+         {
+            sharp[i] = FindSharp(state, srvs[i].get());
+            bound[i] = sharp[i] ? sharp[i]->sheet_srv.get() : srvs[i].get();
+            any_sharp |= sharp[i] != nullptr;
+            any_skipped |= sharp[i] && sharp[i]->skipped;
+         }
+         if (!any_sharp) return;
+         com_ptr<ID3D11Buffer> constants;
+         new_context->PSGetConstantBuffers(0, 1, &constants);
+         if (!constants || !CreateSkinBuffers(device, state, constants.get()))
+         {
+            if (any_skipped) LatchLegacy(state, "the constants for the light through skin can't be changed", skin_hash);
+            return;
+         }
+
+         float values[skin_constants_size / sizeof(float)];
+         const bool known = ConstantWatch::Get(constants.get(), sizeof(values), values);
+         float places[map_count][4] = {};
+         for (UINT i = 0; i < map_count; i++)
+         {
+            if (!sharp[i]) continue;
+            GetPlace(*sharp[i], places[i]);
+            // The game's are 1, 1 and half a texel, which is where its lookup is off by. Without that it is exact. Maps that don't exist have others
+            const float* const game = values + skin_offsets / sizeof(float) + i * 4;
+            const float texel = 1.f / sharp[i]->size;
+            if (!known || (game[0] == 1.f && game[1] == 1.f && std::fabs(game[2]) < texel && std::fabs(game[3]) < texel)) continue;
+            for (int j = 0; j < 2; j++)
+            {
+               places[i][2 + j] += places[i][j] * (std::max)(game[2 + j], 0.f);
+               places[i][j] *= game[j];
+            }
+         }
+         new_context->CopyResource(state.skin_work.get(), constants.get());
+         new_context->UpdateSubresource(state.skin_places.get(), 0, nullptr, places, 0, 0);
+         for (UINT i = 0; i < map_count; i++)
+         {
+            const D3D11_BOX box = { i * 16, 0, 0, i * 16 + 16, 1, 1 };
+            if (sharp[i]) new_context->CopySubresourceRegion(state.skin_work.get(), 0, skin_offsets + i * 16, 0, 0, state.skin_places.get(), 0, &box);
+         }
+         new_context->CopyResource(state.skin_constants.get(), state.skin_work.get());
+
+         context = new_context;
+         slot_start = skin_slot;
+         slot_count = map_count;
+         for (UINT i = 0; i < map_count; i++) orig_srvs[i] = srvs[i];
+         cb_slot = 0;
+         orig_cb = constants;
+         ID3D11Buffer* const buffer = state.skin_constants.get();
+         context->PSSetConstantBuffers(cb_slot, 1, &buffer);
+         context->PSSetShaderResources(skin_slot, map_count, bound);
+         forward_draws++;
+      }
+
+      static bool CreateSkinBuffers(ID3D11Device* device, DeviceState& state, ID3D11Buffer* constants)
+      {
+         D3D11_BUFFER_DESC desc;
+         constants->GetDesc(&desc);
+         if (desc.ByteWidth < skin_constants_size) return false;
+         if (state.skin_size == desc.ByteWidth) return true;
+         state.skin_size = 0;
+         state.skin_constants = state.skin_work = state.skin_places = nullptr;
+         // Parts of a buffer can only be copied if it isn't one for constants
+         const CD3D11_BUFFER_DESC own(desc.ByteWidth, D3D11_BIND_CONSTANT_BUFFER), work(desc.ByteWidth, D3D11_BIND_VERTEX_BUFFER), places(map_count * 16, D3D11_BIND_VERTEX_BUFFER);
+         if (FAILED(device->CreateBuffer(&own, nullptr, &state.skin_constants)) || FAILED(device->CreateBuffer(&work, nullptr, &state.skin_work)) || FAILED(device->CreateBuffer(&places, nullptr, &state.skin_places))) return false;
+         state.skin_size = desc.ByteWidth;
+         return true;
+      }
    };
 
    // Applies universal IGN-dithered 3D near-lens fade sphere to the 4-MRT GBuffer draws of the stage via cb7.

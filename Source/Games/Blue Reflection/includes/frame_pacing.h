@@ -1,5 +1,6 @@
 #pragma once
 
+#include <d3d10_1.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <intrin.h>
@@ -41,7 +42,6 @@ namespace FramePacing
    // User settings (persisted in ReShade.ini)
    inline PresentMode present_mode = PresentMode::LowLatencyVSync;
    inline float fps_limit = 60.0f;           // Used in VrrTearingPaced (0 = unlimited, 30..240 FPS)
-   inline bool unlock_cutscene_30fps = false; // Default OFF until live cutscene probe verifies speed/audio
 
    // Optional dev diagnostic hooks (KERNEL32!Sleep + dwmapi!DwmGetCompositionTimingInfo filtered to BLUE_REFLECTION.exe)
    // Disabled by default so normal play never intercepts KERNEL32!Sleep; enable live from Dev UI when probing frame caps.
@@ -49,6 +49,9 @@ namespace FramePacing
 
    // Native ktgl::CParticleEffect non-blocking readback fix (D3D11_MAP_FLAG_DO_NOT_WAIT on 4B staging readbacks)
    inline bool particle_nonblocking_readback = true;
+
+   // Updates the vertices of the engine's 2D lines without reading them back from the GPU first (see "OnLineBufferLock()")
+   inline bool buffer_lock_no_stall = true;
 
    // Shows the engine's NowLoading icon after 0.25 s instead of 1 s, so short room loads don't look like a freeze
    inline bool fast_loading_icon = true;
@@ -199,6 +202,10 @@ namespace FramePacing
       std::atomic<bool> particle_hook_ok = false;
       std::atomic<uint32_t> particle_stalls_avoided = 0;
       std::atomic<uint32_t> particle_active_calls = 0;
+      std::atomic<bool> buffer_lock_attempted = false;
+      std::atomic<bool> buffer_lock_hook_ok = false;
+      std::atomic<uint32_t> buffer_stalls_avoided = 0;
+      std::atomic<uint32_t> buffer_lock_active_calls = 0;
       std::atomic<int> sleep_active_calls = 0;
       std::atomic<uint32_t> on_present_count = 0;
 
@@ -251,6 +258,7 @@ namespace FramePacing
 #if ENABLE_SAFETYHOOK
       safetyhook::InlineHook present_hook;
       safetyhook::InlineHook present1_hook;
+      safetyhook::InlineHook get_device_hook;
       safetyhook::InlineHook xinput13_hook;
       safetyhook::InlineHook sleep_hook;
       safetyhook::InlineHook dwm_timing_hook;
@@ -259,6 +267,7 @@ namespace FramePacing
       safetyhook::MidHook particle_slot24_pre_hook;
       safetyhook::MidHook particle_slot24_post_hook;
       safetyhook::MidHook particle_buflock_map_hook;
+      safetyhook::MidHook buffer_lock_hook;
 #endif
    };
 
@@ -715,6 +724,84 @@ namespace FramePacing
       reshade::log::message(reshade::log::level::info, "Blue Reflection FramePacing: CParticleEffect non-blocking readback hooks active (5/5 verified)");
    }
 
+   // The engine's 2D lines (EXPrimLines2D) keep their vertices in CPU memory, and copy all of them to a dynamic vertex buffer after every change (0xD13AC0).
+   // They lock that buffer for reading and writing though (lock type 2), so the engine's lock (0xA1CEC0) creates a staging buffer, copies the vertex buffer to it and waits for the GPU to get there.
+   // Nothing ever reads the result: the copy overwrites the whole buffer. Lock type 3 is what the engine uses for that everywhere else, it maps dynamic buffers with D3D11_MAP_WRITE_DISCARD.
+   // The game only has one other lock of type 2 (0xD165A2). It is of a buffer that the GPU writes, and stays as it is.
+   constexpr uint32_t kEngineLockReadWrite = 2u;
+   constexpr uint32_t kEngineLockDiscard = 3u;
+   constexpr uint64_t kLineVertexSize = 0x1Cu;
+
+   inline void OnLineBufferLock(safetyhook::Context& ctx)
+   {
+      auto& s = Get();
+      s.buffer_lock_active_calls.fetch_add(1, std::memory_order_acquire);
+      if (buffer_lock_no_stall && static_cast<uint32_t>(ctx.r8) == kEngineLockReadWrite)
+      {
+         struct LineVertices
+         {
+            uint32_t first; // Always 0
+            uint32_t count;
+            const uint8_t* vertex_buffer; // ktgl::CDX11VertexBuffer. +0x20: size in bytes, +0x2C: dynamic
+            const void* data;
+         };
+         const auto* const lines = *reinterpret_cast<const LineVertices* const*>(ctx.rsp + 0x40);
+         const uint8_t* const vb = lines->vertex_buffer;
+         // Discarding is only right as long as the copy that follows covers the whole buffer
+         if (vb && vb[0x2C] != 0 && lines->first == 0u && lines->count != 0u && *reinterpret_cast<const uint64_t*>(vb + 0x20) == lines->count * kLineVertexSize)
+         {
+            ctx.r8 = kEngineLockDiscard;
+            s.buffer_stalls_avoided.fetch_add(1, std::memory_order_relaxed);
+         }
+      }
+      s.buffer_lock_active_calls.fetch_sub(1, std::memory_order_release);
+   }
+
+   // Only call once the game is presenting, SteamStub has unpacked its code by then
+   inline void TryInstallBufferLockFix()
+   {
+      auto& s = Get();
+      if (s.buffer_lock_attempted.load(std::memory_order_acquire)) return;
+      const std::lock_guard lock(s.init_mutex);
+      if (s.buffer_lock_attempted.load(std::memory_order_relaxed)) return;
+      s.buffer_lock_attempted.store(true, std::memory_order_release);
+
+      HMODULE exe = GetModuleHandleW(L"BLUE_REFLECTION.exe");
+      if (!exe) return;
+      const auto* base = reinterpret_cast<const uint8_t*>(exe);
+
+      // mov r8d, 2; mov rdx, [rsp+0x28]; mov rax, [rsp+0x40]; mov rcx, [rax+8]; call 0xA1CEA0
+      static constexpr uint8_t kLineLock[24] = { 0x41, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x54, 0x24, 0x28, 0x48, 0x8B, 0x44, 0x24, 0x40, 0x48, 0x8B, 0x48, 0x08, 0xE8, 0xA3, 0x93, 0xD0 };
+      // memcpy(locked + first * 0x1C, data, count * 0x1C)
+      static constexpr uint8_t kLineCopy[51] = {
+         0x48, 0x8B, 0x44, 0x24, 0x40, 0x8B, 0x40, 0x04, 0x48, 0x6B, 0xC0, 0x1C, 0x48, 0x8B, 0x4C, 0x24, 0x40, 0x8B, 0x09, 0x48, 0x6B, 0xC9, 0x1C, 0x48, 0x8B, 0x54,
+         0x24, 0x20, 0x48, 0x03, 0xD1, 0x48, 0x8B, 0xCA, 0x4C, 0x8B, 0xC0, 0x48, 0x8B, 0x44, 0x24, 0x40, 0x48, 0x8B, 0x50, 0x10, 0xE8, 0x9C, 0x1E, 0x05, 0x00 };
+      // In the lock: discard = type == 3; if (dynamic && discard)
+      static constexpr uint8_t kLockDiscard[22] = { 0x83, 0xF8, 0x03, 0x75, 0x05, 0x41, 0xB4, 0x01, 0xEB, 0x03, 0x45, 0x32, 0xE4, 0x80, 0x79, 0x2C, 0x00, 0x74, 0x7B, 0x45, 0x84, 0xE4 };
+      if (!VerifyReadableBytes(base + 0x00D13AE4u, kLineLock, sizeof(kLineLock)) ||
+          !VerifyReadableBytes(base + 0x00D13B11u, kLineCopy, sizeof(kLineCopy)) ||
+          !VerifyReadableBytes(base + 0x00A1CF57u, kLockDiscard, sizeof(kLockDiscard)))
+      {
+         reshade::log::message(reshade::log::level::warning, "Blue Reflection FramePacing: 2D line buffer lock signature mismatch, hook skipped");
+         return;
+      }
+
+      // Right after the lock type got set. Both sizes of jump (5 and 14 bytes) end before the call, and nothing jumps in between
+      auto hook = safetyhook::MidHook::create(const_cast<uint8_t*>(base + 0x00D13AEAu), OnLineBufferLock, safetyhook::MidHook::StartDisabled);
+      if (hook)
+      {
+         s.buffer_lock_hook = std::move(*hook);
+         if (s.buffer_lock_hook.enable())
+         {
+            s.buffer_lock_hook_ok.store(true, std::memory_order_release);
+            reshade::log::message(reshade::log::level::info, "Blue Reflection FramePacing: 2D line buffer lock hook active");
+            return;
+         }
+         s.buffer_lock_hook = {};
+      }
+      reshade::log::message(reshade::log::level::warning, "Blue Reflection FramePacing: 2D line buffer lock hook failed");
+   }
+
    inline void SamplePresentCallerRva(State& s, const void* direct_ret)
    {
       HMODULE exe = s.exe_mod.load(std::memory_order_relaxed);
@@ -774,12 +861,10 @@ namespace FramePacing
       }
 
       const uint32_t present_idx = s.total_presents.fetch_add(1, std::memory_order_relaxed);
-      if (present_idx >= 30u && !s.particle_fix_attempted.load(std::memory_order_acquire))
-      {
-         TryInstallParticleFix();
-      }
       if (present_idx >= 30u)
       {
+         TryInstallParticleFix(); // Both only do something once
+         TryInstallBufferLockFix();
          SyncFastLoadingIcon(s); // Also follows the setting
       }
       if (present_idx == 0u || prev_raw_sync != raw_sync || (present_idx % 120u) == 0u)
@@ -791,11 +876,7 @@ namespace FramePacing
       if (mode == PresentMode::LowLatencyVSync)
       {
          s.next_frame_qpc = 0;
-         // Respect 30 FPS cutscene SyncInterval >= 2 unless user explicitly opts into unlocking cutscenes
-         if (raw_sync >= 2u && !unlock_cutscene_30fps)
-            sync_interval = raw_sync;
-         else
-            sync_interval = 1u;
+         sync_interval = (std::max)(raw_sync, 1u); // The game always asks for 1, it only sets its interval on startup
          flags &= ~DXGI_PRESENT_ALLOW_TEARING;
          // Rely on triple-buffered Flip Discard + IDXGIDevice1::SetMaximumFrameLatency(1) for low-latency VSync
          // without blocking on a DXGI waitable semaphore after Present.
@@ -804,7 +885,7 @@ namespace FramePacing
       else if (mode == PresentMode::VrrTearingPaced)
       {
          float effective_fps = fps_limit;
-         if (raw_sync >= 2u && !unlock_cutscene_30fps)
+         if (raw_sync >= 2u)
          {
             effective_fps = (effective_fps > 0.f) ? (std::min)(effective_fps, 30.0f) : 30.0f;
          }
@@ -825,10 +906,6 @@ namespace FramePacing
       else // PresentMode::GameDefault
       {
          s.next_frame_qpc = 0;
-         if (raw_sync >= 2u && unlock_cutscene_30fps)
-         {
-            sync_interval = 1u;
-         }
          if (sync_interval > 0u)
          {
             flags &= ~DXGI_PRESENT_ALLOW_TEARING;
@@ -883,6 +960,18 @@ namespace FramePacing
       const HRESULT hr = s.present1_hook.stdcall<HRESULT>(sc, sync_interval, present_flags, present_parameters);
       FinishPresent(hr, wait_after, is_test);
       return hr;
+   }
+
+   // The Steam overlay creates a D3D11.1 context state (since its update from 2026-12-21), and from then on the device of the game also answers as ID3D10Device.
+   // RTSS (MSI Afterburner) then takes the game for a D3D10 one, and all of its screenshots are black. The game only uses D3D11, so nothing needs that answer
+   inline HRESULT STDMETHODCALLTYPE HookedGetDevice(IDXGISwapChain* sc, REFIID riid, void** device)
+   {
+      if (device && (riid == __uuidof(ID3D10Device) || riid == __uuidof(ID3D10Device1)))
+      {
+         *device = nullptr;
+         return E_NOINTERFACE;
+      }
+      return Get().get_device_hook.stdcall<HRESULT>(sc, riid, device);
    }
 
    inline uint32_t WINAPI HookedXInput13GetState(uint32_t user_index, void* state)
@@ -998,6 +1087,20 @@ namespace FramePacing
                   s.present_hook_ok.store(true, std::memory_order_release);
                else
                   s.present_hook = {};
+            }
+         }
+      }
+
+      if (native_sc && !s.get_device_hook)
+      {
+         if (void* fn_get_device = Hooks::GetVirtualFunction(native_sc, 7))
+         {
+            auto h = safetyhook::InlineHook::create(fn_get_device, reinterpret_cast<void*>(&HookedGetDevice), safetyhook::InlineHook::StartDisabled);
+            if (h)
+            {
+               s.get_device_hook = std::move(*h);
+               if (!s.get_device_hook.enable())
+                  s.get_device_hook = {};
             }
          }
       }
@@ -1194,10 +1297,10 @@ namespace FramePacing
 #if ENABLE_SAFETYHOOK
       auto& s = Get();
       const uint32_t count = s.on_present_count.fetch_add(1, std::memory_order_relaxed) + 1u;
-      if ((count >= 30u || s.total_presents.load(std::memory_order_relaxed) >= 30u) &&
-          !s.particle_fix_attempted.load(std::memory_order_acquire))
+      if (count >= 30u || s.total_presents.load(std::memory_order_relaxed) >= 30u)
       {
-         TryInstallParticleFix();
+         TryInstallParticleFix(); // Both only do something once
+         TryInstallBufferLockFix();
       }
 #endif
    }
@@ -1287,6 +1390,7 @@ namespace FramePacing
       s.read_map_buf_4b_staging.store(0, std::memory_order_relaxed);
       for (auto& rva : s.read_map_rvas) rva.store(0, std::memory_order_relaxed);
       s.particle_stalls_avoided.store(0, std::memory_order_relaxed);
+      s.buffer_stalls_avoided.store(0, std::memory_order_relaxed);
       s.xinput_cached_skips.store(0, std::memory_order_relaxed);
       s.ft_write_count.store(0, std::memory_order_relaxed);
       s.cached_avg_ms.store(0.f, std::memory_order_relaxed);
@@ -1311,9 +1415,11 @@ namespace FramePacing
       if (s.particle_buflock_map_hook) (void)s.particle_buflock_map_hook.disable();
       if (s.particle_slot23_post_hook) (void)s.particle_slot23_post_hook.disable();
       if (s.particle_slot24_post_hook) (void)s.particle_slot24_post_hook.disable();
+      if (s.buffer_lock_hook) (void)s.buffer_lock_hook.disable();
       const uint64_t deadline = GetTickCount64() + 50u;
-      while (s.particle_active_calls.load(std::memory_order_acquire) != 0u && GetTickCount64() < deadline)
+      while ((s.particle_active_calls.load(std::memory_order_acquire) != 0u || s.buffer_lock_active_calls.load(std::memory_order_acquire) != 0u) && GetTickCount64() < deadline)
          Sleep(0);
+      s.buffer_lock_hook = {};
       s.particle_slot23_pre_hook = {};
       s.particle_slot23_post_hook = {};
       s.particle_slot24_pre_hook = {};
@@ -1322,6 +1428,7 @@ namespace FramePacing
 
       s.present_hook = {};
       s.present1_hook = {};
+      s.get_device_hook = {};
       s.xinput13_hook = {};
       if (s.sleep_hook)
       {
@@ -1342,6 +1449,7 @@ namespace FramePacing
             WriteLoadingIconDelay(reinterpret_cast<uintptr_t>(exe), kLoadingIconDelayFast, kLoadingIconDelayOriginal);
       }
       s.particle_hook_ok.store(false, std::memory_order_relaxed);
+      s.buffer_lock_hook_ok.store(false, std::memory_order_relaxed);
       s.present_hook_ok.store(false, std::memory_order_relaxed);
       s.present1_hook_ok.store(false, std::memory_order_relaxed);
       s.xinput_hook_ok.store(false, std::memory_order_relaxed);
@@ -1387,7 +1495,7 @@ namespace FramePacing
       reshade::get_config_value(runtime, NAME, "FramePacingFpsLimit", fps_limit);
       if (fps_limit > 0.f && fps_limit < 30.f) fps_limit = 30.f;
       if (fps_limit > 240.f) fps_limit = 240.f;
-      reshade::get_config_value(runtime, NAME, "UnlockCutscene30FPS", unlock_cutscene_30fps);
+      reshade::get_config_value(runtime, NAME, "BufferLockNoStall", buffer_lock_no_stall);
       reshade::get_config_value(runtime, NAME, "FastLoadingIcon", fast_loading_icon);
    }
 
@@ -1426,15 +1534,6 @@ namespace FramePacing
          }
          DrawResetButton(fps_limit, 60.f, "FramePacingFpsLimit", runtime);
          ImGui::Unindent();
-      }
-
-      if (ImGui::Checkbox("Unlock 30 FPS Cutscenes (Experimental)", &unlock_cutscene_30fps))
-      {
-         reshade::set_config_value(runtime, NAME, "UnlockCutscene30FPS", unlock_cutscene_30fps);
-      }
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-      {
-         ImGui::SetTooltip("Overrides SyncInterval >= 2 during 30 FPS letterboxed cutscenes. Keep OFF until cutscene timing & audio sync are verified.");
       }
 
       if (ImGui::Checkbox("Faster Loading Icon", &fast_loading_icon))
@@ -1488,6 +1587,9 @@ namespace FramePacing
       ImGui::Text("Particle readback hook: %d (%s) | stalls avoided: %u",
          int(s.particle_hook_ok.load()), particle_nonblocking_readback ? "on" : "off",
          s.particle_stalls_avoided.load());
+      ImGui::Text("2D line buffer lock hook: %d (%s) | stalls avoided: %u",
+         int(s.buffer_lock_hook_ok.load()), buffer_lock_no_stall ? "on" : "off",
+         s.buffer_stalls_avoided.load());
       ImGui::Text("Loading icon delay: %s%s", s.loading_icon_applied.load() ? "0.25 s" : "1.0 s (original)", s.loading_icon_blocked.load() ? ", patch blocked" : "");
 
       HitchEvent hitches[8];
