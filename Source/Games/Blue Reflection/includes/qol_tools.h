@@ -40,9 +40,9 @@ namespace QoLTools
    inline bool always_sprint = false;
    inline float sprint_multiplier = 1.45f;      // 1x .. 4x (animation rate scales proportionally!)
    inline bool smooth_360_movement = true;      // Replaces axial cross-deadzone with smooth circular 360-degree analog control
-   inline bool cutscene_autoplay = false;       // Toggleable via ImGui, RB (during cutscenes/dialogue), or F7 hotkey
-   inline float autoplay_delay_sec = 1.0f;      // Pace: scales the pause after a voice (0.88 s at 1) and the reading time of unvoiced lines
-   inline bool autoplay_indicator = true;       // Draws the autoplay badge during dialogue/cutscenes
+   inline bool cutscene_autoplay = false;       // Toggleable via ImGui, RB (during cutscenes), or F7 hotkey
+   inline float autoplay_delay_sec = 1.0f;      // Pace: scales the pause after a voice (0.50 s at 1) and the reading time of unvoiced lines
+   inline bool autoplay_indicator = true;       // Draws the autoplay badge during cutscenes (auto-hides on no player input)
    inline int autoplay_button_family = 1;       // Button name on the badge: 1 = RB, 2 = R1, 3 = R (as ControllerPrompts::GetActiveFamily())
    inline bool skip_fmv = true;                 // Unlocks skipping on all FMVs (Esc / Space / Start / B)
 
@@ -61,6 +61,7 @@ namespace QoLTools
       bool in_dialogue = false;         // Active dialogue balloon or cutscene
       bool line_active = false;         // A line is on screen (not just a cutscene, or a choice)
       bool visible = false;             // Indicator should be drawn right now (also briefly true on toggle off)
+      bool input_active = false;        // Recent player input (controller/keyboard/mouse/toggle); fades out when idle
       bool voice_playing = false;       // Waiting for spoken voice clip to finish
       bool waiting_to_advance = false;  // Counting down delay after typing + voice finish
       float advance_progress = 0.f;     // 0..1 progress through post-line delay
@@ -91,7 +92,9 @@ namespace QoLTools
    inline std::atomic<bool> logo_hook_ok = false;
    inline std::atomic<uint32_t> logo_skips = 0;
    inline std::atomic<bool> live_in_battle = false;
-   inline std::atomic<int32_t> live_battle_speed_pct = 100;  // What the engine's speed controller currently holds
+   inline std::atomic<bool> live_battle_on_top = false;       // GameModeBattle is top of Core's stack (not covered by pause/menu)
+   inline std::atomic<bool> live_in_battle_result = false;    // Victory animation / results screen / boss death sequence
+   inline std::atomic<int32_t> live_battle_speed_pct = 100;   // What the engine's speed controller currently holds
    inline std::atomic<bool> live_draw_distance_extended = false;
    inline std::atomic<bool> live_background_muted = false;   // We are currently muting the game
 #if DEVELOPMENT // Both belong to event_launcher.h
@@ -186,11 +189,11 @@ namespace QoLTools
          bool enabled = false;
       };
 
-      static constexpr float kVoiceBeat = 0.88f;       // From the end of the voice to the next line
-      static constexpr float kVoiceDebounce = 0.15f;   // Silence shorter than this isn't the end of the voice
+      static constexpr float kVoiceBeat = 0.50f;       // From the end of the voice to the next line
+      static constexpr float kVoiceDebounce = 0.14f;   // Silence shorter than this isn't the end of the voice
       static constexpr float kVoiceStartWait = 1.5f;   // A clip that didn't start by then is missing: the line is paced as unvoiced
       static constexpr float kOtherVoiceLimit = 20.f;
-      static constexpr float kVoicedReading = 0.6f;    // Part of the reading time that also applies to voiced lines (short clip, long text)
+      static constexpr float kVoicedReading = 0.50f;   // Part of the reading time that also applies to voiced lines (short clip, long text)
       static constexpr float kAdvanceLatch = 1.f;      // The game takes a frame or two to react to an advance. Never ask twice for the same line
 
       uintptr_t balloon = 0;
@@ -206,7 +209,7 @@ namespace QoLTools
       Phase phase = Phase::Idle;
       float progress = 0.f;
 
-      static float GetReadingTime(float chars, float pace) { return std::clamp(1.35f + chars * 0.055f, 2.f, 9.5f) * pace; }
+      static float GetReadingTime(float chars, float pace) { return std::clamp(1.00f + chars * 0.044f, 1.55f, 7.2f) * pace; }
 
       bool IsNewLine(uintptr_t new_balloon, int32_t new_line, int32_t new_state) const
       {
@@ -371,6 +374,9 @@ namespace QoLTools
       std::atomic<bool> hud_waiting = false;
       std::atomic<float> hud_progress = 0.f;
       std::atomic<uint64_t> last_toggle_ms = 0;
+      std::atomic<uint64_t> last_player_input_ms = 0;
+      DWORD last_win32_input_tick = 0;
+      bool has_win32_input_tick = false;
       std::chrono::steady_clock::time_point start_tp = std::chrono::steady_clock::now();
 
       // Badge (Present thread only)
@@ -379,6 +385,7 @@ namespace QoLTools
       float hud_draw_time = 0.f;
 
       // Battle speed (Present thread only)
+      bool battle_speed_rt_held = false;
       bool we_modified_battle_speed = false;
       uintptr_t battle_speed_ctrl = 0;
       int32_t battle_speed_written = kVanillaSpeedPct;
@@ -581,7 +588,9 @@ namespace QoLTools
          if (s.native_sync.Step(ours, native, since_last > 0.4f || int_at(0x710u) == 1, dt))
          {
             cutscene_autoplay = ours;
-            s.last_toggle_ms.store(GetTickCount64(), std::memory_order_relaxed);
+            const uint64_t t_ms = GetTickCount64();
+            s.last_toggle_ms.store(t_ms, std::memory_order_relaxed);
+            s.last_player_input_ms.store(t_ms, std::memory_order_relaxed);
          }
          byte_at(0x739u) = native ? 1 : 0;
       }
@@ -644,13 +653,15 @@ namespace QoLTools
       const uint64_t now_ms = GetTickCount64();
       const uint64_t balloon_ms = s.last_balloon_ms.load(std::memory_order_relaxed);
       const bool balloon_active = (balloon_ms != 0u && now_ms - balloon_ms < 500u);
-      const bool in_dialogue = balloon_active || CameraTools::in_cutscene_last.load(std::memory_order_relaxed);
+      const bool in_battle = live_in_battle.load(std::memory_order_relaxed);
+      // Only show the badge during actual cutscenes/story events — never in battles and never in casual overworld NPC talk balloons
+      const bool in_cutscene = CameraTools::in_cutscene_last.load(std::memory_order_relaxed) && !in_battle;
 
       out.enabled = cutscene_autoplay;
-      out.in_dialogue = in_dialogue;
-      out.line_active = balloon_active;
-      out.voice_playing = balloon_active && s.hud_voice_playing.load(std::memory_order_relaxed);
-      out.waiting_to_advance = balloon_active && cutscene_autoplay && s.hud_waiting.load(std::memory_order_relaxed);
+      out.in_dialogue = in_cutscene;
+      out.line_active = in_cutscene && balloon_active;
+      out.voice_playing = out.line_active && s.hud_voice_playing.load(std::memory_order_relaxed);
+      out.waiting_to_advance = out.line_active && cutscene_autoplay && s.hud_waiting.load(std::memory_order_relaxed);
       out.advance_progress = out.waiting_to_advance ? s.hud_progress.load(std::memory_order_relaxed) : 0.f;
 
       constexpr uint64_t toggle_ms = 1100u;
@@ -658,11 +669,108 @@ namespace QoLTools
       if (tog_ms != 0u && now_ms >= tog_ms && (now_ms - tog_ms) < toggle_ms)
          out.toggle_flash = 1.f - float(now_ms - tog_ms) / float(toggle_ms);
 
+      constexpr uint64_t auto_hide_ms = 3500u;
+      const uint64_t input_ms = (std::max)(s.last_player_input_ms.load(std::memory_order_relaxed),
+                                           CameraTools::last_pad_input_ms.load(std::memory_order_relaxed));
+      out.input_active = (input_ms != 0u && now_ms >= input_ms && (now_ms - input_ms) < auto_hide_ms) || out.toggle_flash > 0.01f;
+
       out.anim_time_sec = std::chrono::duration<float>(std::chrono::steady_clock::now() - s.start_tp).count();
-      const bool suppressed = hide_hud || suppress_hotkeys || CameraTools::free_cam || !autoplay_indicator;
-      // Show while enabled in dialogue/cutscene, or briefly on RB/F7 toggle so player gets immediate feedback
-      out.visible = !suppressed && ((out.enabled && in_dialogue) || out.toggle_flash > 0.01f);
+      const bool suppressed = hide_hud || suppress_hotkeys || CameraTools::free_cam || !autoplay_indicator || in_battle;
+      // Show while enabled in a cutscene (auto-hides smoothly when idle), or briefly on RB/F7 toggle so player gets immediate feedback
+      out.visible = !suppressed && ((out.enabled && in_cutscene) || out.toggle_flash > 0.01f);
       return out;
+   }
+
+   // Mitered quad stroke helpers (AddConvexPolyFilled only — never leaves flat-cap notches at corners)
+   inline void DrawMiteredSegment2(ImDrawList* dl, ImVec2 a, ImVec2 b, ImVec2 c, float thickness, ImU32 col)
+   {
+      const float h = thickness * 0.5f;
+      if (h <= 0.01f) return;
+      const float dx0 = b.x - a.x, dy0 = b.y - a.y;
+      const float dx1 = c.x - b.x, dy1 = c.y - b.y;
+      const float len0 = std::sqrt(dx0 * dx0 + dy0 * dy0);
+      const float len1 = std::sqrt(dx1 * dx1 + dy1 * dy1);
+      if (len0 < 1e-4f || len1 < 1e-4f) return;
+      // Left-hand normals in screen space (+X right, +Y down): (+uy, -ux)
+      const float n0x = dy0 / len0, n0y = -dx0 / len0;
+      const float n1x = dy1 / len1, n1y = -dx1 / len1;
+      float mx = n0x + n1x, my = n0y + n1y;
+      const float mlen = std::sqrt(mx * mx + my * my);
+      float ox, oy;
+      if (mlen < 1e-4f)
+      {
+         ox = n0x * h;
+         oy = n0y * h;
+      }
+      else
+      {
+         mx /= mlen;
+         my /= mlen;
+         const float denom = (std::max)(mx * n0x + my * n0y, 0.35f);
+         const float miter = h / denom;
+         ox = mx * miter;
+         oy = my * miter;
+      }
+      const ImVec2 b_l(b.x + ox, b.y + oy);
+      const ImVec2 b_r(b.x - ox, b.y - oy);
+      const ImVec2 q0[4] = { ImVec2(a.x + n0x * h, a.y + n0y * h), b_l, b_r, ImVec2(a.x - n0x * h, a.y - n0y * h) };
+      const ImVec2 q1[4] = { b_l, ImVec2(c.x + n1x * h, c.y + n1y * h), ImVec2(c.x - n1x * h, c.y - n1y * h), b_r };
+      dl->AddConvexPolyFilled(q0, 4, col);
+      dl->AddConvexPolyFilled(q1, 4, col);
+   }
+
+   inline void DrawMiteredDiamondOutline(ImDrawList* dl, float cx, float cy, float half, float thickness, ImU32 col)
+   {
+      if (thickness <= 0.01f) return;
+      constexpr float kInvSqrt2 = 0.7071067811865475f;
+      const float pad = thickness * kInvSqrt2;
+      const float ro = half + pad;
+      const float ri = (std::max)(0.f, half - pad);
+      const ImVec2 o[4] = { ImVec2(cx, cy - ro), ImVec2(cx + ro, cy), ImVec2(cx, cy + ro), ImVec2(cx - ro, cy) };
+      const ImVec2 in[4] = { ImVec2(cx, cy - ri), ImVec2(cx + ri, cy), ImVec2(cx, cy + ri), ImVec2(cx - ri, cy) };
+      for (int i = 0; i < 4; i++)
+      {
+         const int j = (i + 1) & 3;
+         const ImVec2 q[4] = { o[i], o[j], in[j], in[i] };
+         dl->AddConvexPolyFilled(q, 4, col);
+      }
+   }
+
+   inline void DrawMiteredDiamondProgress(ImDrawList* dl, float cx, float cy, float half, float thickness, float progress, ImU32 col)
+   {
+      if (thickness <= 0.01f || progress <= 0.f) return;
+      constexpr float kInvSqrt2 = 0.7071067811865475f;
+      const float h = thickness * 0.5f;
+      const float pad = thickness * kInvSqrt2;
+      const float ro = half + pad;
+      const float ri = (std::max)(0.f, half - pad);
+      const ImVec2 p[4] = { ImVec2(cx, cy - half), ImVec2(cx + half, cy), ImVec2(cx, cy + half), ImVec2(cx - half, cy) };
+      const ImVec2 o[4] = { ImVec2(cx, cy - ro), ImVec2(cx + ro, cy), ImVec2(cx, cy + ro), ImVec2(cx - ro, cy) };
+      const ImVec2 in[4] = { ImVec2(cx, cy - ri), ImVec2(cx + ri, cy), ImVec2(cx, cy + ri), ImVec2(cx - ri, cy) };
+      const float sides = std::clamp(progress, 0.f, 1.f) * 4.f;
+      for (int i = 0; i < 4 && float(i) < sides; i++)
+      {
+         const int j = (i + 1) & 3;
+         const float t = (std::min)(sides - float(i), 1.f);
+         if (t >= 0.999f)
+         {
+            const ImVec2 q[4] = { o[i], o[j], in[j], in[i] };
+            dl->AddConvexPolyFilled(q, 4, col);
+            continue;
+         }
+         const float dx = p[j].x - p[i].x, dy = p[j].y - p[i].y;
+         const float len = std::sqrt(dx * dx + dy * dy);
+         if (len < 1e-4f) continue;
+         const float ux = dx / len, uy = dy / len;
+         const float nx = uy, ny = -ux; // Outward unit normal for clockwise diamond
+         const ImVec2 end_c(p[i].x + dx * t, p[i].y + dy * t);
+         const ImVec2 end_o(end_c.x + nx * h, end_c.y + ny * h);
+         ImVec2 end_i(end_c.x - nx * h, end_c.y - ny * h);
+         // Keep inner edge ahead of the miter start so tiny progress stays strictly convex
+         if ((end_i.x - in[i].x) * ux + (end_i.y - in[i].y) * uy < 0.f) end_i = in[i];
+         const ImVec2 q[4] = { o[i], end_o, end_i, in[i] };
+         dl->AddConvexPolyFilled(q, 4, col);
+      }
    }
 
    // The badge's own letters, as thin round strokes: the overlay font is whatever the user picked for ReShade, and never looks like the game's.
@@ -672,7 +780,15 @@ namespace QoLTools
       const float start = x;
       const auto line = [&](float x0, float y0, float x1, float y1)
       {
-         if (dl) dl->AddLine(ImVec2(x + x0 * size, y + y0 * size), ImVec2(x + x1 * size, y + y1 * size), color, thickness);
+         if (!dl) return;
+         const float ax = x + x0 * size, ay = y + y0 * size;
+         const float bx = x + x1 * size, by = y + y1 * size;
+         const float dx = bx - ax, dy = by - ay;
+         const float len = std::sqrt(dx * dx + dy * dy);
+         if (len < 1e-4f) return;
+         // Slight endpoint extension closes sharp letter corners cleanly without AddPolyline
+         const float ext = thickness * 0.35f / len;
+         dl->AddLine(ImVec2(ax - dx * ext, ay - dy * ext), ImVec2(bx + dx * ext, by + dy * ext), color, thickness);
       };
       const auto arc = [&](float cx, float cy, float rx, float ry, float from, float to) // In quarter turns, clockwise from the right
       {
@@ -749,12 +865,14 @@ namespace QoLTools
       ImDrawList* const dl = ImGui::GetForegroundDrawList(static_cast<ImGuiViewport*>(nullptr));
       if (!dl) return;
 
-      // Quiet while nobody speaks (cutscene without a line, or a choice), and fading out at the end of the toggle message
+      // Quiet while nobody speaks, auto-hiding smoothly when there is no player input, and fading out at the end of the toggle message
       const float dt = std::clamp(hud.anim_time_sec - s.hud_draw_time, 0.f, 0.1f);
       s.hud_draw_time = hud.anim_time_sec;
       const float toast = std::clamp(hud.toggle_flash * 2.5f, 0.f, 1.f);
-      const float target = hud.enabled && hud.in_dialogue ? (std::max)(hud.line_active ? 1.f : 0.55f, toast) : toast;
-      s.hud_opacity += (target - s.hud_opacity) * (1.f - std::exp(-14.f * dt));
+      const float active_target = hud.enabled && hud.in_dialogue ? (hud.input_active ? (hud.line_active ? 1.f : 0.55f) : 0.f) : 0.f;
+      const float target = (std::max)(active_target, toast);
+      const float rate = target > s.hud_opacity ? 14.f : 6.f;
+      s.hud_opacity += (target - s.hud_opacity) * (1.f - std::exp(-rate * dt));
       s.hud_shown_progress = hud.advance_progress < s.hud_shown_progress ? hud.advance_progress : s.hud_shown_progress + (hud.advance_progress - s.hud_shown_progress) * (1.f - std::exp(-30.f * dt));
       const float opacity = (std::min)(s.hud_opacity, hud.enabled && hud.in_dialogue ? 1.f : toast);
       if (opacity <= 0.01f) return;
@@ -780,9 +898,7 @@ namespace QoLTools
       };
       const auto outline = [&](float half, ImU32 col, float thickness)
       {
-         ImVec2 p[4];
-         diamond(half, p);
-         for (int i = 0; i < 4; i++) dl->AddLine(p[i], p[(i + 1) & 3], col, thickness * sc);
+         DrawMiteredDiamondOutline(dl, cx, cy, half * sc, thickness * sc, col);
       };
 
       // Plate, with a light upper and an accented lower edge. It starts at the edge of the diamond, so nothing shows through while both fade out
@@ -796,8 +912,32 @@ namespace QoLTools
          dl->AddConvexPolyFilled(clockwise, 4, color(slate, 0.76f));
          if (side < 0.f) dl->AddConvexPolyFilled(clockwise, 4, color(ice, 0.06f));
          const ImU32 edge = side < 0.f ? color(ice, 0.28f) : color(hud.enabled ? accent : grey, 0.8f);
-         dl->AddLine(plate[1], plate[2], edge, 1.2f * sc);
-         dl->AddLine(plate[2], plate[3], edge, 1.2f * sc);
+         // Mitered horizontal + 45-deg bevel border, meeting cleanly at a sharp horizontal miter at the right tip (right, cy)
+         const float eh = 0.6f * sc;
+         constexpr float kTan225 = 0.41421356237309505f;
+         constexpr float kSqrt2 = 1.4142135623730951f;
+         const float y_edge = cy + side * h;
+         const float x_bend = right - h;
+         const ImVec2 bend_o(x_bend + eh * kTan225, y_edge + side * eh);
+         const ImVec2 bend_i(x_bend - eh * kTan225, y_edge - side * eh);
+         const ImVec2 start_o(left - h, y_edge + side * eh);
+         const ImVec2 start_i(left - h, y_edge - side * eh);
+         const ImVec2 tip_o(right + eh * kSqrt2, cy);
+         const ImVec2 tip_i(right - eh * kSqrt2, cy);
+         if (side < 0.f)
+         {
+            const ImVec2 q0[4] = { start_o, bend_o, bend_i, start_i };
+            const ImVec2 q1[4] = { bend_o, tip_o, tip_i, bend_i };
+            dl->AddConvexPolyFilled(q0, 4, edge);
+            dl->AddConvexPolyFilled(q1, 4, edge);
+         }
+         else
+         {
+            const ImVec2 q0[4] = { start_i, bend_i, bend_o, start_o };
+            const ImVec2 q1[4] = { bend_i, tip_i, tip_o, bend_o };
+            dl->AddConvexPolyFilled(q0, 4, edge);
+            dl->AddConvexPolyFilled(q1, 4, edge);
+         }
       }
 
       // Diamond
@@ -827,15 +967,7 @@ namespace QoLTools
       }
       if (hud.enabled && s.hud_shown_progress > 0.f) // Clockwise from the top
       {
-         ImVec2 p[4];
-         diamond(half, p);
-         const float sides = std::clamp(s.hud_shown_progress, 0.f, 1.f) * 4.f;
-         for (int i = 0; i < 4 && float(i) < sides; i++)
-         {
-            const ImVec2 a = p[i], b = p[(i + 1) & 3];
-            const float t = (std::min)(sides - float(i), 1.f);
-            dl->AddLine(a, ImVec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t), color(cyan, 1.f), 3.f * sc);
-         }
+         DrawMiteredDiamondProgress(dl, cx, cy, half * sc, 3.f * sc, s.hud_shown_progress, color(cyan, 1.f));
       }
       {
          const float shift = hud.enabled && !listening ? (pulse - 0.5f) * 2.f : 0.f;
@@ -935,6 +1067,80 @@ namespace QoLTools
       InstallLogoHook(s.exe_base);
    }
 
+   // Reads element `pos` (0..size-1) of an MSVC 64-bit std::deque<uintptr_t> (_DEQUESIZ = 2, _Map at +0x08, _Mapsize at +0x10, _Myoff at +0x18, _Mysize at +0x20).
+   inline bool ReadDequePtr(uintptr_t deque_addr, size_t pos, uintptr_t& out_ptr, size_t* out_size = nullptr)
+   {
+      if (!IsAddressReadable(deque_addr, 0x28u)) return false;
+      const uintptr_t map_ptr = *reinterpret_cast<const uintptr_t*>(deque_addr + 0x08u);
+      const size_t map_size = *reinterpret_cast<const size_t*>(deque_addr + 0x10u);
+      const size_t my_off = *reinterpret_cast<const size_t*>(deque_addr + 0x18u);
+      const size_t my_size = *reinterpret_cast<const size_t*>(deque_addr + 0x20u);
+      if (out_size) *out_size = my_size;
+      if (my_size == 0 || pos >= my_size || map_size == 0 || (map_size & (map_size - 1u)) != 0 || !map_ptr) return false;
+      const size_t idx = my_off + pos;
+      const size_t block = (idx >> 1) & (map_size - 1u);
+      if (!IsAddressReadable(map_ptr + block * 8u, 8u)) return false;
+      const uintptr_t blk_ptr = *reinterpret_cast<const uintptr_t*>(map_ptr + block * 8u);
+      if (!IsAddressReadable(blk_ptr + (idx & 1u) * 8u, 8u)) return false;
+      out_ptr = *reinterpret_cast<const uintptr_t*>(blk_ptr + (idx & 1u) * 8u);
+      return true;
+   }
+
+   // Inspects Core's GameMode stack (exe+0x187F490 -> +0x08) and GameModeBattle's BtlStateMgr (+0x28 -> +0x10) to detect:
+   //  - whether GameModeBattle is on top of the mode stack (not covered by pause/settings/menus)
+   //  - whether the battle is in its victory animation, results screen, or boss death sequence (so battle speed drops to 100%)
+   inline void ReadBattlePhase(uintptr_t exe_base, bool& out_battle_on_top, bool& out_in_result)
+   {
+      out_battle_on_top = false;
+      out_in_result = false;
+      if (!exe_base || !IsAddressReadable(exe_base + 0x0187F490u, 8u)) return;
+      const uintptr_t core = *reinterpret_cast<const uintptr_t*>(exe_base + 0x0187F490u);
+      if (core < 0x10000u) return;
+
+      constexpr uintptr_t kVtGameModeBattle = 0x013CFE28u;
+      constexpr uintptr_t kVtBtlStateMgr = 0x013C3F08u;
+      size_t stack_size = 0;
+      uintptr_t battle_mode = 0;
+      uintptr_t mode0 = 0;
+      if (!ReadDequePtr(core + 0x08u, 0, mode0, &stack_size)) return;
+      const size_t scan_limit = (std::min)(stack_size, size_t(16));
+      for (size_t i = 0; i < scan_limit; i++)
+      {
+         uintptr_t mode = (i == 0) ? mode0 : 0;
+         if (i > 0 && !ReadDequePtr(core + 0x08u, i, mode)) break;
+         if (mode >= 0x10000u && IsAddressReadable(mode, 0x30u) &&
+             *reinterpret_cast<const uintptr_t*>(mode) == exe_base + kVtGameModeBattle)
+         {
+            battle_mode = mode;
+            out_battle_on_top = (i == 0);
+            break;
+         }
+      }
+      if (!battle_mode) return;
+
+      const uintptr_t state_mgr = *reinterpret_cast<const uintptr_t*>(battle_mode + 0x28u);
+      if (state_mgr < 0x10000u || !IsAddressReadable(state_mgr, 0x40u) ||
+          *reinterpret_cast<const uintptr_t*>(state_mgr) != exe_base + kVtBtlStateMgr)
+         return;
+
+      size_t btl_stack_size = 0;
+      uintptr_t first_state = 0;
+      if (!ReadDequePtr(state_mgr + 0x10u, 0, first_state, &btl_stack_size) || btl_stack_size == 0) return;
+      uintptr_t top_state = first_state;
+      if (btl_stack_size > 1 && !ReadDequePtr(state_mgr + 0x10u, btl_stack_size - 1u, top_state)) return;
+      if (top_state < 0x10000u || !IsAddressReadable(top_state, 8u)) return;
+
+      const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(top_state);
+      if (vt <= exe_base) return;
+      const uintptr_t vt_rva = vt - exe_base;
+      // Victory / results / boss death states: keep at normal 100% speed so victory animation, fanfare, and results feel natural
+      out_in_result = (vt_rva == 0x013C3A88u || // BtlStateEndWait
+                       vt_rva == 0x013C3AE8u || // BtlStateResultStart (victory animation & fanfare)
+                       vt_rva == 0x013C3B48u || // BtlStateResultDropItem (results / drop items screen)
+                       vt_rva == 0x013C3BA8u || // BtlStateAfterBattle (post-battle transition)
+                       vt_rva == 0x013C39C8u);  // BtlStateDeadBoss (boss defeat cinematic)
+   }
+
    // The engine multiplies its frame time by [ctrl+0x8]%, which it refreshes from [ctrl+0xC] every frame (0x006D6B60, 0x006D6C20).
    // Battles are recognised by [app+0xD8], the longest frame time allowed: 1.0 during battles (0x0085888E), 0.05005 otherwise.
    inline void UpdateBattleSpeed(bool allow = true)
@@ -952,7 +1158,12 @@ namespace QoLTools
             if (!IsAddressWritable(ctrl, 0x18)) ctrl = 0;
          }
       }
+      bool battle_on_top = false;
+      bool in_result = false;
+      if (in_battle) ReadBattlePhase(s.exe_base, battle_on_top, in_result);
       live_in_battle.store(in_battle, std::memory_order_relaxed);
+      live_battle_on_top.store(battle_on_top, std::memory_order_relaxed);
+      live_in_battle_result.store(in_result, std::memory_order_relaxed);
       if (ctrl != s.battle_speed_ctrl)
       {
          s.battle_speed_ctrl = ctrl;
@@ -975,7 +1186,8 @@ namespace QoLTools
 #endif
       // Never touch a value that is neither the default nor our own
       const bool ours = s.we_modified_battle_speed && speed == s.battle_speed_written;
-      if (allow && battle_speed_enabled && in_battle)
+      const bool speed_requested = battle_speed_enabled || s.battle_speed_rt_held;
+      if (allow && speed_requested && in_battle && !in_result)
       {
          const float scale = std::isfinite(battle_speed_scale) ? std::clamp(battle_speed_scale, 1.f, 2.5f) : 1.f;
          const int32_t wanted = std::clamp(int32_t(std::lround(scale * 100.f)), 100, 250);
@@ -1382,26 +1594,47 @@ namespace QoLTools
          s.prev_f7 = false;
          s.prev_f6 = false;
          s.prev_skip_key = false;
+         s.battle_speed_rt_held = false;
          s.want_sprint.store(always_sprint, std::memory_order_relaxed);
          return;
       }
 
-      // Sprint & cutscene inputs from gamepad
+      const uint64_t now_ms = GetTickCount64();
+      // Track keyboard/mouse input while focused so the autoplay badge auto-hides when hands-off
+      LASTINPUTINFO lii = {};
+      lii.cbSize = sizeof(lii);
+      if (GetLastInputInfo(&lii))
+      {
+         if (s.has_win32_input_tick && lii.dwTime != s.last_win32_input_tick)
+            s.last_player_input_ms.store(now_ms, std::memory_order_relaxed);
+         s.last_win32_input_tick = lii.dwTime;
+         s.has_win32_input_tick = true;
+      }
+
+      // Sprint, battle speed & cutscene inputs from gamepad
       float rt = 0.f;
       bool rb = false, l3 = false, r3 = false, btn_start = false, btn_b = false;
       CameraTools::GetQoLPadState(rt, rb, l3, r3, btn_start, btn_b);
 
-      // F7 hotkey (anytime) or RB (during cutscenes / active dialogue balloons, never interfering with FreeSpace! RB in exploration) toggles Cutscene Autoplay
+      const bool in_battle = live_in_battle.load(std::memory_order_relaxed);
+      const bool battle_controls_active = in_battle && live_battle_on_top.load(std::memory_order_relaxed) &&
+                                          !live_in_battle_result.load(std::memory_order_relaxed) &&
+                                          !suppress_hotkeys && !CameraTools::free_cam;
+
+      // In battles, RB and RT are unused by the game: RT holds battle speed-up, RB toggles Faster Battles
+      s.battle_speed_rt_held = battle_controls_active && rt > 0.35f;
+      if (battle_controls_active && rb && !s.prev_rb)
+         battle_speed_enabled = !battle_speed_enabled;
+
+      // F7 hotkey (anytime) or RB (during cutscenes only — never in battles or field NPC talk) toggles Cutscene Autoplay
       const bool f7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
-      const uint64_t now_ms = GetTickCount64();
-      const uint64_t balloon_ms = s.last_balloon_ms.load(std::memory_order_relaxed);
-      const bool in_dialogue_or_cutscene = CameraTools::in_cutscene_last.load(std::memory_order_relaxed) ||
-                                           (balloon_ms != 0u && now_ms - balloon_ms < 500u);
-      const bool rb_autoplay_edge = rb && !s.prev_rb && in_dialogue_or_cutscene && !CameraTools::free_cam;
+      const bool in_cutscene = CameraTools::in_cutscene_last.load(std::memory_order_relaxed) && !in_battle;
+      const bool rb_autoplay_edge = rb && !s.prev_rb && in_cutscene && !CameraTools::free_cam;
       if (!suppress_hotkeys && ((f7 && !s.prev_f7) || rb_autoplay_edge))
       {
          cutscene_autoplay = !cutscene_autoplay;
          s.last_toggle_ms.store(now_ms, std::memory_order_relaxed);
+         s.last_player_input_ms.store(now_ms, std::memory_order_relaxed);
       }
       s.prev_f7 = f7;
       s.prev_rb = rb;
@@ -1409,6 +1642,9 @@ namespace QoLTools
       const bool f6 = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
       if (!suppress_hotkeys && f6 && !s.prev_f6) battle_speed_enabled = !battle_speed_enabled;
       s.prev_f6 = f6;
+
+      // Apply immediately if RB/RT/F6 changed battle speed on this frame
+      if (in_battle) UpdateBattleSpeed();
 
       const bool l3_only = l3 && !r3 && !CameraTools::free_cam;
       if (l3_only && !s.prev_l3)

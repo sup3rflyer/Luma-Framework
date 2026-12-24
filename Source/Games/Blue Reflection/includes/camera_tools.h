@@ -57,6 +57,7 @@ namespace CameraTools
    inline std::atomic<bool> game_tick_ok = false;  // The game's frame start time (exe+0x1B9BDE8) can be read
    inline std::atomic<bool> cutscene_sync_active = false;
    inline std::atomic<bool> in_cutscene_last = false;
+   inline std::atomic<uint64_t> last_pad_input_ms = 0; // Updated on any real gamepad button/stick/trigger activity
    inline std::atomic<bool> block_game_controller = false;
    using DIKeyboardCallbackFn = HRESULT(*)(HRESULT orig_hr, uint8_t* keys256);
    inline std::atomic<DIKeyboardCallbackFn> di_kbd_callback = nullptr;
@@ -184,6 +185,8 @@ namespace CameraTools
       XInputGetStateFn xinput_get_state = nullptr;
       bool xinput_tried = false;
       uint64_t xinput_retry_tick[4] = {};
+      uint32_t last_xinput_packet = 0;
+      bool has_xinput_packet = false;
       float pad_lx = 0.f, pad_ly = 0.f, pad_rx = 0.f, pad_ry = 0.f, pad_lt = 0.f, pad_rt = 0.f;
       float raw_lx = 0.f, raw_ly = 0.f, raw_rx = 0.f, raw_ry = 0.f;
       bool has_xinput_pad = false;
@@ -267,6 +270,14 @@ namespace CameraTools
                d_down = (xs.Gamepad.wButtons & 0x0002u) != 0;
                d_left = (xs.Gamepad.wButtons & 0x0004u) != 0;
                d_right = (xs.Gamepad.wButtons & 0x0008u) != 0;
+               const bool pad_active = xs.Gamepad.wButtons != 0 ||
+                                       xs.Gamepad.bLeftTrigger > 30 || xs.Gamepad.bRightTrigger > 30 ||
+                                       std::fabs(rlx) > 0.18f || std::fabs(rly) > 0.18f ||
+                                       std::fabs(rrx) > 0.18f || std::fabs(rry) > 0.18f;
+               if (pad_active && (!s.has_xinput_packet || xs.dwPacketNumber != s.last_xinput_packet || xs.Gamepad.wButtons != 0 || lt > 0.1f || rt > 0.1f))
+                  last_pad_input_ms.store(now_ms, std::memory_order_relaxed);
+               s.last_xinput_packet = xs.dwPacketNumber;
+               s.has_xinput_packet = true;
                break;
             }
             s.xinput_retry_tick[i] = now_ms + 1000u + i * 250u;

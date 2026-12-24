@@ -731,7 +731,7 @@ namespace NativeSettingsUI
          c.settings.push_back(MakeToggle("QoLSprint", "Sprint", "Hold Shift or Right Trigger (or tap L3) to sprint across School and The Common with scaled run animation.", &QoLTools::sprint_enabled, true));
          c.settings.push_back(MakeSlider("QoLSprintSpeed", "Sprint Speed", "How much faster than running a sprint is (up to 4x). The run animation speeds up with it.", &QoLTools::sprint_multiplier, 1.45f, 1.f, 4.f, 0.05f, "%.2fx", needs_sprint));
          c.settings.push_back(MakeToggle("QoLCutsceneAutoplay", "Cutscene Autoplay", "Automatically advances dialogue after text and voice finish (also toggleable with RB in cutscenes or F7). Pauses on choices.", &QoLTools::cutscene_autoplay, false));
-         c.settings.push_back(MakeToggle("QoLBattleSpeed", "Faster Battles", "Speeds up battles only (also toggleable anytime with F6). Exploration and cutscenes stay at normal speed.", &QoLTools::battle_speed_enabled, false));
+         c.settings.push_back(MakeToggle("QoLBattleSpeed", "Faster Battles", "Speeds up combat only (toggle with RB in battle or F6, or hold RT to speed up). Victory animation and results stay at normal speed.", &QoLTools::battle_speed_enabled, false));
          c.settings.push_back(MakeToggle("QoLDrawDistance", "Extended Draw Distance", "Increases NPC, prop, and effect visibility distance beyond the game's 100 m limit. Moderate GPU/CPU cost outdoors.", &QoLTools::extended_draw_distance, true));
          c.settings.push_back(MakeToggle("CameraSmoothFollow", "Smooth Follow Camera", "Critically-damped camera follow smoothing with soft ease-in/ease-out (instant snap on cuts; off during cutscenes).", &CameraTools::smooth_follow, true));
       }
@@ -1316,11 +1316,10 @@ namespace NativeSettingsUI
 
       void Arrow(float x, float y, float direction, uint32_t color, float opacity = 1.f) const
       {
-         const ImVec2 points[] = { Point(x - 5.f * direction, y - 10.f), Point(x + 5.f * direction, y), Point(x - 5.f * direction, y + 10.f) };
-         const ImU32 c = Color(color, opacity);
-         const float t = 3.f * scale;
-         draw->AddLine(points[0], points[1], c, t);
-         draw->AddLine(points[1], points[2], c, t);
+         const ImVec2 a = Point(x - 5.f * direction, y - 10.f);
+         const ImVec2 b = Point(x + 5.f * direction, y);
+         const ImVec2 c = Point(x - 5.f * direction, y + 10.f);
+         QoLTools::DrawMiteredSegment2(draw, a, b, c, 3.f * scale, Color(color, opacity));
       }
 
       void DrawBadge(Badge badge, float x, float y, float size) const
@@ -1583,13 +1582,10 @@ namespace NativeSettingsUI
 
       // The one that is
       const float half = 66.f - (1.f - label) * 6.f;
+      const ImVec2 center = painter.Point(tab_x, tab_y);
       const ImVec2 points[] = { painter.Point(tab_x, tab_y - half), painter.Point(tab_x + half, tab_y), painter.Point(tab_x, tab_y + half), painter.Point(tab_x - half, tab_y) };
       painter.draw->AddConvexPolyFilled(points, 4, painter.Color(color_white));
-      {
-         const ImU32 border = painter.Color(color_border);
-         const float t = 2.f * painter.scale;
-         for (int i = 0; i < 4; i++) painter.draw->AddLine(points[i], points[(i + 1) & 3], border, t);
-      }
+      QoLTools::DrawMiteredDiamondOutline(painter.draw, center.x, center.y, half * painter.scale, 2.f * painter.scale, painter.Color(color_border));
       painter.Text(Face::Tab, tab_x, tab_y, Align::Center, luma ? "LUMA" : "GAME", color_tab_text, 2.f, 100.f, 1.f, label);
 
       painter.DrawBadge(Badge::LB, tab_x - 92.f, tab_y, 52.f);
@@ -1634,12 +1630,29 @@ namespace NativeSettingsUI
          painter.Rect(911.5f, y - 7.f, 1301.5f, y + 7.f, color_white, opacity);
          painter.Rect(913.f, y - 5.5f, 1300.f, y + 5.5f, color_slider_track, opacity);
          painter.Rect(slider_left, y - 3.5f, slider_left + slider_width * fraction, y + 3.5f, color_slider_fill, opacity);
-         char text[48];
-         snprintf(text, sizeof(text), "%g", setting.minimum);
-         painter.Text(Face::Number, 898.5f, y + 1.f, Align::Right, text, value_color, 0.5f, 90.f, 0.85f);
-         if (setting.zero_text && value < 1.f) snprintf(text, sizeof(text), "%s", setting.zero_text);
-         else snprintf(text, sizeof(text), setting.format, value);
-         painter.Text(Face::Number, 1312.f, y + 1.f, Align::Left, text, value_color, 0.5f, 88.f, 0.95f);
+
+         const bool is_mult = setting.format && std::strchr(setting.format, 'x') != nullptr;
+         char min_text[32], max_text[32], val_text[48];
+         snprintf(min_text, sizeof(min_text), is_mult ? "%gx" : "%g", setting.minimum);
+         snprintf(max_text, sizeof(max_text), is_mult ? "%gx" : "%g", setting.maximum);
+         if (setting.zero_text && value < 1.f) snprintf(val_text, sizeof(val_text), "%s", setting.zero_text);
+         else snprintf(val_text, sizeof(val_text), setting.format, value);
+
+         // Range bounds at the two ends, and current value centered inside a crisp badge on the bar: min [--value--] max
+         const float bound_opacity = selected ? 0.80f : 0.72f;
+         painter.Text(Face::Number, 898.5f, y + 1.f, Align::Right, min_text, value_color, 0.5f, 88.f, 0.78f, bound_opacity);
+         painter.Text(Face::Number, 1312.f, y + 1.f, Align::Left, max_text, value_color, 0.5f, 88.f, 0.78f, bound_opacity);
+
+         const float val_size = 0.84f;
+         const float val_w = painter.Measure(Face::Number, val_text) * val_size + 0.5f * float(std::strlen(val_text) > 0 ? std::strlen(val_text) - 1 : 0);
+         const float cx = slider_left + slider_width * 0.5f;
+         const float half_w = std::clamp(val_w * 0.5f + 11.f, 32.f, 92.f);
+         const float half_h = 14.f;
+         const uint32_t pill_bg = selected ? (available ? 0x10479BFF : color_plate) : 0x2F3542FF;
+         const uint32_t pill_border = selected ? color_white : (available ? color_border : color_plate);
+         painter.Rect(cx - half_w - 1.5f, y - half_h - 1.5f, cx + half_w + 1.5f, y + half_h + 1.5f, pill_border, opacity);
+         painter.Rect(cx - half_w, y - half_h, cx + half_w, y + half_h, pill_bg, selected ? 0.96f : (available ? 0.92f : 0.55f));
+         painter.Text(Face::Number, cx, y + 1.f, Align::Center, val_text, available ? color_white : color_disabled_selected, 0.5f, half_w * 2.f - 10.f, val_size);
          return;
       }
 

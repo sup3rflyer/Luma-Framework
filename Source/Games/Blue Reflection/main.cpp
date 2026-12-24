@@ -1186,14 +1186,11 @@ public:
                "Shows an AUTO badge in the top right corner during dialogue. Its diamond fills up until the next line, and pulses while a voice is speaking.");
             ImGui::Unindent();
          }
-         draw_checkbox("Faster Battles (F6)", QoLTools::battle_speed_enabled, "QoLBattleSpeed",
-            "Speeds up battles only (toggle anytime with F6). Exploration and cutscenes keep their normal speed.");
-         if (QoLTools::battle_speed_enabled)
-         {
-            ImGui::Indent();
-            draw_slider("Battle Speed", QoLTools::battle_speed_scale, 1.0f, 2.5f, 1.5f, "QoLBattleSpeedScale", nullptr, "%.2fx");
-            ImGui::Unindent();
-         }
+         draw_checkbox("Faster Battles (F6 / RB in Battle, Hold RT)", QoLTools::battle_speed_enabled, "QoLBattleSpeed",
+            "Speeds up combat only (toggle with RB in battle or F6, or hold RT during battle to temporarily fast-forward). Exploration, cutscenes, victory animation, and results stay at normal speed.");
+         ImGui::Indent();
+         draw_slider("Battle Speed", QoLTools::battle_speed_scale, 1.0f, 2.5f, 1.5f, "QoLBattleSpeedScale", nullptr, "%.2fx");
+         ImGui::Unindent();
          draw_checkbox("Skip Any FMV (Esc / Space / Start / B)", QoLTools::skip_fmv, "QoLSkipFMV",
             "Allows cleanly skipping all pre-rendered FMVs including unskippable intro/story movies.");
 
