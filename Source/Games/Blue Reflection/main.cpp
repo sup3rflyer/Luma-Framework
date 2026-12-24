@@ -37,6 +37,7 @@
 #include "includes\buffer_report.h"
 #include "includes\frame_snapshot.h"
 #include "includes\render_scale.h"
+#include "includes\cloth_fix.h"
 #include "includes\dlaa.h"
 #include "includes\post_upgrades.h"
 #include "includes\sampler_upgrades.h"
@@ -400,6 +401,7 @@ public:
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
       device_data.game = new GameDeviceDataBlueReflection;
+      ClothFix::Install();
 #if ENABLE_SR
       RenderScale::OnCreateDevice(buffer_upgrades && sr_user_type != SR::UserType::None);
 #endif
