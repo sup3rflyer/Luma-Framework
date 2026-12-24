@@ -1173,8 +1173,17 @@ namespace DLAA
          settings.hdr = true;
          settings.auto_exposure = false; // The game's own exposure is always 0.9 or 1.2, so the scene already is about as bright as the picture. Automatic exposure was never better in tests, and worse in dark scenes
          settings.render_preset = dlss_render_preset;
+         // FSR 4 refuses to run ("ffxDispatch" error 6) without either automatic exposure or a texture with the exposure. DLSS and FSR 3 take none as 1. Core drops the texture when None is picked
+         if (device_data.sr_type == SR::Type::FSR_4 && !device_data.sr_exposure)
+         {
+            com_ptr<ID3D11Device> device;
+            context->GetDevice(&device);
+            const CD3D11_TEXTURE2D_DESC desc(DXGI_FORMAT_R32_FLOAT, 1, 1, 1, 1, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_IMMUTABLE);
+            const D3D11_SUBRESOURCE_DATA data = { &device_data.sr_exposure_texture_value, sizeof(float), 0 };
+            success = SUCCEEDED(device->CreateTexture2D(&desc, &data, &device_data.sr_exposure));
+         }
          auto& implementation = sr_implementations[device_data.sr_type];
-         success = implementation->UpdateSettings(instance, context, settings);
+         success = success && implementation->UpdateSettings(instance, context, settings);
          if (success)
          {
             SR::SuperResolutionImpl::DrawData draw_data;
@@ -1184,6 +1193,7 @@ namespace DLAA
             draw_data.motion_vectors = job.motion_vectors.get();
             draw_data.depth_buffer = job.depth_buffer.get();
             draw_data.bias_mask = job.bias_mask.get();
+            if (device_data.sr_type == SR::Type::FSR_4) draw_data.exposure = device_data.sr_exposure.get();
             draw_data.render_width = job.render_width;
             draw_data.render_height = job.render_height;
             draw_data.jitter_x = job.jitter_x;

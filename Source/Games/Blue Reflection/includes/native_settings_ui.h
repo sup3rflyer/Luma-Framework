@@ -596,7 +596,8 @@ namespace NativeSettingsUI
             Setting s;
             s.kind = Kind::Choice;
             s.label = "Super Resolution";
-            s.text = "What DLAA uses to clean edges and flicker at full resolution. Some techniques are only supported by certain graphics cards.";
+            // The driver compiles the shaders of FSR 4 when it first runs (30 seconds on an RTX 5090) and keeps them for the next start
+            s.text = "What DLAA uses to clean edges and flicker. What works depends on the graphics card. The first use of FSR 4 can pause the game for about 30 seconds.";
             s.options = { "None", "Auto", "DLSS", "FSR 3", "FSR 4", "XeSS" };
             s.option_count = 6;
             s.selector = true;
