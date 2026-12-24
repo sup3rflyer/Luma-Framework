@@ -614,7 +614,7 @@ namespace DepthOfField
 
       if (try_skip_flare_copy && shader_hash == flare_copy_hash && !state.star_active_prev_frame && expected_flare_w > 0 && expected_flare_h > 0)
       {
-         com_ptr<ID3D11RenderTargetView> rtvs[2];
+         com_array<ID3D11RenderTargetView, 2> rtvs;
          context->OMGetRenderTargets(2, &rtvs[0], nullptr);
          if (rtvs[0] && !rtvs[1])
          {
@@ -808,7 +808,7 @@ namespace DepthOfField
       Scope(const Scope&) = delete;
 
       ID3D11DeviceContext* context = nullptr; // Null if the draw doesn't change
-      com_ptr<ID3D11ShaderResourceView> originals[layers_count];
+      com_array<ID3D11ShaderResourceView, layers_count> originals;
       com_ptr<ID3D11ShaderResourceView> original_effects_blur;
       com_ptr<ID3D11ShaderResourceView> orig_blur_front, orig_merge, orig_blur_back;
       bool replaced_native_fallback = false;

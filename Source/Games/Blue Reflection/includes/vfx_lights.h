@@ -1194,7 +1194,7 @@ namespace VfxLights
       TargetScope(const TargetScope&) = delete;
 
       ID3D11DeviceContext* const context;
-      com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      com_array<ID3D11RenderTargetView, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs;
       com_ptr<ID3D11DepthStencilView> dsv;
    };
 
@@ -1486,7 +1486,7 @@ namespace VfxLights
    }
 
    // The lists that the lighting shaders read, with our lights in the same places as in the culling. Once per frame
-   inline bool BuildLists(ID3D11Device* device, ID3D11DeviceContext* context, const DeviceData& device_data, DeviceState& state, com_ptr<ID3D11ShaderResourceView> (&lists)[list_count])
+   inline bool BuildLists(ID3D11Device* device, ID3D11DeviceContext* context, const DeviceData& device_data, DeviceState& state, com_array<ID3D11ShaderResourceView, list_count>& lists)
    {
       if (GetElements(lists[1].get()) == 0 || GetElements(lists[2].get()) == 0 || GetElements(lists[3].get()) == 0)
       {
@@ -1515,7 +1515,7 @@ namespace VfxLights
    }
 
    // Returns true if the draw reads our lists. "lists" are the game's, to put back after it
-   inline bool OnLightingDraw(ID3D11Device* device, ID3D11DeviceContext* context, const DeviceData& device_data, DeviceState& state, com_ptr<ID3D11ShaderResourceView> (&lists)[list_count])
+   inline bool OnLightingDraw(ID3D11Device* device, ID3D11DeviceContext* context, const DeviceData& device_data, DeviceState& state, com_array<ID3D11ShaderResourceView, list_count>& lists)
    {
       if (!state.culled || state.lists_failed || !Own(state)) return false;
       context->PSGetShaderResources(16, list_count, &lists[0]);
@@ -1588,7 +1588,7 @@ namespace VfxLights
       DrawScope(const DrawScope&) = delete;
 
       ID3D11DeviceContext* context = nullptr;
-      com_ptr<ID3D11ShaderResourceView> lists[list_count];
+      com_array<ID3D11ShaderResourceView, list_count> lists;
    };
 
    inline void ReleaseLayer(DeviceState& state)

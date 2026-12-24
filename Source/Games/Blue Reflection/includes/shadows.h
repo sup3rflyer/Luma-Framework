@@ -652,7 +652,7 @@ namespace Shadows
       CasterScope(ID3D11Device* device, ID3D11DeviceContext* new_context, DeviceState& state, uint32_t shader_hash, uint32_t vs_hash, std::function<void()>* original_draw)
       {
          if (!IsCaster(shader_hash)) return;
-         com_ptr<ID3D11RenderTargetView> rtvs[2];
+         com_array<ID3D11RenderTargetView, 2> rtvs;
          com_ptr<ID3D11DepthStencilView> dsv;
          new_context->OMGetRenderTargets(2, &rtvs[0], &dsv);
          DeviceState::Map* map = state.open;
@@ -1157,7 +1157,7 @@ namespace Shadows
             }
          }
 
-         com_ptr<ID3D11ShaderResourceView> srvs[map_count];
+         com_array<ID3D11ShaderResourceView, map_count> srvs;
          new_context->PSGetShaderResources(first_slot, cascade_count, &srvs[0]);
          ID3D11ShaderResourceView* bound[map_count] = {};
          bool any_sharp = false;
@@ -1318,7 +1318,7 @@ namespace Shadows
       int single_slot = -1;
       com_ptr<ID3D11PixelShader> orig_ps;
       com_ptr<ID3D11Buffer> orig_cb;
-      com_ptr<ID3D11ShaderResourceView> orig_srvs[map_count], orig_single;
+      com_array<ID3D11ShaderResourceView, map_count> orig_srvs; com_ptr<ID3D11ShaderResourceView> orig_single;
 
    private:
       static DeviceState::Map* FindSharp(DeviceState& state, ID3D11ShaderResourceView* srv)
@@ -1334,7 +1334,7 @@ namespace Shadows
       // of its constants with other "vCOffset" that of the game's. The copy is made on the graphics card, so it is complete even if "ConstantWatch" doesn't know the buffer yet
       void RedirectSkin(ID3D11Device* device, ID3D11DeviceContext* new_context, DeviceState& state)
       {
-         com_ptr<ID3D11ShaderResourceView> srvs[map_count];
+         com_array<ID3D11ShaderResourceView, map_count> srvs;
          new_context->PSGetShaderResources(skin_slot, map_count, &srvs[0]);
          ID3D11ShaderResourceView* bound[map_count];
          const DeviceState::Map* sharp[map_count];

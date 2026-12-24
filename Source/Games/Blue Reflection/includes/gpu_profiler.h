@@ -54,6 +54,11 @@ namespace GpuProfiler
       M11_Count
    };
 
+   inline constexpr const char* kD3D11MarkNames[M11_Count] = {
+      "FrameStart", "ShadowCastersStart", "ShadowCastersEnd", "ContactShadowStart", "ContactShadowEnd", "DxrPrePackStart", "AfterGBuffer", "AfterDxrPreLight", "DxrReflPackStart", "AfterLighting", "AfterDxrRefl",
+      "DlaaVelStart", "BeforeDlaa", "AfterDlaa", "PostFxStart", "CompStart", "CompEnd", "AfterCopyToBB", "FrameEnd", "FogStart", "FogEnd",
+   };
+
    enum D3D11Stat : uint32_t
    {
       S11_TotalGpu = 0,
@@ -448,6 +453,9 @@ namespace GpuProfiler
    inline void MarkD3D11(ID3D11DeviceContext* ctx, D3D11Mark mark)
    {
       if (!enabled || !ctx || mark >= M11_Count) return;
+#if DEVELOPMENT
+      DrawProfiler::Stamp(ctx, kD3D11MarkNames[mark]);
+#endif
       auto& s = Get();
       const uint32_t slot = s.slot11.load(std::memory_order_acquire) % kD11Ring;
       ID3D11Query* q = s.ts11[slot][mark].Get();

@@ -291,7 +291,7 @@ namespace SamplerUpgrades
       rules.is_gbuffer = IsGrassOrTerrainGBuffer(ps_hash);
       if (!rules.is_gbuffer)
       {
-         com_ptr<ID3D11RenderTargetView> rtvs[4];
+         com_array<ID3D11RenderTargetView, 4> rtvs;
          com_ptr<ID3D11DepthStencilView> dsv;
          context->OMGetRenderTargets(4, &rtvs[0], &dsv);
          rules.is_gbuffer = rtvs[3] != nullptr;
@@ -354,7 +354,7 @@ namespace SamplerUpgrades
    {
       Batch* const batch = FindBatch(context, state);
       if (!batch) return;
-      com_ptr<ID3D11SamplerState> bound[max_material_slots];
+      com_array<ID3D11SamplerState, max_material_slots> bound;
       context->PSGetSamplers(0, max_material_slots, &bound[0]);
       ID3D11SamplerState* restore[max_material_slots];
       bool found = false;
@@ -402,7 +402,7 @@ namespace SamplerUpgrades
             if (!batch) return; // More contexts at once than the game has threads
          }
 
-         com_ptr<ID3D11SamplerState> bound[max_material_slots];
+         com_array<ID3D11SamplerState, max_material_slots> bound;
          new_context->PSGetSamplers(0, max_material_slots, &bound[0]);
          ID3D11SamplerState* inputs[max_material_slots]; // Those of the game
          for (UINT i = 0; i < max_material_slots; i++)

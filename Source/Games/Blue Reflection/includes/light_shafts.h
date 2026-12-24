@@ -165,7 +165,7 @@ namespace LightShafts
       context->UpdateSubresource(state.settings.get(), 0, nullptr, values, 0, 0);
       context->CopySubresourceRegion(state.copy.get(), 0, 0, 0, 0, texture.get(), 0, nullptr);
 
-      com_ptr<ID3D11ShaderResourceView> original_srvs[2];
+      com_array<ID3D11ShaderResourceView, 2> original_srvs;
       com_ptr<ID3D11Buffer> original_buffer;
       context->PSGetShaderResources(0, 2, &original_srvs[0]);
       context->PSGetConstantBuffers(1, 1, &original_buffer);

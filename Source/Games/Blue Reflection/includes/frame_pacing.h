@@ -43,6 +43,19 @@ namespace FramePacing
    inline PresentMode present_mode = PresentMode::LowLatencyVSync;
    inline float fps_limit = 60.0f;           // Used in VrrTearingPaced (0 = unlimited, 30..240 FPS)
 
+#if DEVELOPMENT
+   // Frames that the game may prepare ahead of the display. Luma sets 1; DevIPC "frame_latency" tries others
+   inline int dev_frame_latency = 0;
+   inline void ApplyFrameLatency(ID3D11Device* device)
+   {
+      static int applied = 0;
+      if (dev_frame_latency == applied) return;
+      applied = dev_frame_latency;
+      com_ptr<IDXGIDevice1> dxgi_device;
+      if (SUCCEEDED(device->QueryInterface(&dxgi_device))) dxgi_device->SetMaximumFrameLatency(UINT((std::max)(1, applied)));
+   }
+#endif
+
    // Optional dev diagnostic hooks (KERNEL32!Sleep + dwmapi!DwmGetCompositionTimingInfo filtered to BLUE_REFLECTION.exe)
    // Disabled by default so normal play never intercepts KERNEL32!Sleep; enable live from Dev UI when probing frame caps.
    inline bool enable_diagnostic_hooks = false;

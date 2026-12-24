@@ -14,6 +14,7 @@
 
 #include "..\..\Core\core.hpp"
 
+#include "includes\com_array.h"
 #include "includes\ramp_upgrade.h"
 #include "includes\opaque_alpha.h"
 #include "includes\saturate_output.h"
@@ -31,6 +32,7 @@
 #include "includes\ambient_occlusion.h"
 #include "includes\character_shading.h"
 #include "includes\video_hdr.h"
+#include "includes\draw_profiler.h"
 #include "includes\gpu_profiler.h"
 #include "includes\buffer_report.h"
 #include "includes\frame_snapshot.h"
@@ -87,7 +89,6 @@ namespace
       { "AdaptiveDepthOfField", "Adaptive Depth of Field", "Adapts focus & blur to camera angle: clearer distant vistas when looking ahead, closer optical bokeh when looking down (strongest in The Common).", &DepthOfField::adaptive },
       { "ImprovedShadows", "Improved Shadows", "Shadows reach the feet, and surfaces no longer shade themselves in stripes and triangles.", &Shadows::enabled },
       { "ShadowDistanceBlur", "Shadow Distance Blur", "Shadows on both surroundings and characters get softer with the distance to what casts them.", &Shadows::distance_blur },
-      { "DLAA", "DLAA", "Cleans edges and flicker with the Super Resolution that is chosen above, without upscaling. Replaces the game's FXAA.\nNothing changes if Super Resolution is off or the graphics card can't do it. The upscale modes always do this.", &DLAA::enabled },
       { "SharpCloseShadows", "Sharp Close Shadows", "A finer shadow map for what is close to the camera, where the game's covers a long distance, as in the Heartscape.\nRemoves the steps along the edges of shadows, and draws the objects that cast them once more.", &Shadows::close_up },
       { "ImprovedAmbientOcclusion", "Improved Ambient Occlusion", "Fine, clean shade in corners and where things touch, instead of wide dark bands along walls and around feet.\nSurfaces also pass on rich pastel bounce light to surroundings and characters.", &AmbientOcclusion::enabled },
       { "ContactShadows", "Contact Shadows", "Adds crisp full-resolution screen-space contact shadows under shoes, furniture legs, flowers, grass, and fingers.", &AmbientOcclusion::contact_shadows },
@@ -284,11 +285,11 @@ namespace
          return gdd && gdd->dxr_state.dev.ready && gdd->dxr_state.pipelines_loaded;
       };
 #if ENABLE_SR
-      callbacks.dlaa_problem = [](const DeviceData& device_data) -> const char*
+      callbacks.sr_problem = [](const DeviceData& device_data) -> const char*
       {
          const auto* const gdd = static_cast<const GameDeviceDataBlueReflection*>(device_data.game);
          return device_data.sr_implementations_instances.empty() ? "No Super Resolution available."
-            : device_data.sr_type == SR::Type::None ? "Super Resolution is off."
+            : device_data.sr_type == SR::Type::None ? "Needs Super Resolution, which is off."
             : gdd && gdd->dlaa_state.disabled_after_failures ? "Disabled after Super Resolution failures."
             : nullptr;
       };
@@ -477,6 +478,9 @@ public:
       const bool compute = (stages & reshade::api::shader_stage::compute) != 0;
       const uint32_t shader_hash = compute ? uint32_t(original_shader_hashes.compute_shaders[0]) : uint32_t(original_shader_hashes.pixel_shaders[0]);
       auto& game_device_data = *static_cast<GameDeviceDataBlueReflection*>(device_data.game);
+#if DEVELOPMENT
+      DrawProfiler::Stamp(native_device_context, nullptr, shader_hash, compute ? 0u : uint32_t(original_shader_hashes.vertex_shaders[0]), last_draw_dispatch_data.indexed ? last_draw_dispatch_data.index_count : last_draw_dispatch_data.vertex_count, last_draw_dispatch_data.instance_count, compute ? last_draw_dispatch_data.dispatch_count.x * last_draw_dispatch_data.dispatch_count.y * last_draw_dispatch_data.dispatch_count.z : 0u);
+#endif
       const bool is_deferred = native_device_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE;
       if (is_deferred && !game_device_data.seen_deferred_context.load(std::memory_order_relaxed))
          game_device_data.seen_deferred_context.store(true, std::memory_order_release);
@@ -704,12 +708,13 @@ public:
                OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred);
                return DrawOrDispatchOverrideType::Replaced;
             }
-            std::function<void()> sdr_draw = [&]
+            const auto draw_sdr = [&]
             {
                if (OpaqueAlpha::Draw(native_device, native_device_context, device_data, game_device_data.opaque_alpha_blend_states, original_draw_dispatch_func, &draw_targets)) return;
                if (UnormRange::enabled && UnormRange::Draw(native_device, native_device_context, device_data, game_device_data.unorm_range_state, shader_hash, original_draw_dispatch_func, &draw_targets, hdr_active)) return;
                (*original_draw_dispatch_func)();
             };
+            std::function<void()> sdr_draw = std::ref(draw_sdr); // Without a copy, which would need memory for every draw
             if (HDROutput::PropagateFullscreen(native_device, native_device_context, device_data, hdr_state, shader_hash, &sdr_draw, original_draw_dispatch_func, &draw_targets))
             {
                if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred);
@@ -755,6 +760,10 @@ public:
          if (ramp_upgrades) RampUpgrade::ProcessPending(native_device, immediate.get());
          FramePacing::GetHitchCounters().ramps_rebuilt.fetch_add(RampUpgrade::TakeFrameRebuiltCount(), std::memory_order_relaxed);
          GpuProfiler::EndFrameAndHarvestD3D11(native_device, immediate.get());
+#if DEVELOPMENT
+         DrawProfiler::OnPresent(native_device, immediate.get());
+         FramePacing::ApplyFrameLatency(native_device);
+#endif
       }
       NativeSettingsUI::OnPresent();
       DebugTools::PollHotkeys();
@@ -961,23 +970,18 @@ public:
          FramePacing::DrawImGuiSettings(runtime);
          if (buffer_upgrades)
          {
-            const char* dlaa_problem = nullptr;
-            if (DLAA::enabled)
-            {
-               dlaa_problem = device_data.sr_implementations_instances.empty() ? "(no Super Resolution available)"
-                  : device_data.sr_type == SR::Type::None ? "(Super Resolution is off)"
-                  : gdd && gdd->dlaa_state.disabled_after_failures ? "(disabled after Super Resolution failures)"
-                  : nullptr;
-            }
-            draw_switch(&DLAA::enabled, !RenderScale::IsActive(), dlaa_problem);
-
             if (ImGui::Combo("Upscale Mode", &RenderScale::chosen, RenderScale::names, RenderScale::ModeCount)) reshade::set_config_value(runtime, NAME, "UpscaleMode", RenderScale::chosen);
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Draws the 3D scene smaller, and Super Resolution makes the full picture of it. Faster, with a little less fine detail. Menus and text stay sharp.\nThe width and height are divided by 1.5 (Quality), 1.7 (Balanced), 2 (Performance) or 3 (Ultra Performance).");
-            const bool upscale_failed = RenderScale::failed && RenderScale::chosen != RenderScale::Native;
-            if (upscale_failed || RenderScale::chosen != RenderScale::active)
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("DLAA keeps the full resolution, and Super Resolution only cleans edges and flicker. It replaces the game's FXAA.\nThe other modes draw the 3D scene smaller, and Super Resolution makes the full picture of it. Faster, with a little less fine detail. Menus and text stay sharp.\nThe width and height are divided by 1.5 (Quality), 1.7 (Balanced), 2 (Performance) or 3 (Ultra Performance).");
+            const char* const sr_problem = RenderScale::failed && RenderScale::chosen != RenderScale::Native ? RenderScale::status
+               : device_data.sr_implementations_instances.empty() ? "(no Super Resolution available)"
+               : device_data.sr_type == SR::Type::None ? "(needs Super Resolution)"
+               : gdd && gdd->dlaa_state.disabled_after_failures ? "(disabled after Super Resolution failures)"
+               : RenderScale::chosen != RenderScale::active ? "(takes effect after restarting the game)"
+               : nullptr;
+            if (sr_problem)
             {
                ImGui::SameLine();
-               ImGui::TextDisabled("%s", upscale_failed ? RenderScale::status : device_data.sr_type == SR::Type::None ? "(needs Super Resolution)" : "(takes effect after restarting the game)");
+               ImGui::TextDisabled("%s", sr_problem);
             }
 
             if (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR)

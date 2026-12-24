@@ -788,7 +788,7 @@ namespace DLAA
          // Fast-exit for effect/particle draws (1,700+ ktgleffect calls/frame in The Common) once state.effects is captured:
          // avoids ~12,000+ redundant OMGetRenderTargets + RSGetViewports deferred-context COM calls per frame!
          if (shader->effect && !waiting && state.effects) return;
-         com_ptr<ID3D11RenderTargetView> rtvs[4];
+         com_array<ID3D11RenderTargetView, 4> rtvs;
          com_ptr<ID3D11DepthStencilView> view;
          new_context->OMGetRenderTargets(4, &rtvs[0], &view);
          if (!view || (waiting && !rtvs[3])) return;

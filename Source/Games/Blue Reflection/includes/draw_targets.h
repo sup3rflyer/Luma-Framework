@@ -4,8 +4,8 @@
 // avoiding redundant OMGetRenderTargets / GetResource calls across HDROutput, OpaqueAlpha, and UnormRange.
 struct DrawTargets
 {
-   com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-   com_ptr<ID3D11Resource> resources[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+   com_array<ID3D11RenderTargetView, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs;
+   com_array<ID3D11Resource, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> resources;
    com_ptr<ID3D11DepthStencilView> dsv;
    UINT max_slot = 0; // One past the highest non-null RTV slot
    UINT active_count = 0;

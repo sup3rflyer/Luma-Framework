@@ -679,7 +679,7 @@ namespace CharacterShading
          ID3D11PixelShader* const opaque = use_fog_hlsl ? state.cached_fog_opaque.get() : GetPixelShader(device, state, outline_hash);
          ID3D11PixelShader* const faded = want_steady ? (use_fog_hlsl ? state.cached_fog_faded.get() : GetPixelShader(device, state, faded_outline_key)) : nullptr;
          if (!opaque || (want_steady && !faded)) return;
-         com_ptr<ID3D11RenderTargetView> targets[2];
+         com_array<ID3D11RenderTargetView, 2> targets;
          com_ptr<ID3D11DepthStencilView> depth;
          new_context->OMGetRenderTargets(2, &targets[0], &depth);
          UINT count = 1;
@@ -834,7 +834,7 @@ namespace CharacterShading
          ID3D11PixelShader* const patched = GetPixelShader(device, state, skin ? skin_hash : cloth_hash);
          const com_ptr<ID3D11PixelShader> gloss = skin ? com_ptr<ID3D11PixelShader>() : FindPixelShader(device_data, CompileTimeStringHash("BR Cloth Gloss"));
          if (!amount || !color || !patched || (!skin && !gloss)) return;
-         com_ptr<ID3D11RenderTargetView> targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+         com_array<ID3D11RenderTargetView, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> targets;
          com_ptr<ID3D11DepthStencilView> depth;
          new_context->OMGetRenderTargets(UINT(std::size(targets)), &targets[0], &depth);
          if (!targets[0] || !depth) return;

@@ -39,7 +39,7 @@ namespace NativeSettingsUI
    {
       bool (*buffer_upgrades)() = nullptr; // Without it: on
       bool (*dxr_ready)(const DeviceData&) = nullptr; // The device and all pipelines
-      const char* (*dlaa_problem)(const DeviceData&) = nullptr; // Why DLAA does nothing at the moment, or null
+      const char* (*sr_problem)(const DeviceData&) = nullptr; // Why there is no DLAA and no upscaling at the moment, or null
       // Super Resolution. The numbers are "SR::UserType". "set_sr" also saves it
       int (*get_sr)(const DeviceData&) = nullptr;
       bool (*sr_available)(const DeviceData&, int) = nullptr;
@@ -599,7 +599,7 @@ namespace NativeSettingsUI
             s.kind = Kind::Choice;
             s.label = "Super Resolution";
             s.describe_option = [](const DeviceData& d, int i) -> std::string { // Short enough for a note above
-               if (i == 0) return RenderScale::IsActive() ? "The smaller scene of the upscale mode is only stretched, and looks soft." : "No DLAA, and no upscaling.";
+               if (i == 0) return RenderScale::IsActive() ? "The smaller scene of the upscale mode is only stretched, and looks soft." : "No DLAA and no upscaling, only the game's own FXAA.";
                const std::string common = "For DLAA and upscaling. ";
                if (!callbacks.sr_available(d, i)) return common + "This one doesn't work on this system.";
                switch (i)
@@ -638,20 +638,18 @@ namespace NativeSettingsUI
             s.set_choice = [](DeviceData&, int i, bool) { RenderScale::chosen = i; };
             s.default_choice = [](const DeviceData&) { return int(RenderScale::Native); };
             s.describe_option = [](const DeviceData& d, int i) -> std::string {
-               if (i <= RenderScale::Native) return "The 3D scene has the full resolution. The best picture, and the highest GPU cost.";
+               if (i <= RenderScale::Native) return "Full resolution. Super Resolution only cleans edges and flicker. The best picture, and the highest GPU cost.";
                const auto [width, height] = RenderScale::GetSize(uint32_t(d.output_resolution.x), uint32_t(d.output_resolution.y), i);
                return std::format("Draws the 3D scene at {} x {}, Super Resolution enlarges it. Faster, less fine detail. Menus stay sharp.", width, height);
             };
             s.note = [](const DeviceData& d) -> const char* {
-               if (RenderScale::chosen != RenderScale::Native && RenderScale::failed) return "Unavailable with this version of the game, it stays at Native.";
-               if (RenderScale::chosen != RenderScale::Native && callbacks.get_sr(d) == 0) return "Needs Super Resolution, which is off.";
+               if (RenderScale::chosen != RenderScale::Native && RenderScale::failed) return "Unavailable with this version of the game, it stays at DLAA.";
+               if (const char* const problem = callbacks.sr_problem ? callbacks.sr_problem(d) : nullptr) return problem;
                return RenderScale::chosen != RenderScale::active.load(std::memory_order_relaxed) ? "Takes effect after restarting the game." : nullptr;
             };
             s.confirm = true;
             c.settings.push_back(s);
          }
-         c.settings.push_back(MakeToggle("DLAA", "DLAA", "Cleans edges and flicker with Super Resolution, without upscaling. Replaces the game's FXAA.", &DLAA::enabled, true, [](const DeviceData&) -> const char* { return RenderScale::IsActive() ? "The upscale mode does this already." : nullptr; }));
-         c.settings.back().note = [](const DeviceData& d) -> const char* { return DLAA::enabled && callbacks.dlaa_problem ? callbacks.dlaa_problem(d) : nullptr; };
          c.settings.push_back(MakeToggle("DXRReflections", "Ray Traced Reflections", "Full 360-degree hardware ray traced reflections on floors, glass, and water. High GPU cost; fine-tune in the Luma overlay.", &DXRPasses::rt_reflections, false));
          c.settings.back().note = &DXRNote;
          c.settings.push_back(MakeToggle("DXRGI", "Ray Traced GI & AO", "Hardware ray traced global illumination and geometric ambient occlusion with 360-degree bounce light. High GPU cost.", &DXRPasses::rt_gi, false));

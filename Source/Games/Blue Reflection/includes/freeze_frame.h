@@ -267,7 +267,7 @@ namespace FreezeFrame
    struct Scope
    {
       ID3D11DeviceContext* context = nullptr;
-      com_ptr<ID3D11ShaderResourceView> saved_srv[2];
+      com_array<ID3D11ShaderResourceView, 2> saved_srv;
       bool swapped[2] = { false, false };
 
       Scope(ID3D11Device* device, ID3D11DeviceContext* ctx, DeviceData& device_data, uint32_t shader_hash)

@@ -1581,7 +1581,7 @@ namespace DXRPasses
       if (vs_info->place != DLAA::invalid && vs_info->place_size == 48 && !vs_info->char_deforms)
       {
          if (draw_data.instance_count > 1) return; // Skip hardware-instanced static draws (per-instance transforms live outside cb0!)
-         com_ptr<ID3D11RenderTargetView> rtvs[4];
+         com_array<ID3D11RenderTargetView, 4> rtvs;
          com_ptr<ID3D11DepthStencilView> dsv;
          ctx->OMGetRenderTargets(4, &rtvs[0], &dsv);
          if (!dsv || !rtvs[3]) return; // Must be main GBuffer (4 MRTs + DSV)
@@ -1705,7 +1705,7 @@ namespace DXRPasses
       if ((vs_info->place_size > 48 || vs_info->char_deforms) && !vs_info->code.empty() && !vs_info->position.empty() && state.skin_so_buf)
       {
          if (draw_data.instance_count > 1) return; // Characters are never hardware-instanced; skip instanced grass/particles/battle debris!
-         com_ptr<ID3D11RenderTargetView> rtvs[4];
+         com_array<ID3D11RenderTargetView, 4> rtvs;
          com_ptr<ID3D11DepthStencilView> dsv;
          ctx->OMGetRenderTargets(4, &rtvs[0], &dsv);
          if (!dsv || !rtvs[3]) return; // Must be GBuffer (4 MRTs + DSV), never shadow-map space!

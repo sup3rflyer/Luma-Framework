@@ -515,6 +515,11 @@ namespace DevIPC
       else if (key == "hide_hud") DebugTools::hide_hud = bv;
       else if (key == "fix_school_map_hud") DebugTools::fix_school_map_hud = bv;
       else if (key == "present_mode") FramePacing::present_mode = FramePacing::PresentMode(std::clamp(int(fv), 0, 2));
+      else if (key == "fps_limit") FramePacing::fps_limit = fv < 1.f ? 0.f : std::clamp(fv, 30.f, 240.f);
+#if DEVELOPMENT
+      else if (key == "frame_latency") FramePacing::dev_frame_latency = std::clamp(int(fv), 1, 4);
+      else if (key == "profile_draws") { DrawProfiler::path = ipc_dir / "draw_profile.tsv"; DrawProfiler::armed = true; }
+#endif
       else if (key == "buffer_lock_no_stall") FramePacing::buffer_lock_no_stall = bv;
       else if (key == "particle_nonblocking_readback") FramePacing::particle_nonblocking_readback = bv;
       else if (key == "fast_loading_icon") FramePacing::fast_loading_icon = bv;

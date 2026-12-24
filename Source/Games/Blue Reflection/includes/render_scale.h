@@ -21,7 +21,7 @@ namespace RenderScale
 {
    enum Mode : int { Native, Quality, Balanced, Performance, UltraPerformance, ModeCount };
    constexpr float ratios[ModeCount] = { 1.f, 1.5f, 1.7f, 2.f, 3.f }; // The usual ones of DLSS and FSR
-   constexpr const char* names[ModeCount] = { "Native", "Quality", "Balanced", "Performance", "Ultra Performance" };
+   constexpr const char* names[ModeCount] = { "DLAA (Native)", "Quality", "Balanced", "Performance", "Ultra Performance" };
 
    constexpr uint32_t scene_hash = 0xCC650FC9;      // First pass of the post processing: the finished scene without negative values
    constexpr uint32_t write_back_hash = 0xCE62097E; // Copies that back into the scene
@@ -534,7 +534,7 @@ namespace RenderScale
          new_context->OMGetRenderTargets(1, &target, nullptr);
          com_ptr<ID3D11Resource> target_resource;
          if (target) target->GetResource(&target_resource);
-         com_ptr<ID3D11ShaderResourceView> bound[slots];
+         com_array<ID3D11ShaderResourceView, slots> bound;
          new_context->PSGetShaderResources(0, slots, &bound[0]);
          com_ptr<ID3D11Resource> source;
          if (bound[0]) bound[0]->GetResource(&source);
@@ -660,7 +660,7 @@ namespace RenderScale
          uint8_t& looked_at = new_state.lit_readers[shader_hash];
          if (looked_at >= 4 && looked_at != 0xFF) return;
          if (looked_at != 0xFF) looked_at++;
-         com_ptr<ID3D11ShaderResourceView> bound[slots];
+         com_array<ID3D11ShaderResourceView, slots> bound;
          new_context->PSGetShaderResources(0, slots, &bound[0]);
          ID3D11ShaderResourceView* views[slots];
          bool reads = false;
@@ -698,7 +698,7 @@ namespace RenderScale
       DeviceState* state = nullptr;
       bool starts = false;
       ID3D11ShaderResourceView* originals[slots] = {};
-      com_ptr<ID3D11ShaderResourceView> retained[slots];
+      com_array<ID3D11ShaderResourceView, slots> retained;
       D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
       UINT viewport_count = 0;
    };
