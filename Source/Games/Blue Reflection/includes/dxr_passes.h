@@ -3550,6 +3550,19 @@ namespace DXRPasses
             {
                D3D11_TEXTURE2D_DESC td = {};
                src_tex->GetDesc(&td);
+               if (RenderScale::IsActive() && RenderScale::IsOutput(td)) // The pass enlarged the scene. This needs it as it was
+               {
+                  com_ptr<ID3D11ShaderResourceView> small_srv;
+                  ctx->PSGetShaderResources(0, 1, &small_srv);
+                  com_ptr<ID3D11Resource> small_res;
+                  if (small_srv) small_srv->GetResource(&small_res);
+                  com_ptr<ID3D11Texture2D> small_tex;
+                  if (small_res && SUCCEEDED(small_res->QueryInterface(&small_tex)))
+                  {
+                     res = small_res;
+                     small_tex->GetDesc(&td);
+                  }
+               }
                if (td.Width == tex->full_w && td.Height == tex->full_h && td.SampleDesc.Count == 1 && (td.BindFlags & D3D11_BIND_SHADER_RESOURCE))
                {
                   com_ptr<ID3D11Device> dev11;

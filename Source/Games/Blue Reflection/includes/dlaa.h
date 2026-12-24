@@ -1,5 +1,6 @@
 #pragma once
 #include "constant_watch.h"
+#include "render_scale.h"
 #include <algorithm>
 #include <numeric>
 
@@ -10,6 +11,7 @@
 //    The same buffer of the last frame says where they came from.
 //  - It runs on the first pass of the post processing: the finished linear scene, before depth of field, exposure and bloom. Everything after that reads the cleaned picture.
 // Whatever is missing, the game's picture stays as it is: the jitter is only on while DLAA worked in the frame before.
+// With an upscale mode ("render_scale.h") the scene is smaller, and that first pass enlarges it. Then DLSS starts from what the pass read, and replaces what it wrote.
 //
 // The game records its frames on a deferred context, and executes them on the immediate one, maybe on another thread. DLSS only works on the immediate context. So "Run()" cuts the list of commands in two:
 //  - Everything up to the motion vectors becomes a list of its own ("DeferredJob::partial"). The rest of the frame goes on in the game's list, and already reads the output of DLSS that doesn't exist yet.
@@ -23,7 +25,7 @@ namespace DLAA
    constexpr uint32_t min_vertices = 1u << 20, max_vertices = 1u << 24; // Of one frame. 16 to 256 MB
 
    inline bool enabled = true;
-   inline bool upscaling = false; // Nothing makes the scene smaller yet. With this, "Run()" accepts a target of the size of the screen for a smaller scene
+   inline bool IsEnabled() { return enabled || RenderScale::IsActive(); } // A smaller scene always needs it
    constexpr uint32_t max_failures = 8; // In a row, then it stays off until another Super Resolution or preset is chosen
    constexpr uint32_t max_job_age = 60; // In presents. A list that wasn't executed by then never will be
    inline std::atomic<uint32_t> frames = 0, resets = 0, dropped_jobs = 0, repaired_buffers = 0, jittered_draws = 0, captured_draws = 0, moving_draws = 0, captured_vertices = 0; // Of the last frame, apart from the first four
@@ -81,6 +83,8 @@ namespace DLAA
       float has_dyn;
       float padding;
       float prev_jitter[2];
+      float output_size[2];
+      float scale[2];
       float padding2[2];
    };
    static_assert(sizeof(Settings) % 16 == 0, "DLAA::Settings must be 16-byte aligned");
@@ -168,7 +172,7 @@ namespace DLAA
       com_ptr<ID3D11Resource> depth_owner;
       com_ptr<ID3D11ShaderResourceView> depth_srv;
       com_ptr<ID3D11Texture2D> velocity, flat_depth[2], output, bias_mask, pre_dlaa, wide_lag;
-      com_ptr<ID3D11RenderTargetView> velocity_rtv, flat_depth_rtv[2], bias_mask_rtv, wide_lag_rtv;
+      com_ptr<ID3D11RenderTargetView> velocity_rtv, flat_depth_rtv[2], bias_mask_rtv, pre_dlaa_rtv, wide_lag_rtv;
       com_ptr<ID3D11ShaderResourceView> output_srv, velocity_srv, flat_depth_srv[2], bias_mask_srv, pre_dlaa_srv, wide_lag_srv;
       com_ptr<ID3D11UnorderedAccessView> output_uav;
       UINT textures_width = 0, textures_height = 0, textures_output_width = 0, textures_output_height = 0;
@@ -254,6 +258,10 @@ namespace DLAA
       native_shaders_definitions.emplace(CompileTimeStringHash("BR DLAA Edge"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "edge_ps" });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR DLAA Lag"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "lag_ps" });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR DLAA Output"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "output_ps" });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR Upscale Output"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "output_ps", { { "UPSCALE", "1" } } });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR Upscale Steady Focus"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "steady_amount_ps", { { "AMOUNT", "1" }, { "UPSCALE", "1" } } });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR Upscale Backdrop Resolve"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "backdrop_resolve_ps", { { "UPSCALE", "1" } } });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR Upscale Backdrop HDR"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "backdrop_hdr_ps", { { "UPSCALE", "1" } } });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR Steady Effects"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "steady_ps" });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR Steady Focus"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "steady_amount_ps", { { "AMOUNT", "1" } } });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR Steady Focus Back"), ShaderDefinition{ "Luma_BR_Velocity", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "amount_back_ps" });
@@ -428,7 +436,7 @@ namespace DLAA
 
    inline bool IsWanted(const DeviceData& device_data, const DeviceState& state)
    {
-      return enabled && !state.disabled_after_failures && device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
+      return IsEnabled() && !state.disabled_after_failures && device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
    }
 
    // Whether the rest of the frame that is being recorded has the output of DLSS, and needs no FXAA. False right away if it is turned off, even if no scene follows
@@ -647,9 +655,9 @@ namespace DLAA
       state.flat_depth_valid = false;
       state.depth_owner = nullptr;
       state.depth_srv = nullptr;
-      state.velocity = state.flat_depth[0] = state.flat_depth[1] = state.output = state.bias_mask = state.pre_dlaa = nullptr;
-      state.velocity_rtv = state.flat_depth_rtv[0] = state.flat_depth_rtv[1] = state.bias_mask_rtv = nullptr;
-      state.output_srv = state.velocity_srv = state.flat_depth_srv[0] = state.flat_depth_srv[1] = state.bias_mask_srv = state.pre_dlaa_srv = nullptr;
+      state.velocity = state.flat_depth[0] = state.flat_depth[1] = state.output = state.bias_mask = state.pre_dlaa = state.wide_lag = nullptr;
+      state.velocity_rtv = state.flat_depth_rtv[0] = state.flat_depth_rtv[1] = state.bias_mask_rtv = state.pre_dlaa_rtv = state.wide_lag_rtv = nullptr;
+      state.output_srv = state.velocity_srv = state.flat_depth_srv[0] = state.flat_depth_srv[1] = state.bias_mask_srv = state.pre_dlaa_srv = state.wide_lag_srv = nullptr;
       state.output_uav = nullptr;
    }
 
@@ -891,7 +899,7 @@ namespace DLAA
          state.textures_width = state.textures_height = 0;
          state.flat_depth_valid = false;
          state.velocity = state.flat_depth[0] = state.flat_depth[1] = state.output = state.bias_mask = state.pre_dlaa = state.wide_lag = nullptr;
-         state.velocity_rtv = state.flat_depth_rtv[0] = state.flat_depth_rtv[1] = state.bias_mask_rtv = state.wide_lag_rtv = nullptr;
+         state.velocity_rtv = state.flat_depth_rtv[0] = state.flat_depth_rtv[1] = state.bias_mask_rtv = state.pre_dlaa_rtv = state.wide_lag_rtv = nullptr;
          state.output_srv = state.velocity_srv = state.flat_depth_srv[0] = state.flat_depth_srv[1] = state.bias_mask_srv = state.pre_dlaa_srv = state.wide_lag_srv = nullptr;
          state.output_uav = nullptr;
          const UINT lag_w = (std::max)(1u, (state.output_width + 7u) / 8u);
@@ -899,15 +907,15 @@ namespace DLAA
          const CD3D11_TEXTURE2D_DESC velocity(DXGI_FORMAT_R16G16_FLOAT, state.render_width, state.render_height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
          const CD3D11_TEXTURE2D_DESC depth(DXGI_FORMAT_R32_FLOAT, state.render_width, state.render_height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
          const CD3D11_TEXTURE2D_DESC bmask(DXGI_FORMAT_R8_UNORM, state.render_width, state.render_height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-         const CD3D11_TEXTURE2D_DESC pre(DXGI_FORMAT_R16G16B16A16_FLOAT, state.render_width, state.render_height, 1, 1, D3D11_BIND_SHADER_RESOURCE);
-         const CD3D11_TEXTURE2D_DESC output(DXGI_FORMAT_R16G16B16A16_FLOAT, state.output_width, state.output_height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+         const CD3D11_TEXTURE2D_DESC pre(DXGI_FORMAT_R16G16B16A16_FLOAT, state.render_width, state.render_height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+         const CD3D11_TEXTURE2D_DESC output(DXGI_FORMAT_R16G16B16A16_FLOAT, state.output_width, state.output_height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET);
          const CD3D11_TEXTURE2D_DESC wlag(DXGI_FORMAT_R16G16B16A16_FLOAT, lag_w, lag_h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
          if (FAILED(device->CreateTexture2D(&velocity, nullptr, &state.velocity)) || FAILED(device->CreateRenderTargetView(state.velocity.get(), nullptr, &state.velocity_rtv))
             || FAILED(device->CreateShaderResourceView(state.velocity.get(), nullptr, &state.velocity_srv))
             || FAILED(device->CreateTexture2D(&depth, nullptr, &state.flat_depth[0])) || FAILED(device->CreateShaderResourceView(state.flat_depth[0].get(), nullptr, &state.flat_depth_srv[0])) || FAILED(device->CreateRenderTargetView(state.flat_depth[0].get(), nullptr, &state.flat_depth_rtv[0]))
             || FAILED(device->CreateTexture2D(&depth, nullptr, &state.flat_depth[1])) || FAILED(device->CreateShaderResourceView(state.flat_depth[1].get(), nullptr, &state.flat_depth_srv[1])) || FAILED(device->CreateRenderTargetView(state.flat_depth[1].get(), nullptr, &state.flat_depth_rtv[1]))
             || FAILED(device->CreateTexture2D(&bmask, nullptr, &state.bias_mask)) || FAILED(device->CreateShaderResourceView(state.bias_mask.get(), nullptr, &state.bias_mask_srv)) || FAILED(device->CreateRenderTargetView(state.bias_mask.get(), nullptr, &state.bias_mask_rtv))
-            || FAILED(device->CreateTexture2D(&pre, nullptr, &state.pre_dlaa)) || FAILED(device->CreateShaderResourceView(state.pre_dlaa.get(), nullptr, &state.pre_dlaa_srv))
+            || FAILED(device->CreateTexture2D(&pre, nullptr, &state.pre_dlaa)) || FAILED(device->CreateShaderResourceView(state.pre_dlaa.get(), nullptr, &state.pre_dlaa_srv)) || FAILED(device->CreateRenderTargetView(state.pre_dlaa.get(), nullptr, &state.pre_dlaa_rtv))
             || FAILED(device->CreateTexture2D(&output, nullptr, &state.output)) || FAILED(device->CreateShaderResourceView(state.output.get(), nullptr, &state.output_srv)) || FAILED(device->CreateUnorderedAccessView(state.output.get(), nullptr, &state.output_uav))
             || FAILED(device->CreateTexture2D(&wlag, nullptr, &state.wide_lag)) || FAILED(device->CreateShaderResourceView(state.wide_lag.get(), nullptr, &state.wide_lag_srv)) || FAILED(device->CreateRenderTargetView(state.wide_lag.get(), nullptr, &state.wide_lag_rtv))) return false;
          state.textures_width = state.render_width;
@@ -1006,32 +1014,34 @@ namespace DLAA
       context->OMSetRenderTargets(0, nullptr, nullptr);
    }
 
-   // Takes the wobble of the jitter out of the edges of a picture, see the shader. Changes the graphics state
+   // Takes the wobble of the jitter out of the edges of a picture, see the shader. It has the size of the scene, or with "focus" also the one of the finished picture. Changes the graphics state
    inline void DrawSteady(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, DeviceState::Steady& steady, ID3D11RenderTargetView* target, bool focus)
    {
       com_ptr<ID3D11Resource> resource;
       target->GetResource(&resource);
+      com_ptr<ID3D11Texture2D> texture;
+      D3D11_TEXTURE2D_DESC desc = {};
+      if (SUCCEEDED(resource->QueryInterface(&texture))) texture->GetDesc(&desc);
+      const bool same_size = desc.Width == state.render_width && desc.Height == state.render_height;
+      if (!same_size && !(focus && desc.Width == state.output_width && desc.Height == state.output_height)) return;
       const com_ptr<ID3D11VertexShader> fullscreen_vs = FindVertexShader(device_data, CompileTimeStringHash("Copy VS"));
-      const com_ptr<ID3D11PixelShader> steady_ps = FindPixelShader(device_data, focus ? CompileTimeStringHash("BR Steady Focus") : CompileTimeStringHash("BR Steady Effects"));
+      const com_ptr<ID3D11PixelShader> steady_ps = FindPixelShader(device_data, !focus ? CompileTimeStringHash("BR Steady Effects") : same_size ? CompileTimeStringHash("BR Steady Focus") : CompileTimeStringHash("BR Upscale Steady Focus"));
       const com_ptr<ID3D11PixelShader> back_ps = FindPixelShader(device_data, CompileTimeStringHash("BR Steady Focus Back"));
       if (!fullscreen_vs || !steady_ps || !back_ps) return;
-      if (steady.owner.get() != resource.get() || steady.width != state.render_width || steady.height != state.render_height)
+      if (steady.owner.get() != resource.get() || steady.width != desc.Width || steady.height != desc.Height)
       {
          steady = {};
-         com_ptr<ID3D11Texture2D> texture;
-         D3D11_TEXTURE2D_DESC desc = {};
-         if (SUCCEEDED(resource->QueryInterface(&texture))) texture->GetDesc(&desc);
-         if (desc.Width != state.render_width || desc.Height != state.render_height || desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1 || (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS) || (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) return;
+         if (desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1 || (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS) || (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) return;
          const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 1);
          if (FAILED(device->CreateShaderResourceView(resource.get(), &view, &steady.srv))) return;
-         const CD3D11_TEXTURE2D_DESC history(focus ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, state.render_width, state.render_height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+         const CD3D11_TEXTURE2D_DESC history(focus ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, desc.Width, desc.Height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
          for (int i = 0; i < 2; i++)
          {
             if (FAILED(device->CreateTexture2D(&history, nullptr, &steady.textures[i])) || FAILED(device->CreateShaderResourceView(steady.textures[i].get(), nullptr, &steady.srvs[i])) || FAILED(device->CreateRenderTargetView(steady.textures[i].get(), nullptr, &steady.rtvs[i]))) return;
          }
          steady.owner = resource;
-         steady.width = state.render_width;
-         steady.height = state.render_height;
+         steady.width = desc.Width;
+         steady.height = desc.Height;
       }
       const int now = state.frame & 1;
       Settings settings = state.settings_data;
@@ -1043,7 +1053,7 @@ namespace DLAA
       ID3D11ShaderResourceView* const no_views[4] = {};
       ID3D11SamplerState* const sampler = device_data.sampler_state_linear.get();
       ID3D11RenderTargetView* const history_target = steady.rtvs[now].get();
-      const D3D11_VIEWPORT viewport = { 0.f, 0.f, float(state.render_width), float(state.render_height), 0.f, 1.f };
+      const D3D11_VIEWPORT viewport = { 0.f, 0.f, float(steady.width), float(steady.height), 0.f, 1.f };
       context->OMSetRenderTargets(1, &history_target, nullptr);
       context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
       context->OMSetDepthStencilState(device_data.default_depth_stencil_state.get(), 0);
@@ -1266,8 +1276,8 @@ namespace DLAA
       const bool native = desc.Width == state.render_width && desc.Height == state.render_height;
       if (!native) // The rest of the frame is larger than the scene: the pass enlarged it, DLSS needs it as it was
       {
-         const bool larger = desc.Width > state.render_width && desc.Height > state.render_height && float(desc.Width) == device_data.output_resolution.x && float(desc.Height) == device_data.output_resolution.y;
-         if (!upscaling || !larger || !has_unfinished) return false;
+         const bool larger = desc.Width > state.render_width && desc.Height > state.render_height && RenderScale::IsOutput(desc);
+         if (!RenderScale::IsActive() || !larger || !has_unfinished) return false;
       }
       const com_ptr<ID3D11VertexShader> fullscreen_vs = FindVertexShader(device_data, CompileTimeStringHash("Copy VS"));
       const com_ptr<ID3D11VertexShader> object_vs = FindVertexShader(device_data, CompileTimeStringHash("BR Velocity Object VS"));
@@ -1275,7 +1285,7 @@ namespace DLAA
       const com_ptr<ID3D11PixelShader> object_ps = FindPixelShader(device_data, CompileTimeStringHash("BR Velocity Object PS"));
       const com_ptr<ID3D11PixelShader> edge_ps = FindPixelShader(device_data, CompileTimeStringHash("BR DLAA Edge"));
       const com_ptr<ID3D11PixelShader> lag_ps = FindPixelShader(device_data, CompileTimeStringHash("BR DLAA Lag"));
-      const com_ptr<ID3D11PixelShader> output_ps = FindPixelShader(device_data, CompileTimeStringHash("BR DLAA Output"));
+      const com_ptr<ID3D11PixelShader> output_ps = FindPixelShader(device_data, native ? CompileTimeStringHash("BR DLAA Output") : CompileTimeStringHash("BR Upscale Output"));
       state.output_width = desc.Width;
       state.output_height = desc.Height;
       const bool resized = !HasTextures(state);
@@ -1306,6 +1316,10 @@ namespace DLAA
       for (int i = 0; i < 16; i++) settings.reproject[i] = float(reproject[i]);
       settings.size[0] = float(state.render_width);
       settings.size[1] = float(state.render_height);
+      settings.output_size[0] = float(state.output_width);
+      settings.output_size[1] = float(state.output_height);
+      settings.scale[0] = settings.size[0] / settings.output_size[0];
+      settings.scale[1] = settings.size[1] / settings.output_size[1];
       settings.jitter[0] = state.jitter ? state.jitter_x : 0.f;
       settings.jitter[1] = state.jitter ? state.jitter_y : 0.f;
       current.jitter_x = settings.jitter[0];
@@ -1342,12 +1356,25 @@ namespace DLAA
          }
          context->RSSetViewports(1, &whole);
       }
+      if (!native) // What the game's pass does, but in the size of the scene
+      {
+         ID3D11ShaderResourceView* const view = unfinished.get();
+         ID3D11RenderTargetView* const rtv = state.pre_dlaa_rtv.get();
+         const D3D11_VIEWPORT whole = { 0.f, 0.f, settings.size[0], settings.size[1], 0.f, 1.f };
+         context->OMSetRenderTargets(1, &rtv, nullptr);
+         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+         context->RSSetViewports(1, &whole);
+         context->PSSetShaderResources(0, 1, &view);
+         context->VSSetShader(fullscreen_vs.get(), nullptr, 0);
+         context->PSSetShader(edge_ps.get(), nullptr, 0);
+         context->Draw(4, 0);
+      }
       Unbind(context, device_data);
 
       com_ptr<ID3D11Resource> raw_source;
       if (native) raw_source = scene;
       else unfinished->GetResource(&raw_source);
-      if (raw_source && state.pre_dlaa)
+      if (native && raw_source && state.pre_dlaa)
          context->CopyResource(state.pre_dlaa.get(), raw_source.get());
 
       const int cur_d = int(state.frame & 1u);
@@ -1462,8 +1489,9 @@ namespace DLAA
          return;
       }
       const com_ptr<ID3D11VertexShader> fullscreen_vs = FindVertexShader(device_data, CompileTimeStringHash("Copy VS"));
-      const com_ptr<ID3D11PixelShader> resolve_ps = FindPixelShader(device_data, CompileTimeStringHash("BR Backdrop Resolve"));
-      const com_ptr<ID3D11PixelShader> hdr_ps = FindPixelShader(device_data, CompileTimeStringHash("BR Backdrop HDR"));
+      const bool same_size = bm.width == state.render_width && bm.height == state.render_height;
+      const com_ptr<ID3D11PixelShader> resolve_ps = FindPixelShader(device_data, same_size ? CompileTimeStringHash("BR Backdrop Resolve") : CompileTimeStringHash("BR Upscale Backdrop Resolve"));
+      const com_ptr<ID3D11PixelShader> hdr_ps = FindPixelShader(device_data, same_size ? CompileTimeStringHash("BR Backdrop HDR") : CompileTimeStringHash("BR Upscale Backdrop HDR"));
       if (!fullscreen_vs || !resolve_ps)
       {
          clear_targets();
@@ -1486,6 +1514,8 @@ namespace DLAA
       context->GSSetShader(nullptr, nullptr, 0);
       context->VSSetShader(fullscreen_vs.get(), nullptr, 0);
       context->PSSetShader(resolve_ps.get(), nullptr, 0);
+      ID3D11SamplerState* const sampler = device_data.sampler_state_linear.get();
+      context->PSSetSamplers(0, 1, &sampler);
       context->PSSetShaderResources(0, 7, srvs);
       context->Draw(4, 0);
       if (hdr_sidecar_rtv && hdr_ps && state.mul_alpha)
@@ -1525,7 +1555,8 @@ namespace DLAA
       return z0 >= 0.99f && z1 >= 0.99f && z2 >= 0.99f;
    }
 
-   inline bool HandleBackdropMatte(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, uint32_t shader_hash, bool post_composite_drawn, std::function<void()>* original_draw, ID3D11RenderTargetView* hdr_sidecar_rtv = nullptr)
+   // "enlarged_depth": what is bound instead of the scene's depth buffer if the scene is smaller
+   inline bool HandleBackdropMatte(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, const ID3D11Resource* enlarged_depth, uint32_t shader_hash, bool post_composite_drawn, std::function<void()>* original_draw, ID3D11RenderTargetView* hdr_sidecar_rtv = nullptr)
    {
       constexpr uint32_t dressing_backdrop_hash = 0xE2A52FDEu;
       bool matches = false;
@@ -1540,7 +1571,7 @@ namespace DLAA
          {
             com_ptr<ID3D11Resource> dsv_res;
             cur_dsv->GetResource(&dsv_res);
-            if (dsv_res.get() == state.depth.get())
+            if (dsv_res.get() == state.depth.get() || (enlarged_depth && dsv_res.get() == enlarged_depth))
             {
                context->OMGetDepthStencilState(&cur_dss, &cur_sref);
                D3D11_DEPTH_STENCIL_DESC ddesc = { TRUE, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS };
@@ -1579,14 +1610,14 @@ namespace DLAA
          D3D11_TEXTURE2D_DESC td = {};
          if (!rt_res || FAILED(rt_res->QueryInterface(&rt_tex))) return false;
          rt_tex->GetDesc(&td);
-         if (td.Width != state.render_width || td.Height != state.render_height || td.SampleDesc.Count != 1) return false;
+         if (td.Width != state.output_width || td.Height != state.output_height || td.SampleDesc.Count != 1) return false;
 
          if (bm.width != td.Width || bm.height != td.Height || bm.format != td.Format || !bm.fg_tex || !bm.bg_tex || !bm.cov_raw_tex)
          {
             bm = {};
             const CD3D11_TEXTURE2D_DESC fg_desc(td.Format, td.Width, td.Height, 1, 1, D3D11_BIND_SHADER_RESOURCE);
             const CD3D11_TEXTURE2D_DESC bg_desc(td.Format, td.Width, td.Height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-            const CD3D11_TEXTURE2D_DESC cov_desc(DXGI_FORMAT_R16G16B16A16_FLOAT, td.Width, td.Height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+            const CD3D11_TEXTURE2D_DESC cov_desc(DXGI_FORMAT_R16G16B16A16_FLOAT, state.render_width, state.render_height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
             if (FAILED(device->CreateTexture2D(&fg_desc, nullptr, &bm.fg_tex)) || FAILED(device->CreateShaderResourceView(bm.fg_tex.get(), nullptr, &bm.fg_srv))
                || FAILED(device->CreateTexture2D(&bg_desc, nullptr, &bm.bg_tex)) || FAILED(device->CreateShaderResourceView(bm.bg_tex.get(), nullptr, &bm.bg_srv)) || FAILED(device->CreateRenderTargetView(bm.bg_tex.get(), nullptr, &bm.bg_rtv))
                || FAILED(device->CreateTexture2D(&cov_desc, nullptr, &bm.cov_raw_tex)) || FAILED(device->CreateShaderResourceView(bm.cov_raw_tex.get(), nullptr, &bm.cov_raw_srv)) || FAILED(device->CreateRenderTargetView(bm.cov_raw_tex.get(), nullptr, &bm.cov_raw_rtv)))
@@ -1606,7 +1637,7 @@ namespace DLAA
             ID3D11ShaderResourceView* const d_srv = state.depth_srv.get();
             ID3D11ShaderResourceView* const no_srv = nullptr;
             ID3D11Buffer* const sbuf = state.settings.get();
-            const D3D11_VIEWPORT vp = { 0.f, 0.f, float(td.Width), float(td.Height), 0.f, 1.f };
+            const D3D11_VIEWPORT vp = { 0.f, 0.f, float(state.render_width), float(state.render_height), 0.f, 1.f };
             context->OMSetRenderTargets(1, &cov_rtv, nullptr);
             context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
             context->OMSetDepthStencilState(device_data.default_depth_stencil_state.get(), 0);
@@ -1661,6 +1692,20 @@ namespace DLAA
       }
    }
 
+   // When DLSS failed for a smaller scene, but the rest of the frame already reads its output. Changes the graphics state
+   inline void Enlarge(ID3D11DeviceContext* context, DeviceData& device_data, const DeferredJob& job)
+   {
+      const com_ptr<ID3D11VertexShader> vs = FindVertexShader(device_data, CompileTimeStringHash("Scale VS"));
+      const com_ptr<ID3D11PixelShader> ps = FindPixelShader(device_data, CompileTimeStringHash("Scale PS"));
+      com_ptr<ID3D11Device> device;
+      context->GetDevice(&device);
+      com_ptr<ID3D11ShaderResourceView> source;
+      com_ptr<ID3D11RenderTargetView> target;
+      if (!vs || !ps || FAILED(device->CreateShaderResourceView(job.source_color.get(), nullptr, &source)) || FAILED(device->CreateRenderTargetView(job.output_color.get(), nullptr, &target))) return;
+      DrawCustomPixelShader(context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), device_data.sampler_state_linear.get(), vs.get(), ps.get(), source.get(), target.get(), job.output_width, job.output_height, true, "BR Enlarge");
+      Unbind(context, device_data);
+   }
+
    // The game is about to execute a list of commands. If "Run()" cut off its first part: executes that, then DLSS. True if so
    inline bool OnExecuteSecondaryCommandList(ID3D11DeviceContext* immediate_context, ID3D11CommandList* secondary_list, DeviceData& device_data, DeviceState& state)
    {
@@ -1683,8 +1728,11 @@ namespace DLAA
       graphics_state.Cache(immediate_context, device_data.uav_max_count);
       compute_state.Cache(immediate_context, device_data.uav_max_count);
       Unbind(immediate_context, device_data);
-      if (!Upscale(immediate_context, device_data, state, job) && job.render_width == job.output_width && job.render_height == job.output_height) // Else the last picture stays
-         immediate_context->CopyResource(job.output_color.get(), job.source_color.get());
+      if (!Upscale(immediate_context, device_data, state, job))
+      {
+         if (job.render_width == job.output_width && job.render_height == job.output_height) immediate_context->CopyResource(job.output_color.get(), job.source_color.get());
+         else Enlarge(immediate_context, device_data, job);
+      }
       GpuProfiler::MarkD3D11(immediate_context, GpuProfiler::M11_AfterDlaa);
       graphics_state.Restore(immediate_context);
       compute_state.Restore(immediate_context);
@@ -1723,7 +1771,7 @@ namespace DLAA
       const uint32_t now = ++state.presents;
       device_data.has_drawn_sr = false;
       if (device_data.force_reset_sr.exchange(false)) state.reset_requested = true;
-      const uint64_t configuration = 1 | uint64_t(enabled) << 1 | uint64_t(uint8_t(device_data.sr_type)) << 8 | uint64_t(dlss_render_preset) << 16;
+      const uint64_t configuration = 1 | uint64_t(IsEnabled()) << 1 | uint64_t(uint8_t(device_data.sr_type)) << 8 | uint64_t(dlss_render_preset) << 16;
       if (configuration != state.configuration)
       {
          state.configuration = configuration;

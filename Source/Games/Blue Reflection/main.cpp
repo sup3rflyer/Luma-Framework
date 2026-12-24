@@ -34,6 +34,7 @@
 #include "includes\gpu_profiler.h"
 #include "includes\buffer_report.h"
 #include "includes\frame_snapshot.h"
+#include "includes\render_scale.h"
 #include "includes\dlaa.h"
 #include "includes\post_upgrades.h"
 #include "includes\sampler_upgrades.h"
@@ -86,7 +87,7 @@ namespace
       { "AdaptiveDepthOfField", "Adaptive Depth of Field", "Adapts focus & blur to camera angle: clearer distant vistas when looking ahead, closer optical bokeh when looking down (strongest in The Common).", &DepthOfField::adaptive },
       { "ImprovedShadows", "Improved Shadows", "Shadows reach the feet, and surfaces no longer shade themselves in stripes and triangles.", &Shadows::enabled },
       { "ShadowDistanceBlur", "Shadow Distance Blur", "Shadows on both surroundings and characters get softer with the distance to what casts them.", &Shadows::distance_blur },
-      { "DLAA", "DLAA", "Cleans edges and flicker with the Super Resolution that is chosen above, at the full resolution. Replaces the game's FXAA.\nNothing changes if Super Resolution is off or the graphics card can't do it.", &DLAA::enabled },
+      { "DLAA", "DLAA", "Cleans edges and flicker with the Super Resolution that is chosen above, without upscaling. Replaces the game's FXAA.\nNothing changes if Super Resolution is off or the graphics card can't do it. The upscale modes always do this.", &DLAA::enabled },
       { "SharpCloseShadows", "Sharp Close Shadows", "A finer shadow map for what is close to the camera, where the game's covers a long distance, as in the Heartscape.\nRemoves the steps along the edges of shadows, and draws the objects that cast them once more.", &Shadows::close_up },
       { "ImprovedAmbientOcclusion", "Improved Ambient Occlusion", "Fine, clean shade in corners and where things touch, instead of wide dark bands along walls and around feet.\nSurfaces also pass on rich pastel bounce light to surroundings and characters.", &AmbientOcclusion::enabled },
       { "ContactShadows", "Contact Shadows", "Adds crisp full-resolution screen-space contact shadows under shoes, furniture legs, flowers, grass, and fingers.", &AmbientOcclusion::contact_shadows },
@@ -120,6 +121,7 @@ struct GameDeviceDataBlueReflection final : public GameDeviceData
    Shadows::DeviceState shadows_state;
    VolumetricFog::DeviceState volumetric_fog_state;
    AmbientOcclusion::DeviceState ambient_occlusion_state;
+   RenderScale::DeviceState render_scale_state;
    DLAA::DeviceState dlaa_state;
    LightShafts::DeviceState light_shafts_state;
    CharacterShading::DeviceState character_shading_state;
@@ -185,6 +187,22 @@ namespace
       {
          RampUpgrade::ProcessPending(reinterpret_cast<ID3D11Device*>(rdev->get_native()), imm_ctx.get());
       }
+   }
+
+   // For the depth buffer of the upscale modes. Registered after Luma's own handlers
+   inline void OnBindTargetsEvent(reshade::api::command_list* cmd_list, uint32_t count, const reshade::api::resource_view* rtvs, reshade::api::resource_view dsv)
+   {
+      if (!RenderScale::IsActive() || cmd_list->get_device()->get_api() != reshade::api::device_api::d3d11) return;
+      DeviceData* const device_data = cmd_list->get_device()->get_private_data<DeviceData>();
+      if (device_data && device_data->game) RenderScale::OnBindTargets(cmd_list, count, rtvs, dsv, *device_data, static_cast<GameDeviceDataBlueReflection*>(device_data->game)->render_scale_state);
+   }
+
+   inline bool OnClearDepthEvent(reshade::api::command_list* cmd_list, reshade::api::resource_view dsv, const float* depth, const uint8_t* stencil, uint32_t, const reshade::api::rect*)
+   {
+      if (!RenderScale::IsActive() || cmd_list->get_device()->get_api() != reshade::api::device_api::d3d11) return false;
+      DeviceData* const device_data = cmd_list->get_device()->get_private_data<DeviceData>();
+      if (device_data && device_data->game) RenderScale::OnClearDepth(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()), reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle), depth, stencil, static_cast<GameDeviceDataBlueReflection*>(device_data->game)->render_scale_state);
+      return false;
    }
 
    inline void OnDestroySwapchainEvent(reshade::api::swapchain* swapchain, bool resize)
@@ -370,6 +388,7 @@ public:
       AmbientOcclusion::RegisterShaders();
       CharacterShading::RegisterShaders();
       VideoHDR::RegisterShaders();
+      RenderScale::RegisterShaders();
       DLAA::RegisterShaders();
       PostUpgrades::RegisterShaders();
       DXRPasses::RegisterShaders();
@@ -380,6 +399,9 @@ public:
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
       device_data.game = new GameDeviceDataBlueReflection;
+#if ENABLE_SR
+      RenderScale::OnCreateDevice(buffer_upgrades && sr_user_type != SR::UserType::None);
+#endif
    }
 
    // Called once per device, from "destroy_device", without any of Luma's locks. Luma's data of the device still exists, as everything that is released here reports back to it
@@ -462,6 +484,7 @@ public:
       {
          game_device_data.post_composite_drawn = false;
          game_device_data.dxr_gi_latched_frame = false;
+         RenderScale::ResetFrame(game_device_data.render_scale_state);
          DebugTools::ResetFrameOnRecordThread();
          GpuProfiler::ResetRecordFrame();
       }
@@ -532,6 +555,8 @@ public:
       if (OpaqueAlpha::enabled && DepthOfField::ShouldSkipDeadPost(native_device_context, device_data, game_device_data.depth_of_field_state, shader_hash))
          return DrawOrDispatchOverrideType::Skip;
       if (shader_hash == DepthOfField::translucent_cloth_hash || shader_hash == DepthOfField::common_effect_hash) DepthOfField::MarkCommon(game_device_data.depth_of_field_state);
+      const auto& dlaa_frame = game_device_data.dlaa_state;
+      const RenderScale::Scope render_scale(native_device, native_device_context, device_data, game_device_data.render_scale_state, shader_hash, dlaa_frame.jitter ? dlaa_frame.jitter_x : 0.f, dlaa_frame.jitter ? dlaa_frame.jitter_y : 0.f); // Before all that read the scene
       const DepthOfField::Scope depth_of_field(native_device, native_device_context, device_data, game_device_data.depth_of_field_state, is_custom_pass && shader_hash == HDROutput::composite_hash);
       if (shader_hash == Shadows::mask_hash) CutsceneFocus::FindCharacters(native_device, native_device_context, device_data, game_device_data.cutscene_focus_state, game_device_data.shadows_state);
       const DepthOfField::AmountScope adaptive_dof(native_device, native_device_context, device_data, game_device_data.depth_of_field_state, shader_hash, game_device_data.shadows_state.camera_pitch_down, game_device_data.shadows_state.has_camera_pitch, CameraTools::in_cutscene_last.load(std::memory_order_relaxed) || CutsceneFocus::IsEventActive());
@@ -556,13 +581,13 @@ public:
       if (OpaqueAlpha::enabled)
       {
          DrawTargets draw_targets;
-         if (shader_hash == DLAA::scene_hash && (DLAA::enabled || DXRPasses::AnyEnabled()))
+         if (shader_hash == DLAA::scene_hash && (DLAA::IsEnabled() || DXRPasses::AnyEnabled()))
          {
             if (!OpaqueAlpha::Draw(native_device, native_device_context, device_data, game_device_data.opaque_alpha_blend_states, original_draw_dispatch_func, &draw_targets))
                (*original_draw_dispatch_func)();
             if (DXRPasses::AnyEnabled())
                DXRPasses::OnPostVfxScene(native_device_context, game_device_data.dxr_state);
-            if (DLAA::enabled)
+            if (DLAA::IsEnabled())
                DLAA::Run(native_device, native_device_context, device_data, game_device_data.dlaa_state, DXRPasses::GetGIDynSRV(game_device_data.dxr_state));
             else
                GpuProfiler::MarkD3D11(native_device_context, GpuProfiler::M11_PostFxStart);
@@ -665,7 +690,7 @@ public:
             ID3D11RenderTargetView* hdr_sidecar_rtv = nullptr;
             if (auto* const bm_slot = HDROutput::FindSlot(hdr_state, game_device_data.dlaa_state.backdrop.target_res.get()))
                hdr_sidecar_rtv = bm_slot->texture.rtv.get();
-            if (DLAA::HandleBackdropMatte(native_device, native_device_context, device_data, game_device_data.dlaa_state, shader_hash, true, original_draw_dispatch_func, hdr_sidecar_rtv))
+            if (DLAA::HandleBackdropMatte(native_device, native_device_context, device_data, game_device_data.dlaa_state, game_device_data.render_scale_state.depth.get(), shader_hash, true, original_draw_dispatch_func, hdr_sidecar_rtv))
                return DrawOrDispatchOverrideType::Replaced;
          }
          if (shader_hash == HDROutput::composite_hash)
@@ -712,7 +737,7 @@ public:
             return DrawOrDispatchOverrideType::Replaced;
          }
       }
-      if (vfx_lights.context || depth_of_field.context || adaptive_dof.context || character.context || dlaa.context || forward_shadow.context || gbuf_fade.context || sampler_upgrades.context || menu_backdrop.context || freeze_frame.context || controller_prompts.context)
+      if (render_scale.context || vfx_lights.context || depth_of_field.context || adaptive_dof.context || character.context || dlaa.context || forward_shadow.context || gbuf_fade.context || sampler_upgrades.context || menu_backdrop.context || freeze_frame.context || controller_prompts.context)
       {
          (*original_draw_dispatch_func)();
          return DrawOrDispatchOverrideType::Replaced;
@@ -755,6 +780,7 @@ public:
       {
          game_device_data.post_composite_drawn = false;
          game_device_data.dxr_gi_latched_frame = false;
+         RenderScale::ResetFrame(game_device_data.render_scale_state);
          if (immediate) SamplerUpgrades::EndBatch(immediate.get(), game_device_data.sampler_upgrades_state);
          HDROutput::OnPresent(game_device_data.hdr_output_state);
          DepthOfField::OnPresent(game_device_data.depth_of_field_state);
@@ -828,6 +854,7 @@ public:
       reshade::get_config_value(runtime, NAME, "HDRHighlights", cb_luma_global_settings.GameSettings.HDRHighlights);
       reshade::get_config_value(runtime, NAME, "HDREffects", cb_luma_global_settings.GameSettings.HDREffects);
       for (const Switch& item : switches) reshade::get_config_value(runtime, NAME, item.key, *item.value);
+      if (reshade::get_config_value(runtime, NAME, "UpscaleMode", RenderScale::chosen)) RenderScale::chosen = std::clamp<int>(RenderScale::chosen, RenderScale::Native, RenderScale::ModeCount - 1);
       reshade::get_config_value(runtime, NAME, "DepthOfFieldSize", DepthOfField::size);
       reshade::get_config_value(runtime, NAME, "CutsceneDofStrength", CutsceneFocus::strength);
       reshade::get_config_value(runtime, NAME, "DepthOfFieldBokeh", DepthOfField::bokeh);
@@ -942,7 +969,16 @@ public:
                   : gdd && gdd->dlaa_state.disabled_after_failures ? "(disabled after Super Resolution failures)"
                   : nullptr;
             }
-            draw_switch(&DLAA::enabled, true, dlaa_problem);
+            draw_switch(&DLAA::enabled, !RenderScale::IsActive(), dlaa_problem);
+
+            if (ImGui::Combo("Upscale Mode", &RenderScale::chosen, RenderScale::names, RenderScale::ModeCount)) reshade::set_config_value(runtime, NAME, "UpscaleMode", RenderScale::chosen);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Draws the 3D scene smaller, and Super Resolution makes the full picture of it. Faster, with a little less fine detail. Menus and text stay sharp.\nThe width and height are divided by 1.5 (Quality), 1.7 (Balanced), 2 (Performance) or 3 (Ultra Performance).");
+            const bool upscale_failed = RenderScale::failed && RenderScale::chosen != RenderScale::Native;
+            if (upscale_failed || RenderScale::chosen != RenderScale::active)
+            {
+               ImGui::SameLine();
+               ImGui::TextDisabled("%s", upscale_failed ? RenderScale::status : device_data.sr_type == SR::Type::None ? "(needs Super Resolution)" : "(takes effect after restarting the game)");
+            }
 
             if (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR)
             {
@@ -1332,6 +1368,7 @@ public:
       ImGui::NewLine();
       ImGui::TextWrapped("HDR output, higher precision, DLAA, cleaner shadows, light and post processing, optional hardware ray tracing, and camera, controller and quality of life options.");
       ImGui::TextWrapped("Built with the Luma Framework and ReShade.");
+      ImGui::TextWrapped("Uses NVIDIA DLSS (NVIDIA RTX) by NVIDIA Corporation, and AMD FidelityFX Super Resolution by Advanced Micro Devices, Inc. Neither company made or endorses this mod. Their terms are in the \"Licenses\" folder of the download.");
    }
 };
 
@@ -1446,6 +1483,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    if (ul_reason_for_call == DLL_PROCESS_DETACH && OpaqueAlpha::enabled)
    {
       reshade::unregister_event<reshade::addon_event::execute_secondary_command_list>(OnExecuteSecondaryCommandListEvent);
+      reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindTargetsEvent);
+      reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthEvent);
       DXRPasses::UnregisterEvents();
       OpaqueAlpha::UnregisterEvents();
       VideoHDR::UnregisterEvents();
@@ -1473,6 +1512,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       ConstantWatch::RegisterEvents();
       DXRPasses::RegisterEvents();
       reshade::register_event<reshade::addon_event::execute_secondary_command_list>(OnExecuteSecondaryCommandListEvent);
+      reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindTargetsEvent);
+      reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthEvent);
    }
 
    return loaded;

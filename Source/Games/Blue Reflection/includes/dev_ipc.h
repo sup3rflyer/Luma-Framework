@@ -81,7 +81,8 @@ namespace DevIPC
          if (!out) return;
          out.write(content.data(), content.size());
       }
-      MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+      // Fails while the other side has the file open for reading
+      for (int attempt = 0; attempt < 5 && !MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING); attempt++) Sleep(1);
    }
 
    inline std::string BuildStatusJson(uint64_t seq, bool ok, const std::string& msg, const DeviceData& device_data, const DXRPasses::DeviceState& dxr_state)
@@ -112,6 +113,8 @@ namespace DevIPC
          << "  \"frame\": " << cb_luma_global_settings.FrameIndex << ",\n"
          << "  \"fps\": " << smooth_fps << ",\n"
          << "  \"resolution\": [" << int(device_data.output_resolution.x) << ", " << int(device_data.output_resolution.y) << "],\n"
+         << "  \"upscale\": { \"mode\": \"" << RenderScale::names[RenderScale::active.load()] << "\", \"scene\": [" << RenderScale::render_width.load() << ", " << RenderScale::render_height.load() << "], \"sr_type\": " << int(device_data.sr_type)
+         << ", \"substituted\": " << RenderScale::substituted.load() << ", \"depth_binds\": " << RenderScale::depth_binds.load() << ", \"depth_fills\": " << RenderScale::depth_fills.load() << ", \"lit_draws\": " << RenderScale::lit_draws.load() << ", \"lit_reads\": " << RenderScale::lit_reads.load() << ", \"sr_frames\": " << DLAA::frames.load() << " },\n"
          << "  \"camera\": {\n"
          << "    \"active\": " << (CameraTools::cam_hook_ok.load() ? "true" : "false") << ",\n"
          << "    \"pad_hook_ok\": " << (CameraTools::pad_hook_ok.load() ? "true" : "false") << ",\n"
@@ -540,6 +543,7 @@ namespace DevIPC
       else if (key == "virtual_ry") { CameraTools::virtual_pad_active = true; CameraTools::virtual_ry = std::clamp(fv, -1.f, 1.f); }
       else if (key == "virtual_r3") { CameraTools::virtual_pad_active = true; CameraTools::virtual_r3 = bv; }
       else if (key == "dlaa") { DLAA::enabled = bv; GpuProfiler::ResetStats(); }
+      else if (key == "sr") { if (!NativeSettingsUI::callbacks.set_sr) return false; NativeSettingsUI::callbacks.set_sr(device_data, std::clamp(int(fv), 0, 5)); GpuProfiler::ResetStats(); } // SR::UserType
       else if (key == "dlss_preset") { dlss_render_preset = static_cast<unsigned int>(std::clamp(int(fv + 0.5f), 0, 15)); device_data.force_reset_sr = true; GpuProfiler::ResetStats(); }
       else if (key == "shadows") Shadows::enabled = bv;
       else if (key == "keep_game_shadow_maps") Shadows::keep_game_maps = bv; // On before a snapshot for the offline shadow tests

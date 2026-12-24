@@ -9,6 +9,7 @@
 
 #include "character_shading.h"
 #include "ramp_shader_slots.h"
+#include "render_scale.h"
 
 // Selective 16x Anisotropic Filtering + Full Mipmap (MaxLOD = FLT_MAX) material sampler upgrade.
 // Fixes:
@@ -262,7 +263,9 @@ namespace SamplerUpgrades
          const bool is_mip_point = (desc.Filter == D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT);
          const bool is_aniso = (desc.Filter == D3D11_FILTER_ANISOTROPIC);
          const bool zero_max_lod = (desc.MaxLOD <= 0.f);
-         const bool already_maxed = is_aniso && desc.MaxAnisotropy >= 16 && desc.MaxLOD >= 1000.f; // Also what is ours
+         // A smaller scene would use smaller mips, but Super Resolution makes the detail of the full size out of it
+         const float mip_bias = RenderScale::IsActive() && RenderScale::output_width != 0 ? std::log2(float(RenderScale::render_width) / float(RenderScale::output_width)) : 0.f;
+         const bool already_maxed = is_aniso && desc.MaxAnisotropy >= 16 && desc.MaxLOD >= 1000.f && (mip_bias == 0.f || desc.MipLODBias != 0.f); // Also what is ours
 
          if (!is_comparison && !is_border && !already_maxed && (is_trilinear || is_mip_point || is_aniso))
          {
@@ -272,6 +275,7 @@ namespace SamplerUpgrades
             upgraded_desc.Filter = D3D11_FILTER_ANISOTROPIC;
             upgraded_desc.MaxAnisotropy = 16;
             upgraded_desc.MaxLOD = upgraded_max_lod;
+            upgraded_desc.MipLODBias += mip_bias;
             device->CreateSamplerState(&upgraded_desc, &entry.upgraded);
          }
       }

@@ -516,6 +516,8 @@ namespace NativeSettingsUI
       bool (*option_available)(const DeviceData&, int) = nullptr;
       const char* (*option_text)(const DeviceData&, int) = nullptr;
       const char* (*describe)(const DeviceData&) = nullptr; // In place of "text"
+      std::string (*describe_option)(const DeviceData&, int) = nullptr; // The same for a Choice, about the option that is shown
+      bool confirm = false; // A Choice that is slow or changes the whole picture: left and right only show the options, and "Confirm" applies one
 
       // All
       bool (*present)() = nullptr; // Whether there is such a row
@@ -596,8 +598,20 @@ namespace NativeSettingsUI
             Setting s;
             s.kind = Kind::Choice;
             s.label = "Super Resolution";
-            // The driver compiles the shaders of FSR 4 when it first runs (30 seconds on an RTX 5090) and keeps them for the next start
-            s.text = "What DLAA uses to clean edges and flicker. What works depends on the graphics card. The first use of FSR 4 can pause the game for about 30 seconds.";
+            s.describe_option = [](const DeviceData& d, int i) -> std::string { // Short enough for a note above
+               if (i == 0) return RenderScale::IsActive() ? "The smaller scene of the upscale mode is only stretched, and looks soft." : "No DLAA, and no upscaling.";
+               const std::string common = "For DLAA and upscaling. ";
+               if (!callbacks.sr_available(d, i)) return common + "This one doesn't work on this system.";
+               switch (i)
+               {
+               case 1: return common + "Takes the best one for this graphics card.";
+               case 2: return common + "Only on NVIDIA RTX graphics cards.";
+               case 3: return common + "Works on nearly every graphics card.";
+               // The driver compiles its shaders when it first runs (30 seconds on an RTX 5090) and keeps them for the next start
+               case 4: return common + "Cleaner than FSR 3. The first use can pause the game for about 30 seconds.";
+               default: return common + "By Intel.";
+               }
+            };
             s.options = { "None", "Auto", "DLSS", "FSR 3", "FSR 4", "XeSS" };
             s.option_count = 6;
             s.selector = true;
@@ -606,11 +620,37 @@ namespace NativeSettingsUI
             s.set_choice = [](DeviceData& d, int i, bool) { callbacks.set_sr(d, i); };
             s.default_choice = [](const DeviceData&) { return 1; };
             s.option_available = [](const DeviceData& d, int i) { return callbacks.sr_available(d, i); };
+            s.confirm = true;
             s.without_upgrades = true;
             s.only_save_changes = true;
             c.settings.push_back(s);
          }
-         c.settings.push_back(MakeToggle("DLAA", "DLAA", "Cleans edges and flicker with Super Resolution at full native resolution. Replaces the game's FXAA.", &DLAA::enabled, true));
+         {
+            Setting s;
+            s.kind = Kind::Choice;
+            s.key = "UpscaleMode";
+            s.label = "Upscale Mode";
+            static_assert(RenderScale::ModeCount <= std::tuple_size_v<decltype(s.options)>);
+            for (const char* const name : RenderScale::names) s.options[size_t(s.option_count++)] = name;
+            s.selector = true;
+            s.present = [] { return callbacks.get_sr != nullptr; };
+            s.get_choice = [](const DeviceData&) { return RenderScale::chosen; };
+            s.set_choice = [](DeviceData&, int i, bool) { RenderScale::chosen = i; };
+            s.default_choice = [](const DeviceData&) { return int(RenderScale::Native); };
+            s.describe_option = [](const DeviceData& d, int i) -> std::string {
+               if (i <= RenderScale::Native) return "The 3D scene has the full resolution. The best picture, and the highest GPU cost.";
+               const auto [width, height] = RenderScale::GetSize(uint32_t(d.output_resolution.x), uint32_t(d.output_resolution.y), i);
+               return std::format("Draws the 3D scene at {} x {}, Super Resolution enlarges it. Faster, less fine detail. Menus stay sharp.", width, height);
+            };
+            s.note = [](const DeviceData& d) -> const char* {
+               if (RenderScale::chosen != RenderScale::Native && RenderScale::failed) return "Unavailable with this version of the game, it stays at Native.";
+               if (RenderScale::chosen != RenderScale::Native && callbacks.get_sr(d) == 0) return "Needs Super Resolution, which is off.";
+               return RenderScale::chosen != RenderScale::active.load(std::memory_order_relaxed) ? "Takes effect after restarting the game." : nullptr;
+            };
+            s.confirm = true;
+            c.settings.push_back(s);
+         }
+         c.settings.push_back(MakeToggle("DLAA", "DLAA", "Cleans edges and flicker with Super Resolution, without upscaling. Replaces the game's FXAA.", &DLAA::enabled, true, [](const DeviceData&) -> const char* { return RenderScale::IsActive() ? "The upscale mode does this already." : nullptr; }));
          c.settings.back().note = [](const DeviceData& d) -> const char* { return DLAA::enabled && callbacks.dlaa_problem ? callbacks.dlaa_problem(d) : nullptr; };
          c.settings.push_back(MakeToggle("DXRReflections", "Ray Traced Reflections", "Full 360-degree hardware ray traced reflections on floors, glass, and water. High GPU cost; fine-tune in the Luma overlay.", &DXRPasses::rt_reflections, false));
          c.settings.back().note = &DXRNote;
@@ -638,6 +678,7 @@ namespace NativeSettingsUI
             s.changed = &GlobalSettingsChanged;
             s.default_choice = [](const DeviceData&) { return hdr_enabled_display ? 1 : 0; };
             s.unavailable = [](const DeviceData&) -> const char* { return hdr_supported_display ? nullptr : "The display doesn't support HDR."; };
+            s.confirm = true;
             s.without_upgrades = true;
             s.only_reset_if_available = true;
             s.only_save_changes = true;
@@ -658,6 +699,7 @@ namespace NativeSettingsUI
                WindowFix::ApplyDisplayMode(WindowFix::DisplayMode(i), true);
             };
             s.default_choice = [](const DeviceData&) { return int(WindowFix::ReadWantedFullscreen() ? WindowFix::DisplayMode::Borderless : WindowFix::DisplayMode::Windowed); };
+            s.confirm = true;
             s.without_upgrades = true;
             s.only_save_changes = true;
             c.settings.push_back(s);
@@ -820,6 +862,18 @@ namespace NativeSettingsUI
       return SnapNumber(setting, result);
    }
 
+   // The next option that is available, or the same one
+   inline int StepChoice(const Setting& setting, const DeviceData& device_data, int current, int direction)
+   {
+      int choice = current >= 0 ? current : direction > 0 ? setting.option_count - 1 : 0;
+      for (int i = 0; i < setting.option_count; i++)
+      {
+         choice = (choice + direction + setting.option_count) % setting.option_count;
+         if (!setting.option_available || setting.option_available(device_data, choice)) return choice;
+      }
+      return current;
+   }
+
    // Left and right
    inline bool Adjust(const Setting& setting, DeviceData& device_data, int direction, bool fast)
    {
@@ -827,17 +881,7 @@ namespace NativeSettingsUI
       {
       case Kind::Toggle: return SetFlag(setting, device_data, !*setting.flag);
       case Kind::Slider: return SetNumber(setting, device_data, StepNumber(setting, *setting.number, direction, fast));
-      case Kind::Choice:
-      {
-         int choice = setting.get_choice(device_data);
-         if (choice < 0) choice = direction > 0 ? setting.option_count - 1 : 0;
-         for (int i = 0; i < setting.option_count; i++)
-         {
-            choice = (choice + direction + setting.option_count) % setting.option_count;
-            if (SetChoice(setting, device_data, choice)) return true;
-         }
-         return false;
-      }
+      case Kind::Choice: return SetChoice(setting, device_data, StepChoice(setting, device_data, setting.get_choice(device_data), direction));
       }
       return false;
    }
@@ -1369,7 +1413,10 @@ namespace NativeSettingsUI
       float tab_blend = 0.f; // 0 = Game, 1 = Luma
       float selection_blend = 1.f;
       const Setting* dragged = nullptr;
+      const Setting* pending = nullptr; // Shows an option that isn't applied yet, see "Setting::confirm". Only the selected row can
+      int pending_choice = -1;
       float mouse_x = -1.f, mouse_y = -1.f;
+      bool mouse_known = false; // Where it was before. If not, it didn't move
       float overlay_white = 203.f;
       std::vector<const Setting*> rows; // Of the category
    };
@@ -1393,7 +1440,11 @@ namespace NativeSettingsUI
 
    inline void SelectRow(Page& page, size_t row, bool scroll = true)
    {
-      if (page.selected != row) page.selection_blend = 0.f;
+      if (page.selected != row)
+      {
+         page.selection_blend = 0.f;
+         page.pending = nullptr;
+      }
       page.selected = row;
       if (scroll && row < page.rows.size())
       {
@@ -1409,8 +1460,27 @@ namespace NativeSettingsUI
       page.selected = page.first_row = 0;
       page.scroll = 0.f;
       page.selection_blend = 0.f;
-      page.dragged = nullptr;
+      page.dragged = page.pending = nullptr;
       CollectRows(page);
+   }
+
+   inline int GetShownChoice(const Page& page, const Setting& setting, const DeviceData& device_data) { return page.pending == &setting ? page.pending_choice : setting.get_choice(device_data); }
+
+   // For "Setting::confirm". False = nothing changed
+   inline bool ShowNextChoice(Page& page, const DeviceData& device_data, const Setting& setting, int direction)
+   {
+      const int shown = GetShownChoice(page, setting, device_data);
+      const int next = StepChoice(setting, device_data, shown, direction);
+      if (next == shown) return false;
+      page.pending = next != setting.get_choice(device_data) ? &setting : nullptr;
+      page.pending_choice = next;
+      return true;
+   }
+   inline bool ApplyShownChoice(Page& page, DeviceData& device_data, const Setting& setting)
+   {
+      const bool pending = page.pending == &setting;
+      page.pending = nullptr;
+      return pending && SetChoice(setting, device_data, page.pending_choice);
    }
 
    inline bool CanResetCategory(const Page& page)
@@ -1447,7 +1517,8 @@ namespace NativeSettingsUI
          }
          const bool fast = event == Event::LeftFast || event == Event::RightFast;
          if (fast && setting->kind != Kind::Slider) break; // Nobody holds the button that long to flip a switch back and forth
-         if (Adjust(*setting, device_data, event == Event::Right || event == Event::RightFast ? 1 : -1, fast)) PlaySound(se_cursor);
+         const int direction = event == Event::Right || event == Event::RightFast ? 1 : -1;
+         if (setting->confirm ? ShowNextChoice(page, device_data, *setting, direction) : Adjust(*setting, device_data, direction, fast)) PlaySound(se_cursor);
          break;
       }
       case Event::Confirm:
@@ -1457,6 +1528,7 @@ namespace NativeSettingsUI
             PlaySound(CanResetCategory(page) ? se_confirm : se_invalid);
          }
          else if (GetUnavailableReason(*setting, device_data)) PlaySound(se_invalid);
+         else if (setting->confirm) PlaySound(ApplyShownChoice(page, device_data, *setting) ? se_confirm : se_invalid);
          else if (setting->kind != Kind::Slider && Adjust(*setting, device_data, 1, false)) PlaySound(se_confirm);
          break;
       case Event::Reset:
@@ -1464,6 +1536,7 @@ namespace NativeSettingsUI
          if (GetUnavailableReason(*setting, device_data)) PlaySound(se_invalid);
          else
          {
+            page.pending = nullptr;
             ResetSetting(*setting, device_data);
             PlaySound(se_confirm);
          }
@@ -1503,9 +1576,19 @@ namespace NativeSettingsUI
       }
       if (setting.kind == Kind::Choice && setting.selector)
       {
-         if (x <= 1449.f && Adjust(setting, device_data, x < 1125.f ? -1 : 1, false)) PlaySound(se_cursor);
+         if (x > 1449.f) return;
+         if (!setting.confirm)
+         {
+            if (Adjust(setting, device_data, x < 1125.f ? -1 : 1, false)) PlaySound(se_cursor);
+         }
+         else if (x < 900.f || x > 1312.f) // The arrows
+         {
+            if (ShowNextChoice(page, device_data, setting, x < 900.f ? -1 : 1)) PlaySound(se_cursor);
+         }
+         else if (ApplyShownChoice(page, device_data, setting)) PlaySound(se_confirm);
          return;
       }
+      page.pending = nullptr; // A click on an option names it, there is nothing left to confirm
       const int option_count = setting.kind == Kind::Toggle ? 2 : setting.option_count;
       const Box* const boxes = option_count == 3 ? three_boxes : two_boxes;
       for (int i = 0; i < option_count; i++)
@@ -1517,7 +1600,8 @@ namespace NativeSettingsUI
 
    inline void HandleMouse(Page& page, DeviceData& device_data, float x, float y, float wheel, bool clicked, bool down)
    {
-      const bool moved = std::abs(x - page.mouse_x) + std::abs(y - page.mouse_y) > 0.5f;
+      const bool moved = page.mouse_known && std::abs(x - page.mouse_x) + std::abs(y - page.mouse_y) > 0.5f;
+      page.mouse_known = true;
       page.mouse_x = x;
       page.mouse_y = y;
       if (page.dragged)
@@ -1659,14 +1743,16 @@ namespace NativeSettingsUI
 
       const bool toggle = setting.kind == Kind::Toggle;
       const int current = toggle ? (*setting.flag ? 0 : 1) : setting.get_choice(device_data);
+      const int shown = toggle ? current : GetShownChoice(page, setting, device_data); // Something else until it is confirmed
       if (setting.selector)
       {
          if (selected) painter.Bar(802.f, 1366.f, 1449.f, y, bar_color, blend);
-         const char* name = setting.option_text ? setting.option_text(device_data, current) : nullptr;
-         if (!name) name = current >= 0 && current < setting.option_count ? setting.options[size_t(current)] : "-";
+         const char* name = setting.option_text ? setting.option_text(device_data, shown) : nullptr;
+         if (!name) name = shown >= 0 && shown < setting.option_count ? setting.options[size_t(shown)] : "-";
          painter.Arrow(836.f, y, -1.f, value_color);
          painter.Arrow(1376.f, y, 1.f, value_color);
-         painter.Text(Face::Value, 1106.5f, y + 3.5f, Align::Center, name, value_color, 2.5f, 500.f);
+         const float left = painter.Text(Face::Value, 1106.5f, y + 3.5f, Align::Center, name, value_color, 2.5f, setting.confirm ? 400.f : 500.f);
+         if (setting.confirm && shown == current) painter.Check(left - 28.f, y, selected ? value_color : available ? color_check : color_disabled); // This one is on
          return;
       }
 
@@ -1676,13 +1762,13 @@ namespace NativeSettingsUI
       for (int i = 0; i < count; i++)
       {
          const Box& box = boxes[i];
-         const bool chosen = i == current;
-         if (selected && chosen) painter.Bar(box.left, box.right_top, box.right_bottom, y, bar_color, blend);
+         const bool chosen = i == current, highlighted = selected && i == shown;
+         if (highlighted) painter.Bar(box.left, box.right_top, box.right_bottom, y, bar_color, blend);
          const char* const name = toggle ? toggle_names[i] : setting.options[size_t(i)];
          const bool option_available = available && (toggle || !setting.option_available || setting.option_available(device_data, i));
-         const uint32_t color = selected && chosen ? value_color : option_available ? color_text : color_disabled;
+         const uint32_t color = highlighted ? value_color : option_available ? color_text : color_disabled;
          const float left = painter.Text(Face::Value, box.text, y + 3.5f, Align::Center, name, color, std::strlen(name) <= 3 ? 11.f : 4.f, count == 3 ? 170.f : 210.f);
-         if (chosen) painter.Check((std::min)(box.check, left - 24.f), y, selected ? value_color : available ? color_check : color_disabled);
+         if (chosen) painter.Check((std::min)(box.check, left - 24.f), y, highlighted ? value_color : available ? color_check : color_disabled);
       }
    }
 
@@ -1713,9 +1799,11 @@ namespace NativeSettingsUI
       {
          const Setting& setting = *page.rows[page.selected];
          const char* prefix = GetUnavailableReason(setting, device_data);
+         if (!prefix && page.pending == &setting) prefix = "Not applied yet. Confirm to use it.";
          if (!prefix && setting.note) prefix = setting.note(device_data);
          if (prefix) text = std::string(prefix) + "\n";
-         text += setting.describe ? setting.describe(device_data) : setting.text;
+         if (setting.describe_option) text += setting.describe_option(device_data, GetShownChoice(page, setting, device_data));
+         else text += setting.describe ? setting.describe(device_data) : setting.text;
       }
       else text = CanResetCategory(page) ? "Resets everything on this page to Luma's defaults and saves.\nFor advanced sliders and fine-tuning, open the Luma overlay (Home)." : "Luma's upgrades are turned off.";
 
@@ -1768,7 +1856,8 @@ namespace NativeSettingsUI
       if (!open || !luma)
       {
          while (state.events.Pop(event)) {}
-         page.dragged = nullptr;
+         page.dragged = page.pending = nullptr;
+         page.mouse_known = false; // Or the row under a pointer that nobody touches gets selected when the page opens
       }
       if ((!alive && page.alpha <= 0.f) || io.DisplaySize.x < 1.f || io.DisplaySize.y < 1.f) return;
 

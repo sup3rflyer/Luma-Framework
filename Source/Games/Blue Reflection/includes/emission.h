@@ -1,4 +1,5 @@
 #pragma once
+#include "render_scale.h"
 
 // For HDR: the light that surfaces give off by themselves (crystals, corals, leaves and signs of the Heartscape, enemies), so that the final composite can make them glow.
 // The game's emissive materials write it into the GBuffer, and the deferred lighting adds it to the light. It is picked up there, in front of a black scene, and follows the scene from then on:
@@ -151,7 +152,13 @@ namespace Emission
    // Right before the composite, with its textures bound. Changes more state than it puts back. Returns the texture for "composite_slot", null if nothing gives off light
    inline ID3D11ShaderResourceView* Resolve(ID3D11Device* device, ID3D11DeviceContext* context, const DeviceData& device_data, DeviceState& state, ID3D11VertexShader* vs, UINT width, UINT height)
    {
-      if (!state.captured || state.surface.width != width || state.surface.height != height) return nullptr;
+      if (!state.captured) return nullptr;
+      if (state.surface.width != width || state.surface.height != height)
+      {
+         if (!RenderScale::IsActive() || state.surface.width != RenderScale::render_width || state.surface.height != RenderScale::render_height) return nullptr;
+         width = state.surface.width; // The composite enlarges it
+         height = state.surface.height;
+      }
       const com_ptr<ID3D11PixelShader> resolve = FindPixelShader(device_data, CompileTimeStringHash("BR Emission Resolve"));
       if (!resolve || !state.lights.Resize(device, width, height, mip_count)) return nullptr;
       context->OMSetRenderTargets(0, nullptr, nullptr);
