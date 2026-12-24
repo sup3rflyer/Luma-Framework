@@ -160,9 +160,47 @@ try {
     $d3dCompilerSrc = if ($Platform -eq "Win32") { Join-Path $repoRoot "Shaders\Decompiler\d3dcompiler_47_x32.dll" }
                       else { Join-Path $repoRoot "Shaders\Decompiler\d3dcompiler_47.dll" }
     if (Test-Path $d3dCompilerSrc) { Copy-Item $d3dCompilerSrc -Destination "$tempDir\Luma" -Force }
-    $reshadeSrc = if ($Platform -eq "Win32") { Join-Path $repoRoot "Source\External\reshade\bin\Win32\Release\ReShade32.dll" }
-                  else { Join-Path $repoRoot "Source\External\reshade\bin\x64\Release\ReShade64.dll" }
-    if (Test-Path $reshadeSrc) { Copy-Item $reshadeSrc -Destination (Join-Path $tempDir "dxgi.dll") -Force }
+    # ReShade: built from the submodule, or else the one that is staged next to the repo
+    $reshadeName = if ($Platform -eq "Win32") { "ReShade32.dll" } else { "ReShade64.dll" }
+    $reshadeCandidates = @(
+        (Join-Path $repoRoot "Source\External\reshade\bin\$Platform\Release\$reshadeName"),
+        (Join-Path (Split-Path $repoRoot -Parent) "stage\$reshadeName")
+    )
+    $reshadeSrc = $reshadeCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $reshadeSrc) {
+        Write-Error "ReShade not found, the addon can't load without it. Looked for: $($reshadeCandidates -join ', ')"
+        exit 1
+    }
+    Write-Host "Using ReShade: $reshadeSrc"
+    Copy-Item -LiteralPath $reshadeSrc -Destination (Join-Path $tempDir "dxgi.dll") -Force
+
+    if ($Project -eq "Blue Reflection") {
+        # Compiled ahead of time (SM 6.5), and loaded from "DXR" next to the addon
+        $dxrSource = Join-Path $repoRoot "Shaders\$Project\DXR"
+        $dxrShaders = @(
+            "Luma_BR_DXR_UnpackSkin.cso", "Luma_BR_RTShadows.cso", "Luma_BR_RTReflections.cso", "Luma_BR_RTGI.cso",
+            "Luma_BR_DXR_Denoise.cso", "Luma_BR_DXR_DenoiseDual.cso", "Luma_BR_DXR_CamCollide.cso"
+        )
+        $missing = @($dxrShaders | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dxrSource $_) -PathType Leaf) })
+        if ($missing.Count -gt 0) {
+            Write-Error "Compiled DXR shaders not found in ${dxrSource}: $($missing -join ', ')"
+            exit 1
+        }
+        New-Item -ItemType Directory -Path "$tempDir\DXR" -Force | Out-Null
+        foreach ($file in $dxrShaders) { Copy-Item -LiteralPath (Join-Path $dxrSource $file) -Destination "$tempDir\DXR" -Force }
+
+        # Optional button icons, loaded from "ControllerPrompts" next to the addon. Without them the game's stay
+        $promptsSource = Join-Path (Split-Path (Split-Path $repoRoot -Parent) -Parent) "Mods\Blue_Reflection\TexturePack\assets\controller_prompts"
+        foreach ($family in @("xbox", "playstation", "switch")) {
+            $pack = Join-Path $promptsSource "$family\x0_cmn_btn.kslt"
+            if (-not (Test-Path -LiteralPath $pack -PathType Leaf)) {
+                Write-Host "No controller prompts for ${family}: $pack"
+                continue
+            }
+            New-Item -ItemType Directory -Path "$tempDir\ControllerPrompts\$family" -Force | Out-Null
+            Copy-Item -LiteralPath $pack -Destination "$tempDir\ControllerPrompts\$family" -Force
+        }
+    }
     # The SR bridge's x64 helper (a Luma.sln project, built next to the Win32 addons), which loads the dlls below
     if ($useLumaSRBridge) {
         $helperSrc = Join-Path $repoRoot "Binaries\Win32-$Config\Luma-Upscaler.exe"

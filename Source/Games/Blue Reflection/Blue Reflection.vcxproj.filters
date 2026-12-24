@@ -1,0 +1,25 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="..\..\Core\unity_build.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="includes\shader_names.h" />
+    <ClInclude Include="includes\buffer_report.h" />
+    <ClInclude Include="includes\ramp_rebuild.h" />
+    <ClInclude Include="includes\ramp_shader_slots.h" />
+    <ClInclude Include="includes\ramp_upgrade.h" />
+    <ClInclude Include="includes\opaque_alpha.h" />
+    <ClInclude Include="includes\draw_targets.h" />
+    <ClInclude Include="includes\saturate_output.h" />
+    <ClInclude Include="includes\unorm_range.h" />
+    <ClInclude Include="includes\hdr_output.h" />
+    <ClInclude Include="includes\shader_lookup.h" />
+    <ClInclude Include="includes\light_shafts.h" />
+    <ClInclude Include="includes\depth_of_field.h" />
+    <ClInclude Include="includes\shadows.h" />
+    <ClInclude Include="includes\post_upgrades.h" />
+    <ClInclude Include="includes\frame_snapshot.h" />
+  </ItemGroup>
+</Project>

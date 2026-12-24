@@ -8,6 +8,8 @@ using namespace Shader;
 // Make sure all variables are default initialized.
 struct GameDeviceData
 {
+   virtual ~GameDeviceData() = default; // "Game::OnDestroyDeviceData()" deletes subclasses through this type
+
    ManagedResources managed_resources;
 };
 

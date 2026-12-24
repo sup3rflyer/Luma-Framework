@@ -305,6 +305,7 @@ namespace
    bool strip_original_shaders_debug_data = false;
 #endif
    bool use_os_reference_white_level = true;
+   bool allow_os_reference_white_level = true; // Games can turn this off, so that the option is hidden and Luma never writes to the Windows SDR brightness (which stays changed after the game closes)
 
 #if ENABLE_SR
    SR::UserType sr_user_type = SR::UserType::Auto; // If set to a non "None" value, some SR tech is enabled by the user (but not necessarily supported+initialized correctly, that's by device)
@@ -372,6 +373,10 @@ namespace
       bool force_create_swapchain_rtvs = false;
       bool redirect_empty_resource_views_to_swapchain = false;
 
+      // Minimum back buffer count enforced when flip model is enabled (default 2; games can raise to 3 for triple buffering)
+      uint32_t swapchain_min_back_buffer_count = 2;
+      // Enable DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT in flip-discard mode (games can disable to use IDXGIDevice1::SetMaximumFrameLatency instead)
+      bool swapchain_use_waitable_object = true;
       // For now, by default, we prevent fullscreen on boot and later, given that it's pointless.
       // If there were issues, we could exclusively do it when the swapchain resolution matched the monitor resolution.
       bool prevent_fullscreen_state = true;
@@ -716,6 +721,10 @@ namespace
    WNDPROC game_window_custom_proc = nullptr;
 #endif
    thread_local bool last_swapchain_linear_space = false;
+   // Tracks the original DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT flag across ResizeBuffers
+   // (DXGI forbids toggling this flag after swapchain creation).
+   thread_local bool swapchain_resizing = false;
+   thread_local bool swapchain_resize_had_waitable_object = false;
 #if GAME_FF7_REMAKE
    thread_local reshade::api::format last_swapchain_format = reshade::api::format::r10g10b10a2_unorm;
 #endif
@@ -2886,12 +2895,53 @@ namespace
    }
 #endif
 
+   bool IsAllowTearingSupported()
+   {
+      static std::atomic<int> cached_support = -1; // -1 = unknown, 0 = false, 1 = true
+      const int cached = cached_support.load(std::memory_order_acquire);
+      if (cached >= 0) return cached != 0;
+
+      com_ptr<IDXGIFactory5> factory5;
+      {
+         const std::shared_lock lock(s_mutex_device);
+         if (!global_native_devices.empty() && global_native_devices.back())
+         {
+            com_ptr<IDXGIDevice> dxgi_device;
+            com_ptr<IDXGIAdapter> adapter;
+            if (SUCCEEDED(global_native_devices.back()->QueryInterface(IID_PPV_ARGS(&dxgi_device))) &&
+                SUCCEEDED(dxgi_device->GetAdapter(&adapter)))
+            {
+               adapter->GetParent(IID_PPV_ARGS(&factory5));
+            }
+         }
+      }
+      if (!factory5)
+      {
+         if (HMODULE dxgi_mod = GetModuleHandleW(L"dxgi.dll"))
+         {
+            using CreateDXGIFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
+            if (auto fn = reinterpret_cast<CreateDXGIFactory1Fn>(GetProcAddress(dxgi_mod, "CreateDXGIFactory1")))
+            {
+               fn(IID_PPV_ARGS(&factory5));
+            }
+         }
+      }
+
+      BOOL allow_tearing = FALSE;
+      const bool supported = factory5 && SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow_tearing, sizeof(allow_tearing))) && (allow_tearing != FALSE);
+      cached_support.store(supported ? 1 : 0, std::memory_order_release);
+      return supported;
+   }
+
    bool OnCreateSwapchain(reshade::api::device_api api, reshade::api::swapchain_desc& desc, void* hwnd)
    {
       SKIP_UNSUPPORTED_DEVICE_API(api, false);
 
       // There's only one swapchain so it's fine if this is global ("OnInitSwapchain()" will always be called later anyway)
       bool changed = false;
+      const bool is_resizing = swapchain_resizing;
+      const bool resize_had_waitable_object = swapchain_resize_had_waitable_object;
+      swapchain_resizing = false;
 
 #if DEVELOPMENT
       ASSERT_ONCE(desc.back_buffer.texture.format != reshade::api::format::unknown); // With the latest ReShade changes, this should never be set to Unknown, even if the game did a swapchain buffer resize and preserved the previous format.
@@ -2914,22 +2964,30 @@ namespace
       // Generally we want to add these flags in all cases, they seem to work in all games
       {
 #if !DISABLE_SWAPCHAIN_FLIP_MODEL
-         desc.back_buffer_count = max(desc.back_buffer_count, 2); // Needed by flip models, which is mandatory for HDR. Note that DX10/11 will still only create one buffer, even if their desc says they have two.
+         desc.back_buffer_count = (std::max)(desc.back_buffer_count, swapchain_min_back_buffer_count); // Needed by flip models, which is mandatory for HDR. Note that DX10/11 will still only create one buffer, even if their desc says they have two.
          if ((swapchain_format_upgrade_type == TextureFormatUpgradesType::AllowedEnabled && swapchain_upgrade_type > SwapchainUpgradeType::None) || (desc.back_buffer.texture.format != reshade::api::format::r8g8b8a8_unorm_srgb && desc.back_buffer.texture.format != reshade::api::format::b8g8r8a8_unorm_srgb)) // sRGB formats don't support flip modes
          {
             desc.present_mode = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 #if !GRAPHICS_ANALYZER // TODO: investigate "DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT", and anyway make it optional as it lowers lag at the cost of not quequing up frames
             // Only works in "DXGI_SWAP_EFFECT_FLIP_DISCARD" mode and non FSE mode (and given we can't change it live when FSE is toggled, we only allow it if FSE is prevented by the game)
-            if (prevent_fullscreen_state)
+            if (!is_resizing && prevent_fullscreen_state && swapchain_use_waitable_object)
             {
                desc.present_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
             }
 #endif
          }
 #endif
+         if (is_resizing)
+         {
+            // DXGI forbids toggling FRAME_LATENCY_WAITABLE_OBJECT across ResizeBuffers; preserve the swapchain's original flag
+            if (resize_had_waitable_object)
+               desc.present_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            else
+               desc.present_flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+         }
          ASSERT_ONCE((desc.present_flags & DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO) == 0); // Uh?
 
-         if (desc.present_mode == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || desc.present_mode == DXGI_SWAP_EFFECT_FLIP_DISCARD) // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING requires flip model
+         if ((desc.present_mode == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || desc.present_mode == DXGI_SWAP_EFFECT_FLIP_DISCARD) && IsAllowTearingSupported()) // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING requires flip model and display/OS support
          {
              desc.present_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING; // Games will still need to call "Present()" with "DXGI_PRESENT_ALLOW_TEARING" for this to do anything (ReShade will automatically do it if this flag is set)
          }
@@ -3088,6 +3146,9 @@ namespace
          const std::unique_lock lock_reshade(s_mutex_reshade);
          Display::GetHDRMaxLuminance(native_swapchain3, device_data.default_user_peak_white, srgb_white_level); // TODO: detect when the display changes and update peak brightness calibration, and set HDR10+ on the new display too etc
          Display::IsHDRSupportedAndEnabled(swapchain_desc.OutputWindow, hdr_supported_display, hdr_enabled_display, native_swapchain3);
+#if DEVELOPMENT
+         if (GetEnvironmentVariableA("LUMA_FORCE_HDR", nullptr, 0) != 0) hdr_supported_display = hdr_enabled_display = true; // For automatic tests while the display is off
+#endif
 #if ENABLE_NVAPI
          Display::NVAPI::UpdateHDR10Plus(swapchain_desc.OutputWindow, hdr_enabled_display, cb_luma_global_settings.DisplayMode >= DisplayModeType::HDR);
 #endif
@@ -3252,6 +3313,24 @@ namespace
    void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize)
    {
       SKIP_UNSUPPORTED_DEVICE_API(swapchain->get_device()->get_api());
+
+      if (resize)
+      {
+         swapchain_resizing = true;
+         swapchain_resize_had_waitable_object = false;
+         if (auto* native_swapchain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))
+         {
+            DXGI_SWAP_CHAIN_DESC desc = {};
+            if (SUCCEEDED(native_swapchain->GetDesc(&desc)))
+            {
+               swapchain_resize_had_waitable_object = (desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
+            }
+         }
+      }
+      else
+      {
+         swapchain_resizing = false;
+      }
 
       auto* device = swapchain->get_device();
       DeviceData& device_data = *device->get_private_data<DeviceData>();
@@ -10828,7 +10907,7 @@ namespace
                   static const char* paper_white_name = "Paper White";
 
                   assert(!use_os_reference_white_level || !has_separate_ui_paper_white); // "use_os_reference_white_level" mode only uses one slider (scene paper white)!
-                  if (ImGui::Checkbox("Link to OS Reference White Level", &use_os_reference_white_level))
+                  if (allow_os_reference_white_level && ImGui::Checkbox("Link to OS Reference White Level", &use_os_reference_white_level))
                   {
                      if (use_os_reference_white_level)
                      {
@@ -10842,7 +10921,7 @@ namespace
 
                      reshade::set_config_value(runtime, NAME, "UseOSReferenceWhiteLevel", use_os_reference_white_level);
                   }
-                  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                  if (allow_os_reference_white_level && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                   {
                      ImGui::SetTooltip("Links Luma's HDR Paper White value to the Windows SDR content brightness slider (Reference/Diffuse White Level).\nThis makes the game cursor brightness match the one of the game.");
                   }
@@ -12299,7 +12378,11 @@ void Init(bool async)
          if (async)
             s_mutex_device.unlock_shared();
       }
-      if (reshade::get_config_value(runtime, NAME, "UseOSReferenceWhiteLevel", use_os_reference_white_level) && use_os_reference_white_level)
+      if (!allow_os_reference_white_level)
+      {
+         use_os_reference_white_level = false;
+      }
+      else if (reshade::get_config_value(runtime, NAME, "UseOSReferenceWhiteLevel", use_os_reference_white_level) && use_os_reference_white_level)
       {
          float hdr_paper_white = 80.f;
          if (Display::GetSDRWhiteLevel(game_window, hdr_paper_white))

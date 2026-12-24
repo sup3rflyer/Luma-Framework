@@ -53,20 +53,26 @@ namespace NGX
 			{
 				if (handle != nullptr)
 				{
-					assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_ReleaseFeature(handle)));
+					const NVSDK_NGX_Result res = NVSDK_NGX_D3D11_ReleaseFeature(handle);
+					assert(NVSDK_NGX_SUCCEED(res));
+					(void)res;
 				}
 			}
 			for (NVSDK_NGX_Parameter* parameter : unique_parameters)
 			{
 				if (parameter != nullptr)
 				{
-					assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_DestroyParameters(parameter)));
+					const NVSDK_NGX_Result res = NVSDK_NGX_D3D11_DestroyParameters(parameter);
+					assert(NVSDK_NGX_SUCCEED(res));
+					(void)res;
 				}
 			}
 
 			if (capabilities_params != nullptr)
 			{
-				assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_DestroyParameters(capabilities_params)));
+				const NVSDK_NGX_Result res = NVSDK_NGX_D3D11_DestroyParameters(capabilities_params);
+				assert(NVSDK_NGX_SUCCEED(res));
+				(void)res;
 			}
 		}
 
@@ -238,7 +244,9 @@ void NGX::DLSS::Deinit(SR::InstanceData*& data, ID3D11Device* optional_device)
 		delete custom_data;
 		custom_data = nullptr;
 
-		assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_Shutdown1(optional_device)));
+		const NVSDK_NGX_Result res = NVSDK_NGX_D3D11_Shutdown1(optional_device);
+		assert(NVSDK_NGX_SUCCEED(res));
+		(void)res;
 	}
 }
 
@@ -394,6 +402,7 @@ bool NGX::DLSS::Draw(const SR::InstanceData* data, ID3D11DeviceContext* command_
 
 	eval_params.pInDepth = draw_data.depth_buffer;
 	eval_params.pInMotionVectors = draw_data.motion_vectors;
+	eval_params.pInBiasCurrentColorMask = draw_data.bias_mask;
 	eval_params.InRenderSubrectDimensions.Width = render_width;
 	eval_params.InRenderSubrectDimensions.Height = render_height;
 	eval_params.Feature.pInColor = draw_data.source_color;
