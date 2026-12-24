@@ -215,7 +215,12 @@ try {
     if ($useLumaNGX -or $useLumaSRBridge) {
         $ngxSrc = Join-Path $repoRoot "Source\External\NGX\bin\dev\nvngx_dlss.dll"
         if ($Config -notlike "Development*") { $ngxSrc = Join-Path $repoRoot "Source\External\NGX\bin\rel\nvngx_dlss.dll" }
-        if (Test-Path $ngxSrc) { Copy-Item $ngxSrc -Destination $tempDir -Force }
+        if (Test-Path $ngxSrc) {
+            Copy-Item $ngxSrc -Destination $tempDir -Force
+            # The license of the DLSS SDK only allows the dll as a part of an application, together with these terms
+            New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
+            Copy-Item (Join-Path $repoRoot "Source\External\NGX\LICENSE.txt") -Destination "$tempDir\Licenses\NVIDIA_DLSS_LICENSE.txt" -Force -ErrorAction Stop
+        }
     }
     # FSR 4 loads them from next to the addon (x64 only), and so does the SR bridge's helper
     if (($useLumaFSR4 -and $Platform -ne "Win32") -or $useLumaSRBridge) {
@@ -236,6 +241,23 @@ try {
     # The Luma license covers the shipped Luma shaders
     New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
     Copy-Item (Join-Path $repoRoot "LICENSE.md") -Destination "$tempDir\Licenses\Luma_LICENSE.md" -Force
+    # ReShade is shipped as a dll, and the others are a part of it or of the addon. All of them ask for their notice to come along
+    $notices = [ordered]@{
+        "ReShade_LICENSE.md"     = "Source\External\reshade\LICENSE.md"
+        "DearImGui_LICENSE.txt"  = "Source\External\reshade\deps\imgui\LICENSE.txt"
+        "MinHook_LICENSE.txt"    = "Source\External\reshade\deps\minhook\LICENSE.txt"
+        "SafetyHook_LICENSE.txt" = "Source\External\safetyhook\LICENSE"
+        "Zydis_LICENSE.txt"      = "Source\External\zydis\LICENSE"
+        "Zycore_LICENSE.txt"     = "Source\External\zydis\dependencies\zycore\LICENSE"
+        "NVAPI_LICENSE.txt"      = "Source\External\NVAPI\License.txt"
+        "FidelityFX_FSR3_LICENSE.txt" = "Source\External\FidelityFX\FidelityFX\host\backends\dx12\license.txt"
+        "THIRD_PARTY_NOTICES.txt" = "Source\Games\$Project\THIRD_PARTY_NOTICES.txt"
+    }
+    foreach ($notice in $notices.GetEnumerator()) {
+        $noticeSrc = Join-Path $repoRoot $notice.Value
+        if (Test-Path -LiteralPath $noticeSrc -PathType Leaf) { Copy-Item -LiteralPath $noticeSrc -Destination (Join-Path "$tempDir\Licenses" $notice.Key) -Force }
+        elseif ($notice.Key -ne "THIRD_PARTY_NOTICES.txt") { Write-Warning "License not found: $noticeSrc" }
+    }
 
     # Addon at the zip root, under the canonical Luma-<Project>.addon name
     Copy-Item $addonFile.FullName -Destination (Join-Path $tempDir "Luma-$Project.addon") -Force

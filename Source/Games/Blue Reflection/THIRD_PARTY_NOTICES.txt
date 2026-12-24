@@ -1,0 +1,25 @@
+Luma for "Blue Reflection": files by others in this download
+
+A free mod by fans. Not made, supported or endorsed by KOEI TECMO GAMES, Gust, NVIDIA, AMD, Microsoft or the authors of ReShade.
+The license of Luma ("Luma_LICENSE.md") covers none of the files below. Each one keeps the terms of its owner.
+
+nvngx_dlss.dll
+   NVIDIA DLSS, (c) NVIDIA Corporation. Unchanged and signed by NVIDIA. "NVIDIA_DLSS_LICENSE.txt" applies to it: use it only as a part of this mod and on systems with an NVIDIA GPU,
+   don't take it apart or change it, and don't pass it on by itself.
+   This software contains NVIDIA DLSS. NVIDIA, NVIDIA RTX and GeForce RTX are trademarks of NVIDIA Corporation.
+
+amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll
+   AMD FidelityFX SDK (FSR 4), (c) Advanced Micro Devices, Inc. Unchanged and signed by AMD. See "FidelityFX_LICENSE.md".
+   FSR 3 is a part of the addon. See "FidelityFX_FSR3_LICENSE.txt".
+
+dxgi.dll
+   ReShade with addon support, (c) Patrick Mours. See "ReShade_LICENSE.md". It contains Dear ImGui and MinHook, among others.
+
+Luma\d3dcompiler_47.dll
+   Microsoft DirectX shader compiler, (c) Microsoft Corporation. Unchanged, from the list of files of the Windows SDK that may be passed on with an application.
+
+Part of the addon
+   SafetyHook, Zydis, Zycore and the interface of NVAPI. See their files in this folder.
+
+Shaders
+   Shaders based on the work of others name it at the top of their file (among others SMAA, FXAA, XeGTAO, RCAS and ACES).
