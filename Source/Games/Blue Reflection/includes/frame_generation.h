@@ -92,6 +92,7 @@ namespace FrameGeneration
       FfxDimensions2D flow_size = {};
       com_ptr<ID3D11Texture2D> previous_depth, dilated_depth, dilated_motion, flow_vectors, flow_cuts;
       int errors = 0;
+      int without_scene = 0; // Frames in a row
       com_ptr<ID3D11Buffer> interface_constants;
       float interface_white = 0.f; // In there
 
@@ -605,6 +606,14 @@ namespace FrameGeneration
       if (!CreateTextures(state, back_buffer.get(), desc)) return present(1, flags);
       ApplyLatency(state.device.get());
       frames++;
+      const UINT interval = UINT(GetInterval());
+      // Menus, movies and loading screens run at the full rate, like without all this. A few frames later, so that a short gap doesn't change the pace
+      state.without_scene = mode == Mode::On && !state.has_scene ? state.without_scene + 1 : 0;
+      if (state.without_scene > 6)
+      {
+         state.without_scene = 7;
+         return present(interval, flags);
+      }
       bool success = false;
       {
          const TimerScope timer(state);
@@ -640,7 +649,6 @@ namespace FrameGeneration
          }
       }
       back_buffer = nullptr;
-      const UINT interval = UINT(GetInterval());
       if (!success && mode != Mode::Repeat && interval <= 2) return present(interval * 2, flags); // Stays as long as two. 4 is the most that DXGI takes
       const HRESULT result = present(interval, flags);
       if (FAILED(result) || result == DXGI_STATUS_OCCLUDED) return result;
