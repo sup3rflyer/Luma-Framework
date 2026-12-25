@@ -39,6 +39,7 @@
 #include "includes\frame_snapshot.h"
 #include "includes\render_scale.h"
 #include "includes\cloth_fix.h"
+#include "includes\focus_fix.h"
 #include "includes\frame_generation.h"
 #include "includes\dlaa.h"
 #include "includes\post_upgrades.h"
@@ -421,6 +422,7 @@ public:
    {
       device_data.game = new GameDeviceDataBlueReflection;
       ClothFix::Install();
+      FocusFix::Install();
 #if ENABLE_SR
       RenderScale::OnCreateDevice(buffer_upgrades && sr_user_type != SR::UserType::None);
 #endif
