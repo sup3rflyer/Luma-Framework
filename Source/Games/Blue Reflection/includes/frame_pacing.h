@@ -34,7 +34,7 @@ namespace FramePacing
 {
    enum class PresentMode : int
    {
-      LowLatencyVSync = 0, // SyncInterval=1, BufferCount=3, MaxFrameLatency=1 (triple-buffered Flip Discard)
+      LowLatencyVSync = 0, // SyncInterval=1, BufferCount=4, MaxFrameLatency=1 (Flip Discard)
       VrrTearingPaced = 1, // SyncInterval=0, guarded ALLOW_TEARING + precision QPC/high-res timer FPS limiter
       GameDefault = 2,     // Pass game Present arguments through untouched (stripping ALLOW_TEARING if SyncInterval > 0)
    };
@@ -316,7 +316,8 @@ namespace FramePacing
       // Request triple-buffered flip-model swapchain for smooth low-latency VSync & VRR pacing.
       // Disable FRAME_LATENCY_WAITABLE_OBJECT so DXGI honors IDXGIDevice1::SetMaximumFrameLatency(1)
       // natively without waitable-semaphore stalls during boot / focus transitions.
-      swapchain_min_back_buffer_count = 3;
+      // One more for frame generation: a frame hands two pictures to the display while another one is on it. The game draws into the next buffer early in the frame, and with 3 of them the card stood still until the next refresh.
+      swapchain_min_back_buffer_count = 4;
       swapchain_use_waitable_object = false;
    }
 
