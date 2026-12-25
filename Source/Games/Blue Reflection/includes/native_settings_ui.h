@@ -738,7 +738,7 @@ namespace NativeSettingsUI
             s.describe = [](const DeviceData&) -> const char* {
                switch (FramePacing::present_mode)
                {
-               case FramePacing::PresentMode::LowLatencyVSync: return "Low-Latency VSync (recommended): triple buffering with MaxFrameLatency=1 for smooth pacing and low input lag.";
+               case FramePacing::PresentMode::LowLatencyVSync: return "Low-Latency VSync (recommended): several buffers with MaxFrameLatency=1 for smooth pacing and low input lag.";
                case FramePacing::PresentMode::VrrTearingPaced: return "VRR / Tearing + Limiter: SyncInterval=0 with guarded tearing and a precision waitable FPS cap.";
                default: return "Game Default: passes the game's Present calls through untouched.";
                }

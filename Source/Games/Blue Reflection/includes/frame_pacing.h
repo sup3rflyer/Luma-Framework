@@ -313,7 +313,7 @@ namespace FramePacing
    {
       // Prevent OpenMP / thread-pool busy-wait spin cycles on CPU threads
       SetEnvironmentVariableW(L"OMP_WAIT_POLICY", L"PASSIVE");
-      // Request triple-buffered flip-model swapchain for smooth low-latency VSync & VRR pacing.
+      // Request a flip-model swapchain with enough buffers for smooth low-latency VSync & VRR pacing.
       // Disable FRAME_LATENCY_WAITABLE_OBJECT so DXGI honors IDXGIDevice1::SetMaximumFrameLatency(1)
       // natively without waitable-semaphore stalls during boot / focus transitions.
       // One more for frame generation: a frame hands two pictures to the display while another one is on it. The game draws into the next buffer early in the frame, and with 3 of them the card stood still until the next refresh.
@@ -892,7 +892,7 @@ namespace FramePacing
          s.next_frame_qpc = 0;
          sync_interval = (std::max)(raw_sync, 1u); // The game always asks for 1, it only sets its interval on startup
          flags &= ~DXGI_PRESENT_ALLOW_TEARING;
-         // Rely on triple-buffered Flip Discard + IDXGIDevice1::SetMaximumFrameLatency(1) for low-latency VSync
+         // Rely on Flip Discard with several buffers + IDXGIDevice1::SetMaximumFrameLatency(1) for low-latency VSync
          // without blocking on a DXGI waitable semaphore after Present.
          out_wait_after = false;
       }
@@ -1535,7 +1535,7 @@ namespace FramePacing
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
          ImGui::SetTooltip(
-            "Low-Latency VSync: SyncInterval=1, triple buffering (3 buffers), and MaxFrameLatency=1 for ultra-even frame pacing with minimal input lag.\n"
+            "Low-Latency VSync: SyncInterval=1, several buffers, and MaxFrameLatency=1 for ultra-even frame pacing with minimal input lag.\n"
             "VRR / Tearing + Precision Limiter: SyncInterval=0 with guarded ALLOW_TEARING and high-resolution waitable timer + spin-tail FPS cap.\n"
             "Game Default: Passes the game's Present arguments through untouched.");
       }
