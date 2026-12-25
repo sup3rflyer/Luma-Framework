@@ -1224,6 +1224,7 @@ namespace DLAA
          device_data.has_drawn_sr = device_data.taa_detected = true; // For the sign in the menu
          frames++;
          if (reset) resets++;
+         FrameGeneration::SetScene({ job.motion_vectors, job.depth_buffer, job.render_width, job.render_height, job.jitter_x, job.jitter_y, job.fov, job.near_plane, job.far_plane, job.frame_index, reset, FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Interface")) });
       }
       else
       {

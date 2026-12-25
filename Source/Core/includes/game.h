@@ -107,6 +107,8 @@ public:
    // This is called every frame just before sending out the final image to the display (the swapchain).
    // You can reliable reset any per frame setting here.
    virtual void OnPresent(ID3D11Device* native_device, DeviceData& device_data) {}
+   // Right after Luma's "Display Composition" pass, which not every frame needs. "compose" runs the same pass once more on another texture, with the size and format of the swapchain.
+   virtual void OnDisplayComposed(ID3D11DeviceContext* native_device_context, DeviceData& device_data, const std::function<void(ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target)>& compose) {}
    virtual void UpdateLumaInstanceDataCB(CB::LumaInstanceDataPadded& data, CommandListData& cmd_list_data, DeviceData& device_data) {}
    // Retrieves the game's "global" (main, per view, ...) cbuffer data
    virtual bool UpdateGlobalCB(const void* global_buffer_data_ptr, reshade::api::device* device) { return false; }

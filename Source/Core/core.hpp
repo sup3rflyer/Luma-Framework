@@ -5725,6 +5725,11 @@ namespace
             // Note: we don't really need to re-apply our custom cbuffers in most games (e.g. Prey), they are on indexes that are never used by the game's code
             DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get(), device_data.native_pixel_shaders[CompileTimeStringHash("Display Composition")].get(), device_data.display_composition_srv.get(), target_resource_texture_view.get(), target_desc.Width, target_desc.Height, false, "Luma Display Composition");
 
+            game->OnDisplayComposed(native_device_context, device_data, [&](ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target)
+            {
+               DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get(), device_data.native_pixel_shaders[CompileTimeStringHash("Display Composition")].get(), source, target, target_desc.Width, target_desc.Height, false, "Luma Display Composition (extra)");
+            });
+
             if (ui_needs_composition)
             {
                // UI render target should be all zero at the beginning of each frame (the next one)

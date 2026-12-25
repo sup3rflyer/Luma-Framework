@@ -39,6 +39,7 @@
 #include "includes\frame_snapshot.h"
 #include "includes\render_scale.h"
 #include "includes\cloth_fix.h"
+#include "includes\frame_generation.h"
 #include "includes\dlaa.h"
 #include "includes\post_upgrades.h"
 #include "includes\sampler_upgrades.h"
@@ -150,9 +151,25 @@ namespace
       return device_data.back_buffers.contains(reinterpret_cast<uintptr_t>(targets.resources[0].get()));
    }
 
-   inline void OnEndOfFrameCopy(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, GameDeviceDataBlueReflection& game_device_data, DrawTargets& targets, bool is_deferred)
+   // For the frame generation: the copy to the screen once more, but without the interface
+   inline void DrawCleanCopy(ID3D11DeviceContext* context, DeviceData& device_data, HDROutput::DeviceState& hdr_state, const std::function<void()>& original_draw)
+   {
+      com_ptr<ID3D11ShaderResourceView> srv;
+      context->PSGetShaderResources(0, 1, &srv);
+      if (!srv || HDROutput::IsBlending(context)) return;
+      com_ptr<ID3D11Resource> source;
+      srv->GetResource(&source);
+      const auto& scene = DebugTools::CleanScene();
+      const bool has_clean = scene.captured_this_frame && scene.srv && scene.source == source.get();
+      auto* const slot = HDROutput::FindSlot(hdr_state, has_clean ? scene.tex.get() : source.get());
+      const com_ptr<ID3D11PixelShader> with_highlights = slot && slot->texture.srv ? FindPixelShader(device_data, CompileTimeStringHash("BR HDR Copy")) : nullptr;
+      FrameGeneration::DrawClean(context, has_clean ? scene.srv.get() : nullptr, with_highlights ? slot->texture.srv.get() : nullptr, with_highlights.get(), original_draw);
+   }
+
+   inline void OnEndOfFrameCopy(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, GameDeviceDataBlueReflection& game_device_data, DrawTargets& targets, bool is_deferred, const std::function<void()>& original_draw)
    {
       if (!IsBackBufferTarget(context, device_data, targets)) return;
+      if (FrameGeneration::IsGenerating()) DrawCleanCopy(context, device_data, game_device_data.hdr_output_state, original_draw);
       GpuProfiler::MarkD3D11(context, GpuProfiler::M11_AfterCopyToBB);
       DLAA::OnCopyToScreen(device, context, device_data, game_device_data.dlaa_state);
       if (is_deferred)
@@ -376,6 +393,7 @@ public:
       luma_data_cbuffer_index = 12;
 
       HDROutput::RegisterShaders();
+      FrameGeneration::RegisterShaders();
       OpaqueAlpha::on_clear_rtv = [](ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11Resource* res)
       {
          HDROutput::OnClearRenderTargetView(device, ctx, res);
@@ -417,6 +435,7 @@ public:
       // First what is shared by all devices, but belongs to this one. The first two also let go of their HDR sidecars, which are in the device's data
       if (ID3D11Device* const device = device_data.native_device)
       {
+         FrameGeneration::OnDestroyDevice(device);
          FreezeFrame::OnDestroyDevice(device);
          DebugTools::OnDestroyDevice(device);
          NativeSettingsUI::OnDestroyDevice(device);
@@ -708,7 +727,7 @@ public:
          {
             if (shader_hash == HDROutput::copy_hash && HDROutput::DrawCopy(native_device_context, device_data, hdr_state, original_draw_dispatch_func))
             {
-               OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred);
+               OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred, *original_draw_dispatch_func);
                return DrawOrDispatchOverrideType::Replaced;
             }
             const auto draw_sdr = [&]
@@ -720,7 +739,7 @@ public:
             std::function<void()> sdr_draw = std::ref(draw_sdr); // Without a copy, which would need memory for every draw
             if (HDROutput::PropagateFullscreen(native_device, native_device_context, device_data, hdr_state, shader_hash, &sdr_draw, original_draw_dispatch_func, &draw_targets))
             {
-               if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred);
+               if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred, *original_draw_dispatch_func);
                return DrawOrDispatchOverrideType::Replaced;
             }
             if (auto* const tracked = HDROutput::GetTrackedTarget(native_device_context, hdr_state, &draw_targets))
@@ -729,19 +748,19 @@ public:
          if (OpaqueAlpha::Draw(native_device, native_device_context, device_data, game_device_data.opaque_alpha_blend_states, original_draw_dispatch_func, &draw_targets))
          {
             if (light_shafts.context) LightShafts::AddContrast(native_device, native_device_context, device_data, game_device_data.light_shafts_state, shader_hash, original_draw_dispatch_func, dlaa_jittered); // In the game the target of the shafts is always one of these
-            if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred);
+            if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred, *original_draw_dispatch_func);
             return DrawOrDispatchOverrideType::Replaced;
          }
          if (UnormRange::enabled && UnormRange::Draw(native_device, native_device_context, device_data, game_device_data.unorm_range_state, shader_hash, original_draw_dispatch_func, &draw_targets, hdr_active))
          {
-            if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred);
+            if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred, *original_draw_dispatch_func);
             return DrawOrDispatchOverrideType::Replaced;
          }
          if (light_shafts.context || caster.context || clouds.context || bloom.context || video.context || post_upgrades.context || vol_fog.context || shader_hash == HDROutput::copy_hash)
          {
             (*original_draw_dispatch_func)();
             if (light_shafts.context) LightShafts::AddContrast(native_device, native_device_context, device_data, game_device_data.light_shafts_state, shader_hash, original_draw_dispatch_func, dlaa_jittered);
-            if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred);
+            if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred, *original_draw_dispatch_func);
             return DrawOrDispatchOverrideType::Replaced;
          }
       }
@@ -849,6 +868,11 @@ public:
       FrameSnapshot::OnPresent(native_device, cb_luma_global_settings.FrameIndex);
       FrameSnapshot::extra_writer = nullptr;
 #endif
+   }
+
+   void OnDisplayComposed(ID3D11DeviceContext* native_device_context, DeviceData& device_data, const std::function<void(ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target)>& compose) override
+   {
+      FrameGeneration::OnDisplayComposed(native_device_context, compose);
    }
 
    void UpdateLumaInstanceDataCB(CB::LumaInstanceDataPadded& data, CommandListData& cmd_list_data, DeviceData& device_data) override

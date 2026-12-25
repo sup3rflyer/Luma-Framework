@@ -115,6 +115,8 @@ namespace DevIPC
          << "  \"resolution\": [" << int(device_data.output_resolution.x) << ", " << int(device_data.output_resolution.y) << "],\n"
          << "  \"upscale\": { \"mode\": \"" << RenderScale::names[RenderScale::active.load()] << "\", \"scene\": [" << RenderScale::render_width.load() << ", " << RenderScale::render_height.load() << "], \"sr_type\": " << int(device_data.sr_type)
          << ", \"substituted\": " << RenderScale::substituted.load() << ", \"depth_binds\": " << RenderScale::depth_binds.load() << ", \"depth_fills\": " << RenderScale::depth_fills.load() << ", \"lit_draws\": " << RenderScale::lit_draws.load() << ", \"lit_reads\": " << RenderScale::lit_reads.load() << ", \"sr_frames\": " << DLAA::frames.load() << " },\n"
+         << "  \"frame_generation\": { \"mode\": " << int(FrameGeneration::mode) << ", \"frames\": " << FrameGeneration::frames.load() << ", \"generated\": " << FrameGeneration::generated.load() << ", \"resets\": " << FrameGeneration::resets.load()
+         << ", \"failures\": " << FrameGeneration::failures.load() << ", \"clean\": " << FrameGeneration::clean_copies.load() << ", \"whole\": " << FrameGeneration::whole_copies.load() << ", \"cost_ms\": " << FrameGeneration::cost_ms.load() << ", \"dump\": " << FrameGeneration::dump_step.load() << " },\n"
          << "  \"camera\": {\n"
          << "    \"active\": " << (CameraTools::cam_hook_ok.load() ? "true" : "false") << ",\n"
          << "    \"pad_hook_ok\": " << (CameraTools::pad_hook_ok.load() ? "true" : "false") << ",\n"
@@ -518,6 +520,12 @@ namespace DevIPC
       else if (key == "fps_limit") FramePacing::fps_limit = fv < 1.f ? 0.f : std::clamp(fv, 30.f, 240.f);
 #if DEVELOPMENT
       else if (key == "frame_latency") FramePacing::dev_frame_latency = std::clamp(int(fv), 1, 4);
+      else if (key == "frame_generation") FrameGeneration::mode = FrameGeneration::Mode(std::clamp(int(fv), 0, 2));
+      else if (key == "fg_queue") FrameGeneration::queue_length = std::clamp(int(fv), 1, 8);
+      else if (key == "fg_debug") FrameGeneration::debug_view = bv;
+      else if (key == "fg_clean") FrameGeneration::use_clean = bv;
+      else if (key == "fg_dump") { FrameGeneration::dump_folder = ipc_dir; FrameGeneration::dump_step = (std::max)(2, int(fv)); }
+      else if (key == "record_presents") FrameGeneration::RecordPresentTimes(FramePacing::Get().active_swapchain, std::clamp(fv, 0.5f, 60.f), ipc_dir / "present_times.tsv");
       else if (key == "profile_draws") { DrawProfiler::path = ipc_dir / "draw_profile.tsv"; DrawProfiler::armed = true; }
 #endif
       else if (key == "buffer_lock_no_stall") FramePacing::buffer_lock_no_stall = bv;

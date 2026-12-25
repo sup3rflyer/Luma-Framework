@@ -55,6 +55,7 @@ namespace DebugTools
       UINT height = 0;
       DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
       uint64_t captured_frame = 0;
+      const ID3D11Resource* source = nullptr; // The image that this is a copy of, only to compare
       bool captured_this_frame = false;
       bool valid = false;
 
@@ -99,7 +100,7 @@ namespace DebugTools
    inline void CaptureCleanSceneBeforeHud(ID3D11Device* device, ID3D11DeviceContext* ctx)
    {
       auto& cs = CleanScene();
-      if (!device || !ctx || !fix_school_map_hud || cs.captured_this_frame) return;
+      if (!device || !ctx || cs.captured_this_frame) return;
 
       com_ptr<ID3D11RenderTargetView> rtv0;
       ctx->OMGetRenderTargets(1, &rtv0, nullptr);
@@ -154,6 +155,7 @@ namespace DebugTools
       ctx->CopyResource(cs.tex.get(), src_tex.get());
       HDROutput::CopySidecar(device, ctx, src_tex.get(), cs.tex.get(), true);
       cs.captured_frame = composite_frame;
+      cs.source = res.get();
       cs.captured_this_frame = true;
       cs.valid = true;
    }
@@ -589,7 +591,7 @@ namespace DebugTools
       // Capture the clean, HUD-free 3D render target right before the first HUD draw of each 3D frame.
       // Frozen-scene menus (School Map, Pause Menu, FreeSpace) use this clean scene as their backdrop
       // so exploration bottom-right control prompts never bake in and overlap the menu's own prompts.
-      if (frame_state.draw_index == 0u && fix_school_map_hud)
+      if (frame_state.draw_index == 0u && (fix_school_map_hud || FrameGeneration::IsGenerating()))
       {
          CaptureCleanSceneBeforeHud(device, ctx);
       }
