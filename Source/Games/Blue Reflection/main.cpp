@@ -15,6 +15,7 @@
 #include "..\..\Core\core.hpp"
 
 #include "includes\com_array.h"
+#include "includes\hook_memory.h"
 #include "includes\ramp_upgrade.h"
 #include "includes\opaque_alpha.h"
 #include "includes\saturate_output.h"
@@ -1384,6 +1385,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    {
       uint32_t mod_version = 1;
       Globals::SetGlobals(PROJECT_NAME, "Blue Reflection Luma mod", "", mod_version);
+      HookMemory::Reserve();
       force_borderless = true;
       force_ignore_dpi = true;
 
