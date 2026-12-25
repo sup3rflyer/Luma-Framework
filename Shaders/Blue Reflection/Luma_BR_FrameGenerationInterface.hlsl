@@ -10,6 +10,11 @@ Texture2D<float4> with_interface : register(t1);
 Texture2D<float4> without_interface : register(t2);
 RWTexture2D<float4> result : register(u0);
 
+cbuffer Constants : register(b0)
+{
+   float interface_white; // The brightest that the interface can be, in gamma space
+};
+
 static const int size = 8, border = 4, block = size + 2 * border;
 groupshared float3 with_block[block * block];
 groupshared float3 without_block[block * block];
@@ -77,7 +82,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint index 
    const uint at = center.y * block + center.x;
    const float3 full = with_block[at], scene = without_block[at];
    difference = max(difference, max(abs(full.r - scene.r), max(abs(full.g - scene.g), abs(full.b - scene.b))));
-   if (difference == 0.0)
+   if (difference == 0.0 || all(full == scene)) // The second one: next to the interface
    {
       result[pixel] = between;
       return;
@@ -89,5 +94,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint index 
    const float covariance = max(products / 25.0 - dot(mean_with, mean_without), 0.0);
    float share = covariance / (without_variance + 1e-6);
    share *= covariance * covariance / (with_variance * without_variance + 1e-10); // How well that fits. It doesn't at the edges of letters, and they have to stay
+   // Whatever the interface adds is between black and white. So a dark panel in front of a bright sky lets hardly anything through, or it would be brighter, and the same goes for bright letters in front of something dark.
+   // Without this, an edge of the scene that happens to run along a letter leaves dark or bright splinters there
+   const float3 not_black = scene > 0.02 ? full / max(scene, 0.02) : 1.0;
+   const float3 room = interface_white - scene;
+   const float3 not_white = room > 0.02 ? (interface_white - full) / max(room, 0.02) : 1.0;
+   const float3 limit = min(not_black, not_white);
+   share = min(share, min(limit.r, min(limit.g, limit.b)));
    result[pixel] = float4(Decode(full + saturate(share) * (Encode(between.rgb) - scene)), 1.0);
 }

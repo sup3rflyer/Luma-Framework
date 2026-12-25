@@ -546,6 +546,24 @@ namespace NativeSettingsUI
       if (DXRPasses::init_failed.load(std::memory_order_relaxed)) return "Unavailable on this system, so this has no effect.";
       return DXRPasses::AnyEnabled() && !IsDXRReady(device_data) ? "Starts with the next 3D scene." : nullptr;
    }
+   inline const char* FrameGenerationProblem(const DeviceData& device_data)
+   {
+      if (FrameGeneration::failed) return "Doesn't work on this system.";
+      if (const char* const problem = callbacks.sr_problem ? callbacks.sr_problem(device_data) : nullptr) return problem;
+      const int refresh_rate = FrameGeneration::refresh_rate;
+      if (refresh_rate >= FrameGeneration::minimum_refresh_rate) return nullptr;
+      static thread_local std::string text;
+      text = std::format("Needs a display with {} Hz or more, this one has {} Hz.", FrameGeneration::minimum_refresh_rate, refresh_rate);
+      return text.c_str();
+   }
+   inline const char* FrameGenerationNote(const DeviceData&)
+   {
+      if (!FrameGeneration::IsActive() || FrameGeneration::late_share < 0.1f) return nullptr;
+      static thread_local std::string text;
+      text = std::format("The game doesn't reach {} fps, so motion is uneven. A faster Upscale Mode helps.", FrameGeneration::GetNeededFps());
+      return text.c_str();
+   }
+   inline const char* PresentModeNote(const DeviceData&) { return FrameGeneration::IsActive() ? "Not used while Frame Generation is on." : nullptr; }
    inline void GlobalSettingsChanged(DeviceData& device_data) { device_data.cb_luma_global_settings_dirty = true; }
    inline void PacingChanged(DeviceData&) { FramePacing::Get().next_frame_qpc = 0; }
    inline float SanitizeFpsLimit(float value) // As in "FramePacing::DrawImGuiSettings()"
@@ -650,6 +668,8 @@ namespace NativeSettingsUI
             s.confirm = true;
             c.settings.push_back(s);
          }
+         c.settings.push_back(MakeToggle("FrameGeneration", "Frame Generation", "Shows a calculated picture between every two frames, for smoother motion on fast displays. Input reacts slightly later.", &FrameGeneration::chosen, false, &FrameGenerationProblem));
+         c.settings.back().note = &FrameGenerationNote;
          c.settings.push_back(MakeToggle("DXRReflections", "Ray Traced Reflections", "Full 360-degree hardware ray traced reflections on floors, glass, and water. High GPU cost; fine-tune in the Luma overlay.", &DXRPasses::rt_reflections, false));
          c.settings.back().note = &DXRNote;
          c.settings.push_back(MakeToggle("DXRGI", "Ray Traced GI & AO", "Hardware ray traced global illumination and geometric ambient occlusion with 360-degree bounce light. High GPU cost.", &DXRPasses::rt_gi, false));
@@ -713,6 +733,7 @@ namespace NativeSettingsUI
             s.get_choice = [](const DeviceData&) { return int(FramePacing::present_mode); };
             s.set_choice = [](DeviceData&, int i, bool) { FramePacing::present_mode = FramePacing::PresentMode(i); };
             s.changed = &PacingChanged;
+            s.note = &PresentModeNote;
             s.default_choice = [](const DeviceData&) { return int(FramePacing::PresentMode::LowLatencyVSync); };
             s.describe = [](const DeviceData&) -> const char* {
                switch (FramePacing::present_mode)
@@ -726,6 +747,7 @@ namespace NativeSettingsUI
             c.settings.push_back(s);
          }
          c.settings.push_back(MakeSlider("FramePacingFpsLimit", "FPS Limit", "Precision frame rate cap used in VRR / Tearing mode (0 = No Limit, 30..240 FPS).", &FramePacing::fps_limit, 60.f, 0.f, 240.f, 1.f, "%.0f FPS", [](const DeviceData&) -> const char* { return FramePacing::present_mode == FramePacing::PresentMode::VrrTearingPaced ? nullptr : "Needs the Present Mode \"VRR / Tearing + Limiter\"."; }));
+         c.settings.back().note = &PresentModeNote;
          c.settings.back().sanitize = &SanitizeFpsLimit;
          c.settings.back().changed = &PacingChanged;
          c.settings.back().zero_text = "No Limit";

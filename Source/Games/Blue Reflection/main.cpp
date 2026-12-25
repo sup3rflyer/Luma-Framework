@@ -829,6 +829,7 @@ public:
       if (buffer_upgrades)
       {
          DLAA::OnPresent(native_device, device_data, game_device_data.dlaa_state);
+         FrameGeneration::Update(game_window, NativeSettingsUI::callbacks.sr_problem && !NativeSettingsUI::callbacks.sr_problem(device_data));
          DXRPasses::OnPresent(native_device, game_device_data.dxr_state);
          {
             const auto warmup_start = std::chrono::steady_clock::now();
@@ -891,6 +892,7 @@ public:
       reshade::get_config_value(runtime, NAME, "HDREffects", cb_luma_global_settings.GameSettings.HDREffects);
       for (const Switch& item : switches) reshade::get_config_value(runtime, NAME, item.key, *item.value);
       if (reshade::get_config_value(runtime, NAME, "UpscaleMode", RenderScale::chosen)) RenderScale::chosen = std::clamp<int>(RenderScale::chosen, RenderScale::Native, RenderScale::ModeCount - 1);
+      reshade::get_config_value(runtime, NAME, "FrameGeneration", FrameGeneration::chosen);
       reshade::get_config_value(runtime, NAME, "DepthOfFieldSize", DepthOfField::size);
       reshade::get_config_value(runtime, NAME, "CutsceneDofStrength", CutsceneFocus::strength);
       reshade::get_config_value(runtime, NAME, "DepthOfFieldBokeh", DepthOfField::bokeh);
@@ -1009,6 +1011,15 @@ public:
             {
                ImGui::SameLine();
                ImGui::TextDisabled("%s", sr_problem);
+            }
+            const char* const frame_generation_problem = NativeSettingsUI::FrameGenerationProblem(device_data);
+            if (frame_generation_problem) ImGui::BeginDisabled();
+            draw_checkbox("Frame Generation", FrameGeneration::chosen, "FrameGeneration", "Shows a calculated picture between every two frames: 120 per second from a game at 60 fps. Motion gets smoother, and input reacts slightly later.\nNeeds Super Resolution and a display with 100 Hz or more. The game has to reach half the refresh rate, a faster Upscale Mode helps with that.\nWhile it is on, the Present Mode and the FPS limit are not used.");
+            if (frame_generation_problem) ImGui::EndDisabled();
+            if (const char* const note = frame_generation_problem ? frame_generation_problem : NativeSettingsUI::FrameGenerationNote(device_data))
+            {
+               ImGui::SameLine();
+               ImGui::TextDisabled("(%s)", note);
             }
 
             if (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR)

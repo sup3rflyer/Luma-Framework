@@ -30,14 +30,23 @@ namespace FrameGeneration
       On = 1,
       Repeat = 2, // Shows every frame twice, only to test the timing
    };
-   inline Mode mode = Mode::Off;
+   inline bool chosen = false; // The setting
+   inline std::atomic<Mode> mode = Mode::Off; // For this frame, see "Update()"
    inline int queue_length = 2; // Pictures that may wait for the display
+
+   constexpr int minimum_refresh_rate = 100; // Below, the game would run at less than 50 fps for it
+   inline std::atomic<int> refresh_rate = 0; // Of the display that shows the game. 0 = not known yet
+   inline std::atomic<float> late_share = 0.f; // Of the last frames: how many took longer than their two pictures. The display then shows the second one for too long
+   inline std::atomic<bool> failed = false; // Until the next start
+   // Refreshes for each picture. Fast displays get more than one: at 240 Hz the game would have to make 120 fps otherwise
+   inline int GetInterval() { return std::clamp((refresh_rate + 5) / 120, 1, 4); }
+   inline int GetNeededFps() { return int(std::lround(float(refresh_rate) / float(2 * GetInterval()))); }
 
    inline std::atomic<uint32_t> frames = 0, generated = 0, resets = 0, failures = 0, clean_copies = 0, whole_copies = 0; // Since the start
    inline std::atomic<int> applied_latency = 0;
    inline std::atomic<float> cost_ms = 0.f; // Of the graphics card
 #if DEVELOPMENT
-   inline bool debug_view = false, use_clean = true;
+   inline bool repeat = false, debug_view = false, use_clean = true;
    inline std::atomic<int> dump_step = 0;
    inline std::filesystem::path dump_folder;
 #endif
@@ -83,6 +92,8 @@ namespace FrameGeneration
       FfxDimensions2D flow_size = {};
       com_ptr<ID3D11Texture2D> previous_depth, dilated_depth, dilated_motion, flow_vectors, flow_cuts;
       int errors = 0;
+      com_ptr<ID3D11Buffer> interface_constants;
+      float interface_white = 0.f; // In there
 
       struct Timer
       {
@@ -102,7 +113,27 @@ namespace FrameGeneration
    }
 
    inline bool IsActive() { return mode != Mode::Off; }
-   inline bool IsGenerating() { return mode == Mode::On && Get().errors < 5; }
+   inline bool IsGenerating() { return mode == Mode::On; }
+
+   // Once per frame, before its present. While it can't work it has to be off: it would only hold the game at half the refresh rate
+   inline void Update(HWND window, bool has_super_resolution)
+   {
+      static uint32_t count = 0;
+      if (count++ % 64 == 0) // The window can be moved to another display
+      {
+         MONITORINFOEXW info = {};
+         info.cbSize = sizeof(info);
+         DEVMODEW display = {};
+         display.dmSize = sizeof(display);
+         const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+         if (monitor && GetMonitorInfoW(monitor, &info) && EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &display)) refresh_rate = int(display.dmDisplayFrequency);
+      }
+      Mode wanted = chosen && has_super_resolution && !failed && refresh_rate >= minimum_refresh_rate ? Mode::On : Mode::Off;
+#if DEVELOPMENT
+      if (repeat) wanted = Mode::Repeat;
+#endif
+      if (mode.exchange(wanted) != wanted) late_share = 0.f;
+   }
 
    // The D3D11 part of the library reports errors with exceptions, which its own functions don't catch. The pointer is volatile because the compiler takes C functions for ones that never throw
    template <typename Function, typename... Arguments>
@@ -140,6 +171,7 @@ namespace FrameGeneration
       state.scene = {};
       state.has_scene = false;
       for (auto& timer : state.timers) timer = {};
+      state.interface_constants = nullptr;
       {
          const std::lock_guard lock(state.clean_mutex);
          state.clean = {};
@@ -352,8 +384,16 @@ namespace FrameGeneration
    }
 #endif
 
+   inline void OnError(State& state)
+   {
+      failures++;
+      if (++state.errors < 5) return;
+      failed = true;
+      reshade::log::message(reshade::log::level::warning, "Blue Reflection: frame generation doesn't work here, it stays off until the next start of the game");
+   }
+
    // Makes the picture between the last frame and this one, into "output". False if there is none: no scene, a cut, or the first one. Changes the compute state
-   inline bool Generate(State& state, float white)
+   inline bool Generate(State& state, float white, float interface_white)
    {
       const bool has_scene = std::exchange(state.has_scene, false), is_composed = std::exchange(state.is_composed, false);
       if (!has_scene || state.cleaned < 3 || !state.scene.motion_vectors || !state.scene.depth || !state.scene.interface_shader) return false;
@@ -361,8 +401,7 @@ namespace FrameGeneration
       if (!CreateContexts(state, scene.render_width, scene.render_height))
       {
          ReleaseContexts(state);
-         failures++;
-         if (++state.errors == 5) reshade::log::message(reshade::log::level::warning, "Blue Reflection: frame generation can't start, it stays off until the next start of the game");
+         OnError(state);
          return false;
       }
       const auto now = std::chrono::steady_clock::now();
@@ -371,7 +410,11 @@ namespace FrameGeneration
       const bool reset = scene.cut || state.last_frame + 1 != scene.frame;
       state.last_frame = scene.frame;
       if (reset) state.frame_id += 2; // The library also starts again after a gap
-      else state.frame_id++;
+      else
+      {
+         state.frame_id++;
+         late_share = late_share * 0.98f + (milliseconds * float(refresh_rate) > 2500.f * float(GetInterval()) ? 0.02f : 0.f);
+      }
 
       const Texture& clean_texture = is_composed ? state.composed : state.clean;
       ID3D11Resource* const clean = clean_texture.texture.get();
@@ -438,8 +481,7 @@ namespace FrameGeneration
          && Call(ffxFrameInterpolationDispatch, &state.interpolation, static_cast<const FfxFrameInterpolationDispatchDescription*>(&dispatch));
       if (!success)
       {
-         failures++;
-         state.errors++;
+         OnError(state);
          state.last_frame = UINT64_MAX;
          return false;
       }
@@ -450,6 +492,17 @@ namespace FrameGeneration
          return false;
       }
       ID3D11DeviceContext* const context = state.context.get();
+      const float constants[4] = { std::pow((std::max)(interface_white, 1.f) / srgb_white_level, 1.f / 2.2f) };
+      if (!state.interface_constants)
+      {
+         const CD3D11_BUFFER_DESC desc(sizeof(constants), D3D11_BIND_CONSTANT_BUFFER);
+         const D3D11_SUBRESOURCE_DATA data = { constants };
+         if (FAILED(state.device->CreateBuffer(&desc, &data, &state.interface_constants))) return false;
+      }
+      else if (constants[0] != state.interface_white) context->UpdateSubresource(state.interface_constants.get(), 0, nullptr, constants, 0, 0);
+      state.interface_white = constants[0];
+      ID3D11Buffer* const buffer = state.interface_constants.get();
+      context->CSSetConstantBuffers(0, 1, &buffer);
       ID3D11UnorderedAccessView* const no_uavs[8] = {}; // The library leaves its own bound
       context->CSSetUnorderedAccessViews(0, 8, no_uavs, nullptr);
       ID3D11ShaderResourceView* const srvs[3] = { state.between.srv.get(), state.real.srv.get(), clean_texture.srv.get() };
@@ -514,7 +567,7 @@ namespace FrameGeneration
 
    inline bool CreateTextures(State& state, ID3D11Texture2D* back_buffer, const D3D11_TEXTURE2D_DESC& desc)
    {
-      if (state.real.texture && desc.Width == state.desc.Width && desc.Height == state.desc.Height && desc.Format == state.desc.Format) return true;
+      if (state.real.texture && desc.Width == state.desc.Width && desc.Height == state.desc.Height && desc.Format == state.desc.Format && (mode != Mode::On || state.between.texture)) return true;
       Release();
       back_buffer->GetDevice(&state.device);
       state.device->GetImmediateContext(&state.context);
@@ -530,7 +583,7 @@ namespace FrameGeneration
       if (!success)
       {
          Release();
-         failures++;
+         OnError(state);
          return false;
       }
       const std::lock_guard lock(state.clean_mutex);
@@ -539,9 +592,9 @@ namespace FrameGeneration
       return true;
    }
 
-   // Instead of the game's own present, below ReShade. "present" is the original function, "white" the brightest that the display shows, in nits
+   // Instead of the game's own present, below ReShade. "present" is the original function, "white" the brightest that the display shows, and "interface_white" the white of the interface, both in nits
    template <typename Present>
-   HRESULT PresentPair(IDXGISwapChain* swapchain, UINT flags, float white, Present&& present)
+   HRESULT PresentPair(IDXGISwapChain* swapchain, UINT flags, float white, float interface_white, Present&& present)
    {
       State& state = Get();
       flags &= ~(DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_DO_NOT_WAIT);
@@ -560,7 +613,7 @@ namespace FrameGeneration
          {
             DrawStateStack<DrawStateStackType::Compute> compute_state;
             compute_state.Cache(state.context.get(), state.device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT);
-            success = Generate(state, white);
+            success = Generate(state, white, interface_white);
             compute_state.Restore(state.context.get());
             if (success)
             {
@@ -587,13 +640,14 @@ namespace FrameGeneration
          }
       }
       back_buffer = nullptr;
-      if (!success && mode != Mode::Repeat) return present(2, flags); // Stays as long as two
-      const HRESULT result = present(1, flags);
+      const UINT interval = UINT(GetInterval());
+      if (!success && mode != Mode::Repeat && interval <= 2) return present(interval * 2, flags); // Stays as long as two. 4 is the most that DXGI takes
+      const HRESULT result = present(interval, flags);
       if (FAILED(result) || result == DXGI_STATUS_OCCLUDED) return result;
       if (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&back_buffer)))) return result;
       state.context->CopyResource(back_buffer.get(), state.real.texture.get());
       back_buffer = nullptr;
-      return present(1, flags);
+      return present(interval, flags);
    }
 
 #if DEVELOPMENT

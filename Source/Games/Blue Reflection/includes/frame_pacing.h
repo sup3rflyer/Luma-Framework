@@ -955,7 +955,7 @@ namespace FramePacing
       PreparePresent(sc, sync_interval, flags, _ReturnAddress(), wait_after);
       const auto present = [&](UINT interval, UINT present_flags) { return s.present_hook.stdcall<HRESULT>(sc, interval, present_flags); };
       if (!is_test && !FrameGeneration::IsActive()) FrameGeneration::OnInactive(sc);
-      const HRESULT hr = !is_test && FrameGeneration::IsActive() ? FrameGeneration::PresentPair(sc, flags, cb_luma_global_settings.ScenePeakWhite, present) : present(sync_interval, flags);
+      const HRESULT hr = !is_test && FrameGeneration::IsActive() ? FrameGeneration::PresentPair(sc, flags, cb_luma_global_settings.ScenePeakWhite, cb_luma_global_settings.UIPaperWhite, present) : present(sync_interval, flags);
       FinishPresent(hr, wait_after, is_test);
 #if DEVELOPMENT
       if (!is_test) FrameGeneration::OnFramePresented(sc);
@@ -977,7 +977,7 @@ namespace FramePacing
       PreparePresent(static_cast<IDXGISwapChain*>(sc), sync_interval, present_flags, _ReturnAddress(), wait_after);
       const auto present = [&](UINT interval, UINT flags) { return s.present1_hook.stdcall<HRESULT>(sc, interval, flags, present_parameters); };
       if (!is_test && !FrameGeneration::IsActive()) FrameGeneration::OnInactive(sc);
-      const HRESULT hr = !is_test && FrameGeneration::IsActive() ? FrameGeneration::PresentPair(sc, present_flags, cb_luma_global_settings.ScenePeakWhite, present) : present(sync_interval, present_flags);
+      const HRESULT hr = !is_test && FrameGeneration::IsActive() ? FrameGeneration::PresentPair(sc, present_flags, cb_luma_global_settings.ScenePeakWhite, cb_luma_global_settings.UIPaperWhite, present) : present(sync_interval, present_flags);
       FinishPresent(hr, wait_after, is_test);
 #if DEVELOPMENT
       if (!is_test) FrameGeneration::OnFramePresented(sc);
