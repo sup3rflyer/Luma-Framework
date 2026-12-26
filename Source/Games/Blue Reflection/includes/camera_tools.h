@@ -32,7 +32,7 @@ namespace CameraTools
    inline bool unlock_low_angles = true;    // Dynamically unlocks the game's strict low-angle camera pitch clamp via right stick
    inline bool smooth_follow = true;        // Modern critically-damped camera follow ease-in/ease-out & subtle look-ahead
    inline float smooth_follow_strength = 0.65f; // 0 = off, 1 = cinematic silky follow
-   inline bool cutscene_wiggle = true;      // Right stick looks around in cutscenes and glides back to the authored shot on release
+   inline bool cutscene_wiggle = false;     // Right stick looks around in cutscenes and glides back to the authored shot on release
    inline bool fix_stick_deadzones = true;  // Replaces game's sticky axial cross-deadzone on BOTH left & right sticks (fixes Common camera sticking!)
    inline bool dxr_collision = true;        // 16-ray DXR 1.1 frustum-envelope wall/floor/ceiling camera collision when DXR TLAS is active
    inline float free_cam_speed = 260.f;     // world units / sec (~2.6 m/s)
