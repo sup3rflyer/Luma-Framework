@@ -37,8 +37,8 @@ Delete the extracted files from the game folder:
 - **Native DLAA & Upscaling:** Supports **NVIDIA DLSS** (Transformer Preset K), **AMD FSR 3**, **AMD FSR 4**, and **Intel XeSS** with full motion vectors (characters, hair, cloth, and outlines).
 - **Multi-Vendor Frame Generation (100+ Hz displays):** Supports **Auto**, **NVIDIA DLSS-G** (RTX 40/50 + Windows HAGS), **AMD FidelityFX FG** (FSR 4 ML on RDNA 4, FSR 3.1 DX12/DX11 elsewhere), and **Intel XeSS-FG** with clean UI compositing and automatic bypass on menus, loading screens, and movies.
 
-### Visual Upgrades & Optional Ray Tracing
-- **Optional Hardware Ray Tracing (DXR 1.1):** **Ray Traced Reflections** and **Ray Traced GI & AO** (off by default — toggle in the **LUMA** settings tab).
+### Visual Upgrades & Hardware Ray Tracing
+- **Hardware Ray Tracing (DXR 1.1):** **Ray Traced Reflections** and **Ray Traced GI & AO** are enabled by default on DXR 1.1 GPUs (and fall back automatically on non-RT hardware). Toggle either option or adjust Upscale Mode in the **LUMA** Settings tab.
 - **Shadows & Lighting:** World-locked high-resolution shadows with distance blur and close-up cascade, improved ambient occlusion with pastel bounce light and contact shadows, volumetric fog & sunbeams, dynamic VFX & world lights, and smoother light shafts.
 - **Characters, Water & Post-Processing:** Smooth skin subsurface scattering and soft skin/toon shadow edges, tapered & steady cel outlines with fog blending, upgraded animated water and screen-space reflections, smoother clouds and bloom, full-resolution optical Depth of Field (plus cutscene DoF for ungraded shots), 16x anisotropic filtering, full-res freeze frames, extended view distance, crisp 4K vector fonts, and 4K UI layout polish.
 
@@ -74,7 +74,7 @@ Delete the extracted files from the game folder:
 
 - **First run with FSR 4:** The graphics driver compiles FSR 4 shaders on first activation, which can pause the game for ~30 seconds once; subsequent launches load from cache.
 - **Frame Generation unavailable:** Requires **Super Resolution** enabled and a display running at **100 Hz or higher**. NVIDIA DLSS-G requires an RTX 40/50 GPU with Windows *Hardware-Accelerated GPU Scheduling (HAGS)* enabled.
-- **Ray Tracing performance:** DXR Reflections and DXR GI have a high GPU cost at native 4K. Pair with **Quality** or **Balanced** Upscale Mode if your frame rate drops.
+- **Ray Tracing performance:** DXR Reflections and DXR GI are enabled by default on DXR 1.1 GPUs and have a high GPU cost at native 4K. On mid-range GPUs, switch **Upscale Mode** to **Quality** / **Balanced** or toggle either RT option off in **Settings → LUMA → Graphics**.
 - **Using a TexturePack / TranslationPack:** Fully compatible — this mod uses zero `.PAK` edits and includes 4K layout/UI support designed to pair seamlessly with high-resolution texture packs.
 - **Safe-mode / disabling graphics upgrades:** Create an empty file named `luma-upgrades.off` next to `Luma-Blue Reflection.addon` to disable buffer/shader upgrades while keeping window, controller, and QoL fixes active.
 

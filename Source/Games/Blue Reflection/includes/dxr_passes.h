@@ -20,9 +20,9 @@
 //  - Thread-safe immutable SharedTextureSet (shared_ptr held by in-flight jobs) + device execution mutex + neutral fallbacks
 namespace DXRPasses
 {
-   inline bool rt_reflections = false;
+   inline bool rt_reflections = true;
    inline bool rt_shadows = false;
-   inline bool rt_gi = false;
+   inline bool rt_gi = true;
    inline bool split_screen_ab = false; // Left half = vanilla raster, Right half = DXR (toggle with F8 in development builds)
    inline float sun_softness = 1.f;
    inline float gi_strength = 1.f;
@@ -3131,7 +3131,7 @@ namespace DXRPasses
             std::memset(out_params, 0, sizeof(float) * 44);
             out_params[0] = use_sh;
             out_params[1] = use_gi;
-            out_params[2] = gi_strength * AmbientOcclusion::bounce;
+            out_params[2] = gi_strength;
             out_params[3] = AmbientOcclusion::strength;
             out_params[4] = split_screen_ab ? 1.f : 0.f;
             out_params[5] = (ap.tex->sh_half_depth.srv11 && ap.tex->sh_half_normal.srv11) ? 1.f : 0.f;

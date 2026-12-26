@@ -1678,20 +1678,20 @@ namespace VfxLights
    inline void DrawSoftParticleSettings(reshade::api::effect_runtime* runtime)
    {
       if (ImGui::Checkbox("Soft Particles", &soft_particles)) reshade::set_config_value(runtime, NAME, "SoftParticles", soft_particles);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Glows, sparks, smoke and magic circles fade out softly where they touch characters, the floor and walls, instead of ending in a hard line.\nWorks with and without the lights above.");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Fades sparks, smoke, and magic effects smoothly where they meet characters, floors, and walls instead of cutting off sharply.");
+#if DEVELOPMENT
       if (!soft_particles) return;
       ImGui::Indent();
       if (ImGui::SliderFloat("Soft Particle Strength", &soft_particle_strength, 0.f, 1.f)) reshade::set_config_value(runtime, NAME, "SoftParticleStrength", soft_particle_strength);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("0 looks like the original.");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Strength of the soft intersection fade (0 = off).");
       DrawResetButton(soft_particle_strength, 1.f, "SoftParticleStrength", runtime);
       if (ImGui::SliderFloat("Fade at Characters (cm)", &soft_particle_char_cm, 1.f, 20.f, "%.1f")) reshade::set_config_value(runtime, NAME, "SoftParticleCharDist", soft_particle_char_cm);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("How far in front of a character effects start to fade out. Higher values take away glow that lies on the body.");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Fade distance in front of characters.");
       DrawResetButton(soft_particle_char_cm, 4.f, "SoftParticleCharDist", runtime);
       if (ImGui::SliderFloat("Fade at Scenery (cm)", &soft_particle_scene_cm, 2.f, 60.f, "%.1f")) reshade::set_config_value(runtime, NAME, "SoftParticleSceneDist", soft_particle_scene_cm);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("The same in front of the floor, walls and objects. It gets longer with the distance to the camera.");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Fade distance in front of floors, walls, and objects.");
       DrawResetButton(soft_particle_scene_cm, 15.f, "SoftParticleSceneDist", runtime);
       ImGui::Unindent();
-#if DEVELOPMENT
       ImGui::TextDisabled("%u shaders, %u soft draws, left alone: %u meshes, %u others", soft_particle_patched.load(), soft_particle_draws.load(), soft_particle_mesh_skipped.load(), soft_particle_state_skipped.load());
 #endif
    }
@@ -1699,19 +1699,19 @@ namespace VfxLights
    inline void DrawLightSettings(reshade::api::effect_runtime* runtime)
    {
       if (ImGui::Checkbox("Dynamic VFX & World Lights", &enabled)) reshade::set_config_value(runtime, NAME, "VfxLights", enabled);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Magic, attacks, fragments and other effects, and everything in the world that glows, light up the floor, walls and characters around them.");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Spells, fragments, and glowing world objects cast dynamic light onto nearby floors, walls, and characters.");
       if (!enabled) return;
       ImGui::Indent();
       if (ImGui::SliderFloat("VFX Light Strength", &strength, 0.f, 2.5f)) reshade::set_config_value(runtime, NAME, "VfxLightsStrength", strength);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("How much light effects give: spells, portals, fragments. 1 is as bright as the lights that the game itself places next to some of its spells.");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Brightness of light cast by spells, portals, and battle effects.");
       DrawResetButton(strength, 1.f, "VfxLightsStrength", runtime);
       if (ImGui::Checkbox("World Emissive Lights", &emissive_enabled)) reshade::set_config_value(runtime, NAME, "WorldEmissiveLights", emissive_enabled);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Vending machines, corals, traffic lights, ceiling lamps and other glowing surfaces light up what is around them.");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Glowing world surfaces such as lamps, vending machines, corals, and traffic lights illuminate nearby surroundings.");
       if (emissive_enabled)
       {
          ImGui::Indent();
          if (ImGui::SliderFloat("World Emissive Strength", &emissive_strength, 0.f, 2.5f)) reshade::set_config_value(runtime, NAME, "WorldEmissiveStrength", emissive_strength);
-         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("How much light glowing surfaces give. Doesn't change how bright they are themselves.");
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Brightness of light cast by glowing world surfaces.");
          DrawResetButton(emissive_strength, 1.f, "WorldEmissiveStrength", runtime);
          ImGui::Unindent();
       }

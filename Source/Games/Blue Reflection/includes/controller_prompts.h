@@ -889,9 +889,11 @@ namespace ControllerPrompts
          mode = LayoutMode(current);
          reshade::set_config_value(runtime, NAME, "ControllerPromptLayout", current);
       }
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("The button icons that the game shows. Changes immediately.\nAuto follows the connected controller, and prefers a PlayStation or Switch one if there are several.");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Chooses which controller button icons are shown in the UI. Changes take effect immediately.\nAuto detects your connected controller and prefers PlayStation or Switch when multiple controllers are present.");
+#if DEVELOPMENT
       const uint32_t found = uint32_t(std::popcount(matched_icons.load(std::memory_order_relaxed)));
       if (found && packs.load(std::memory_order_acquire)) ImGui::TextDisabled("%u of %u button icons found", found, uint32_t(icon_count));
       else ImGui::TextDisabled("No button icons found yet");
+#endif
    }
 }

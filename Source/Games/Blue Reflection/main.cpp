@@ -86,32 +86,32 @@ namespace
    };
    // Saved by key. All of them need the buffer upgrades
    constexpr Switch switches[] = {
-      { "SmoothLightShafts", "Smooth Light Shafts", "Light shafts without visible steps. Same length, brightness and colour as the original.\nWithout this, \"Light Shaft Contrast\" does nothing either.", &LightShafts::enabled },
-      { "CutsceneDepthOfField", "Cutscene Depth of Field", "Adds cinematic depth of field focused on the speaking or framed character in cutscene shots that the game leaves ungraded.\nGraded shots keep the original author's focus and aperture (with 4K focus-zone accuracy restored).", &CutsceneFocus::enabled },
-      { "SmoothClouds", "Smoother Clouds", "Draws the clouds in full detail, without steps, corners and rings. Shapes, movement and light stay the original's.", &Clouds::enabled },
-      { "SoftBloom", "Softer Bloom", "The glow of bright light fades out softly and further, instead of ending in a narrow halo. The amount of light stays the original's.", &Bloom::enabled },
-      { "ImprovedDepthOfField", "Improved Depth of Field", "Finer blur with less flicker. Focus and strength are the original's.", &DepthOfField::enabled },
-      { "AdaptiveDepthOfField", "Adaptive Depth of Field", "Adapts focus & blur to camera angle: clearer distant vistas when looking ahead, closer optical bokeh when looking down (strongest in The Common).", &DepthOfField::adaptive },
-      { "ImprovedShadows", "Improved Shadows", "Shadows reach the feet, and surfaces no longer shade themselves in stripes and triangles.", &Shadows::enabled },
-      { "ShadowDistanceBlur", "Shadow Distance Blur", "Shadows on both surroundings and characters get softer with the distance to what casts them.", &Shadows::distance_blur },
-      { "SharpCloseShadows", "Sharp Close Shadows", "A finer shadow map for what is close to the camera, where the game's covers a long distance, as in the Heartscape.\nRemoves the steps along the edges of shadows, and draws the objects that cast them once more.", &Shadows::close_up },
-      { "ImprovedAmbientOcclusion", "Improved Ambient Occlusion", "Fine, clean shade in corners and where things touch, instead of wide dark bands along walls and around feet.\nSurfaces also pass on rich pastel bounce light to surroundings and characters.", &AmbientOcclusion::enabled },
-      { "ContactShadows", "Contact Shadows", "Adds crisp full-resolution screen-space contact shadows under shoes, furniture legs, flowers, grass, and fingers.", &AmbientOcclusion::contact_shadows },
-      { "SoftSkinEdges", "Soft Skin Edges", "The edges of shadows on skin change warmly from light to dark, instead of in a hard red or green line.", &CharacterShading::soft_skin_edges },
-      { "SmoothToonEdges", "Smooth Toon Edges", "The steps between light and shadow on characters are drawn without jagged edges, and stay as sharp as they are. Very narrow highlights on cloth sparkle less.", &CharacterShading::smooth_toon_edges },
-      { "LimitHairGlints", "Limit Hair Glints", "Single strands of hair no longer flash in plain white. Ordinary highlights don't change.", &CharacterShading::limit_hair_glints },
-      { "ContinuousOutlines", "Tapered Outlines", "Smoothly tapers terminating character crease outlines to fine tips without flickering or blunt stubs while preserving full vanilla ink weight on outer silhouettes and exact DLAA motion vectors.", &CharacterShading::continuous_outlines },
-      { "SteadyOutlines", "Steady Outlines", "Distant sub-pixel outlines (< 0.9 px) stay smooth and fade gently instead of breaking into crawling dashes, while close/medium lines keep full ink opacity.", &CharacterShading::steady_outlines },
-      { "OutlineFogBlend", "Outline Fog Blend", "Blends distant character cel outlines 50% into the scene's height fog and atmospheric scattering so characters in haze stay grounded without pitch-dark ink.", &CharacterShading::outline_fog_blend_enabled },
-      { "SmoothSkinSSS", "Smooth Skin Subsurface", "Replaces the game's skin diffusion blur with a depth- and skin-mask-aware pass. Fixes ghost 'shell echo' outlines around hands, neck and jaw while keeping warm skin glow.", &PostUpgrades::smooth_skin_sss },
-      { "UpgradeReflections", "Upgraded Reflections", "Improves screen-space reflections and mip filtering so characters and sunlit rooms reflect cleanly on linoleum floors and water instead of turning into dark smudges.", &PostUpgrades::upgrade_reflections },
-      { "UpgradeWater", "Upgraded Water", "Adds layered animated ripples, shallow-edge clarity and soft sunlit sheen to water while preserving the pastel blue and lavender art direction.", &PostUpgrades::upgrade_water },
-      { "AlwaysAnimateWater", "Always Animate Water", "Keeps pool, river, and stream water continuously animated across cutscene camera shots where the game freezes water scroll.", &PostUpgrades::always_animate_water },
-      { "FullResFreezeFrames", "Full-Resolution Freeze Frames", "Upgrades low-resolution (960x540) cutscene freeze-frame effects and school room-transition freeze frames to full native resolution with HDR highlights.", &FreezeFrame::enabled },
-      { "CameraFadeSphere", "Per-Pixel Camera Fade Sphere", "Replaces whole-object camera popping/fading on stage & grass geometry with a smooth 3D per-pixel dissolve around the camera lens (near plane to ~80 cm) without affecting characters, water, or forward glass.", &Shadows::camera_fade_sphere },
-      { "ExtendedViewDistance", "Extended View Distance (No Mountain Clip)", "Extends the camera far clip plane (up to 4 km) so distant mountains and skyline vistas on the rooftop and outdoors never clip out.", &CameraTools::extended_far_clip },
-      { "BattleDepthPrecision", "Battle Depth Precision (Near Plane)", "Moves the near plane of the battle camera out while nothing is close to it, which reduces flickering between surfaces in the background.", &DepthPrecision::enabled },
-      { "VolumetricFog", "Volumetric Fog", "Replaces the sharp distance fog cutoff line with a C2-smooth onset and adds half-res shadow-marched volumetric sunbeams and shadowed atmospheric haze.", &VolumetricFog::enabled },
+      { "SmoothLightShafts", "Smooth Light Shafts", "Smooths light shafts to eliminate visible banding steps while preserving their original color and intensity.", &LightShafts::enabled },
+      { "CutsceneDepthOfField", "Cutscene Depth of Field", "Adds subtle depth of field focused on the active character in cutscene shots that have none. Existing cutscene blur is preserved.", &CutsceneFocus::enabled },
+      { "SmoothClouds", "Smoother Clouds", "Renders sky clouds with finer detail and smooth lighting transitions.", &Clouds::enabled },
+      { "SoftBloom", "Softer Bloom", "Creates a softer, wider glow around bright lights while keeping the same overall brightness.", &Bloom::enabled },
+      { "ImprovedDepthOfField", "Improved Depth of Field", "Higher-resolution depth of field with smoother blur and less edge flicker.", &DepthOfField::enabled },
+      { "AdaptiveDepthOfField", "Adaptive Depth of Field", "Adjusts focus and blur with camera angle: clearer vistas when looking ahead, softer bokeh when looking down.", &DepthOfField::adaptive },
+      { "ImprovedShadows", "Improved Shadows", "Higher-precision, steady shadows with clean contact at characters' feet and no striped self-shadowing.", &Shadows::enabled },
+      { "ShadowDistanceBlur", "Shadow Distance Blur", "Softens shadows naturally the farther they are cast from an object.", &Shadows::distance_blur },
+      { "SharpCloseShadows", "Sharp Close Shadows", "Uses a higher-resolution shadow cascade for nearby objects and characters.", &Shadows::close_up },
+      { "ImprovedAmbientOcclusion", "Improved Ambient Occlusion", "Adds clean contact shading in corners and crevices along with subtle indirect bounce light.", &AmbientOcclusion::enabled },
+      { "ContactShadows", "Contact Shadows", "Adds crisp fine-scale contact shadows under shoes, furniture, foliage, and hands.", &AmbientOcclusion::contact_shadows },
+      { "SoftSkinEdges", "Soft Skin Edges", "Softens shadow transitions on character skin into warm tones instead of harsh red or green bands.", &CharacterShading::soft_skin_edges },
+      { "SmoothToonEdges", "Smooth Toon Edges", "Anti-aliases cel-shading light boundaries on characters and reduces shimmer on fine cloth highlights.", &CharacterShading::smooth_toon_edges },
+      { "LimitHairGlints", "Limit Hair Glints", "Prevents extreme bright flashing on individual strands of hair while keeping normal highlights intact.", &CharacterShading::limit_hair_glints },
+      { "ContinuousOutlines", "Tapered Outlines", "Tapers internal character crease outlines to fine tips instead of blunt ends.", &CharacterShading::continuous_outlines },
+      { "SteadyOutlines", "Steady Outlines", "Fades thin distant character outlines smoothly instead of breaking into dashed lines.", &CharacterShading::steady_outlines },
+      { "OutlineFogBlend", "Outline Fog Blend", "Blends distant character outlines into atmospheric fog so characters sit naturally in hazy scenes.", &CharacterShading::outline_fog_blend_enabled },
+      { "SmoothSkinSSS", "Smooth Skin Subsurface", "Softens skin lighting cleanly without ghosting artifacts around hands, neck, and jaw.", &PostUpgrades::smooth_skin_sss },
+      { "UpgradeReflections", "Upgraded Reflections", "Improves screen-space reflections on floors and water for cleaner, sharper reflected details.", &PostUpgrades::upgrade_reflections },
+      { "UpgradeWater", "Upgraded Water", "Adds layered animated ripples, clearer shallow edges, and soft sunlit reflections to water.", &PostUpgrades::upgrade_water },
+      { "AlwaysAnimateWater", "Always Animate Water", "Keeps pools, rivers, and streams smoothly animated during cutscenes.", &PostUpgrades::always_animate_water },
+      { "FullResFreezeFrames", "Full-Resolution Freeze Frames", "Renders cutscene and room-transition freeze frames at full native resolution.", &FreezeFrame::enabled },
+      { "CameraFadeSphere", "Per-Pixel Camera Fade Sphere", "Smoothly dissolves nearby scenery and grass when the camera moves close instead of popping entire objects out.", &Shadows::camera_fade_sphere },
+      { "ExtendedViewDistance", "Extended View Distance", "Extends the far draw plane so distant mountains and outdoor skylines never clip out.", &CameraTools::extended_far_clip },
+      { "BattleDepthPrecision", "Battle Depth Precision", "Reduces background surface flickering in battles. May clip spell effects that pass very close to the camera.", &DepthPrecision::enabled },
+      { "VolumetricFog", "Volumetric Fog", "Adds smooth atmospheric haze and 3D volumetric sunbeams through windows, pillars, and trees.", &VolumetricFog::enabled },
    };
 }
 
@@ -1029,7 +1029,7 @@ public:
             if (upscale_disabled) ImGui::BeginDisabled();
             if (ImGui::Combo("Upscale Mode", &RenderScale::chosen, RenderScale::names, RenderScale::ModeCount)) reshade::set_config_value(runtime, NAME, "UpscaleMode", RenderScale::chosen);
             if (upscale_disabled) ImGui::EndDisabled();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Native mode keeps the full resolution with native anti-aliasing. It replaces the game's FXAA.\nThe other modes draw the 3D scene smaller and upscale it to the output resolution. Faster, with a little less fine detail.\nThe width and height are divided by 1.5 (Quality), 1.7 (Balanced), 2 (Performance) or 3 (Ultra Performance).");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Controls the internal 3D render resolution for Super Resolution.\nDLAA (Native) renders at full resolution with native anti-aliasing. Quality, Balanced, Performance, and Ultra Performance render lower and upscale for higher frame rates.");
             const char* const sr_problem = RenderScale::failed && RenderScale::chosen != RenderScale::Native ? RenderScale::status
                : device_data.sr_implementations_instances.empty() ? "(no Super Resolution available)"
                : device_data.sr_type == SR::Type::None ? "(needs Super Resolution)"
@@ -1073,7 +1073,7 @@ public:
                }
                ImGui::EndCombo();
             }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Shows a calculated picture between every two frames: 120 per second from a game at 60 fps. Motion gets smoother, and input reacts slightly later.\nSupports NVIDIA DLSS-G, AMD FidelityFX (FSR 4 / FSR 3.1), and Intel XeSS-FG.\nNeeds Super Resolution and a display with 100 Hz or more. While it is on, the Present Mode and the FPS limit are not used.");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Generates an interpolated frame between rendered frames for smoother motion on 100+ Hz displays (adds slight input latency).\nSupports NVIDIA DLSS-G, AMD FidelityFX (FSR 4 / FSR 3.1), and Intel XeSS-FG. Requires Super Resolution enabled.");
             if (frame_generation_problem) ImGui::EndDisabled();
             if (const char* const note = frame_generation_problem ? frame_generation_problem : NativeSettingsUI::FrameGenerationNote(device_data))
             {
@@ -1092,7 +1092,7 @@ public:
                   device_data.cb_luma_global_settings_dirty = true;
                   reshade::set_config_value(runtime, NAME, "HDRHighlights", settings.HDRHighlights);
                }
-               if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("How bright everything gets that is cut off at white in SDR: sky, sunlit surfaces, light. 1 is the brightness the game calculates, 0 is the SDR image.");
+               if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Controls brightness of HDR highlights above paper white (sky, sunlight, specular reflections). 0 matches SDR.");
                DrawResetButton(settings.HDRHighlights, default_luma_global_game_settings.HDRHighlights, "HDRHighlights", runtime);
 
                if (ImGui::SliderFloat("HDR Effects Glow", &settings.HDREffects, 0.f, 3.f))
@@ -1100,14 +1100,14 @@ public:
                   device_data.cb_luma_global_settings_dirty = true;
                   reshade::set_config_value(runtime, NAME, "HDREffects", settings.HDREffects);
                }
-               if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("How much light sources glow: fragments, magic, sparks, and the crystals, flowers and signs of the Heartscape. They keep their colour, and hot cores are white.\n0 is no more light than other bright things get.");
+               if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Controls extra HDR brightness on glowing spells, fragments, sparks, and luminous Heartscape elements.");
                DrawResetButton(settings.HDREffects, default_luma_global_game_settings.HDREffects, "HDREffects", runtime);
 
-               draw_checkbox("HDR Videos", VideoHDR::enabled, "VideoHDR", "The pre-rendered videos are SDR. This makes their lights and whites brighter. Everything else in them stays as it is.");
+               draw_checkbox("HDR Videos", VideoHDR::enabled, "VideoHDR", "Enhances bright highlights in pre-rendered movies for HDR displays.");
                if (VideoHDR::enabled)
                {
                   ImGui::Indent();
-                  draw_slider("HDR Videos Strength", VideoHDR::strength, 0.f, 2.f, 1.f, "VideoHDRStrength", "How much brighter. 0 is the SDR video.");
+                  draw_slider("HDR Videos Strength", VideoHDR::strength, 0.f, 2.f, 1.f, "VideoHDRStrength", "Intensity of HDR highlight boost on pre-rendered movies (0 = SDR).");
                   ImGui::Unindent();
                }
             }
@@ -1131,7 +1131,7 @@ public:
                ImGui::TextDisabled(DXRPasses::init_failed ? "Unavailable, nothing below has an effect: %s" : "Starts with the next 3D scene (%s)", status.c_str());
             }
             draw_checkbox("Ray Traced Reflections (DXR)", DXRPasses::rt_reflections, "DXRReflections",
-               "Replaces screen-space reflections with full 360-degree hardware ray traced reflections (static room + skinned characters). Eliminates SSR holes, border cutoffs, and silhouettes.");
+               "Hardware ray-traced reflections on floors, glass, and water, including off-screen scenery and characters.");
             if (DXRPasses::rt_reflections)
             {
                ImGui::Indent();
@@ -1139,7 +1139,7 @@ public:
                ImGui::Unindent();
             }
             draw_checkbox("Ray Traced GI & AO (DXR)", DXRPasses::rt_gi, "DXRGI",
-               "Replaces screen-space AO with hardware ray traced global illumination & geometric RTAO (true 360-degree Kishida pastel color bounce, zero flat-surface halos).");
+               "Hardware ray-traced global illumination and ambient occlusion for natural indirect lighting and color bounce.");
             if (DXRPasses::rt_gi)
             {
                ImGui::Indent();
@@ -1149,7 +1149,7 @@ public:
             if (DXRPasses::AnyEnabled())
             {
                draw_slider("DXR 360-Degree Keep Radius", CullingFix::keep_radius_m, 0.f, 35.f, 18.f, "DXRCullKeepRadius",
-                  "Keeps walls, doors, trees, and NPCs within this radius behind/beside the camera un-culled so RT Reflections & RTGI see complete 360-degree geometry from frame 1 (0 = vanilla frustum culling).", "%.0f m");
+                  "Keeps nearby scenery and characters behind the camera loaded so ray-traced reflections and lighting stay complete.", "%.0f m");
             }
             ImGui::Spacing();
          }
@@ -1167,7 +1167,7 @@ public:
                {
                   ImGui::Indent();
                   draw_slider("Shadow Softness", Shadows::softness, 0.5f, 3.f, 1.f, "ShadowSoftness",
-                     "How wide the edges of shadows are. Below 1 the resolution of the shadow maps sets the limit in many places.");
+                     "Controls the softness of shadow edges.");
                   ImGui::Unindent();
                }
                draw_switch(&Shadows::close_up);
@@ -1177,16 +1177,19 @@ public:
             ImGui::Spacing();
             ImGui::TextDisabled("Ambient Occlusion & Bounce");
             draw_switch(&AmbientOcclusion::enabled, !dxr_gi_on, dxr_gi_on ? "(replaced by DXR RTGI)" : nullptr);
-            if (AmbientOcclusion::enabled || dxr_gi_on)
+            if (AmbientOcclusion::enabled && !dxr_gi_on)
             {
                ImGui::Indent();
-               draw_slider("Ambient Occlusion Strength", AmbientOcclusion::strength, 0.f, 2.f, 1.f, "AmbientOcclusionStrength",
-                  "How dark corners and contacts get (applies to both screen-space AO and DXR RTAO).");
                draw_slider("Bounce Light", AmbientOcclusion::bounce, 0.f, 2.f, 1.f, "BounceLight",
-                  "How much light and colour surfaces pass on to what is next to them (scales both screen-space bounce and DXR RTGI). 0 is none.");
-               draw_switch(&AmbientOcclusion::contact_shadows, true, dxr_sh_on ? "(micro-contact AO active; sun CS replaced by RT Shadows)" : nullptr);
+                  "Controls indirect color bounce intensity for screen-space AO (0 = off).");
                ImGui::Unindent();
             }
+            if (AmbientOcclusion::enabled || dxr_gi_on)
+            {
+               draw_slider("Ambient Occlusion Strength", AmbientOcclusion::strength, 0.f, 2.f, 1.f, "AmbientOcclusionStrength",
+                  "Controls shadow darkness in corners and contact points (applies to both screen-space AO and DXR RTAO).");
+            }
+            draw_switch(&AmbientOcclusion::contact_shadows, true, dxr_sh_on ? "(micro-contact AO active)" : nullptr);
 
             ImGui::Spacing();
             ImGui::TextDisabled("Dynamic World & Spell Lights");
@@ -1199,9 +1202,9 @@ public:
             {
                ImGui::Indent();
                draw_slider("Volumetric Sunbeams", VolumetricFog::shaft_strength, 0.f, 2.5f, 1.f, "VolumetricFogShafts",
-                  "Intensity of 3D shadow-marched volumetric sunbeams streaming through windows, pillars, and trees.");
+                  "Intensity of 3D volumetric sunbeams streaming through windows, pillars, and trees.");
                draw_slider("Fog Shadow Contrast", VolumetricFog::shadow_contrast, 0.f, 1.5f, 1.f, "VolumetricFogShadowContrast",
-                  "How strongly atmospheric fog dims in shadowed areas relative to sunlit volumes.");
+                  "Controls how strongly atmospheric fog darkens in shadowed areas.");
                ImGui::Unindent();
             }
             draw_switch(&LightShafts::enabled);
@@ -1209,7 +1212,7 @@ public:
             {
                ImGui::Indent();
                draw_slider("Light Shaft Contrast", LightShafts::contrast, 1.f, 2.5f, 1.5f, "LightShaftContrast",
-                  "How clearly the rays stand out from the gaps between them. 1 is the original's contrast. The light as a whole stays the same.");
+                  "Controls how distinctly light shafts stand out from surrounding gaps (1 = original).");
                ImGui::Unindent();
             }
             draw_switch(&Clouds::enabled);
@@ -1219,7 +1222,7 @@ public:
          // 4. Reflections, Water & Post-Processing
          if (ImGui::CollapsingHeader("Reflections, Water & Post-Processing"))
          {
-            draw_switch(&PostUpgrades::upgrade_reflections, true, dxr_refl_on ? "(DXR active; SSR mip upgrade on)" : nullptr);
+            draw_switch(&PostUpgrades::upgrade_reflections, true, dxr_refl_on ? "(DXR Reflections active)" : nullptr);
             draw_switch(&PostUpgrades::upgrade_water);
             draw_switch(&PostUpgrades::always_animate_water);
             ImGui::Spacing();
@@ -1228,7 +1231,7 @@ public:
             {
                ImGui::Indent();
                draw_slider("Bloom Spread", Bloom::spread, 0.f, 1.f, 0.5f, "BloomSpread",
-                  "How much of the glow leaves the narrow halo of the original. 0 is the original.");
+                  "Controls how softly and widely bright light blooms outward (0 = original).");
                ImGui::Unindent();
             }
             draw_switch(&DepthOfField::enabled);
@@ -1237,9 +1240,9 @@ public:
                ImGui::Indent();
                draw_switch(&DepthOfField::adaptive);
                draw_slider("Depth of Field Size", DepthOfField::size, 0.25f, 1.5f, 1.f, "DepthOfFieldSize",
-                  "How large the blur is. 1 looks like the game at 1080p. The game itself blurs half as much at 4K, which is 0.5 here.");
+                  "Scales blur radius. 1.0 matches the original 1080p appearance at any resolution.");
                draw_slider("Depth of Field Bokeh", DepthOfField::bokeh, 0.f, 1.f, 0.85f, "DepthOfFieldBokeh",
-                  "Optical lens bokeh strength. Uses smooth circular lens blur in the real world and crisp rounded hexagonal bokeh in the Common.\n0 is a pure smooth blur everywhere.");
+                  "Controls optical lens bokeh character (circular blur in the real world, rounded hexagonal bokeh in the Common; 0 = pure smooth blur).");
                ImGui::Unindent();
             }
             draw_switch(&CutsceneFocus::enabled);
@@ -1247,7 +1250,7 @@ public:
             {
                ImGui::Indent();
                draw_slider("Cutscene Depth of Field Strength", CutsceneFocus::strength, 0.f, 2.f, 1.f, "CutsceneDofStrength",
-                  "How much is blurred in the shots that the game leaves without depth of field. Shots that have one keep the original's.");
+                  "Blur strength for cutscene shots that don't have built-in depth of field.");
                if (ImGui::Button("Reload Cutscene Depth of Field File")) CutsceneFocus::reload_overrides = true;
                ImGui::Unindent();
             }
@@ -1280,10 +1283,8 @@ public:
          ImGui::Spacing();
          VectorFonts::DrawImGuiSettings(runtime);
          ImGui::Spacing();
-         draw_checkbox("Fix School Map HUD Overlap", DebugTools::fix_school_map_hud, "FixSchoolMapHud",
-            "Suppresses the overlapping field exploration control prompt in the bottom-right corner while the School Map overlay is open.");
          draw_checkbox("Hide HUD (F10)", DebugTools::hide_hud, nullptr,
-            "Hides the game's HUD & overlays for clean screenshots and inspection (toggle anytime with F10). Not saved across restarts.");
+            "Hides the in-game HUD and overlays for screenshots (toggle anytime with F10). Not saved across restarts.");
          ImGui::Spacing();
       }
 
@@ -1292,7 +1293,7 @@ public:
       {
          ImGui::TextDisabled("Movement");
          draw_checkbox("Sprint (Hold Shift / RT, or Tap L3)", QoLTools::sprint_enabled, "QoLSprint",
-            "Lets Hinako sprint across both School and The Common by holding Shift or Right Trigger, or tapping L3 to toggle. Run animation speed scales naturally.");
+            "Lets Hinako sprint across School and The Common by holding Shift or Right Trigger, or tapping L3 to toggle.");
          if (QoLTools::sprint_enabled)
          {
             ImGui::Indent();
@@ -1301,40 +1302,40 @@ public:
             ImGui::Unindent();
          }
          draw_checkbox("True 360-Degree Movement & Camera Deadzone Fix", QoLTools::smooth_360_movement, "QoL360Movement",
-            "Replaces the game's sticky axial cross-deadzone on BOTH left stick (Hinako 360-degree movement) and right stick (Common camera rotation) with a smooth circular radial deadzone.");
+            "Uses smooth 360-degree circular deadzones on both analog sticks for more responsive movement and camera control.");
          draw_checkbox("Sync Walk & Run Cycles (Fix Foot Sliding)", QoLTools::fix_foot_slide, "QoLFootSlideFix",
-            "Matches Hinako's walk and run animation playback speeds to her true ground velocity in both School and The Common, removing vanilla's 1.0x floor and Common ice-skating.");
+            "Matches walk and run animation speed to movement speed to prevent foot sliding.");
 
          ImGui::Spacing();
          ImGui::TextDisabled("Cutscenes & Battles");
          draw_checkbox("Cutscene Autoplay (RB in Cutscenes / F7)", QoLTools::cutscene_autoplay, "QoLCutsceneAutoplay",
-            "Automatically advances cutscene dialogue after text and voice finish (toggle with RB during cutscenes/dialogue, or F7 anytime). Non-voiced lines wait proportionally to text length; always pauses on choices.");
+            "Automatically advances cutscene dialogue after text and voice finish (RB in cutscenes or F7 anytime). Always pauses on choices.");
          if (QoLTools::cutscene_autoplay)
          {
             ImGui::Indent();
             draw_slider("Autoplay Pauses", QoLTools::autoplay_delay_sec, 0.2f, 4.0f, 1.0f, "QoLAutoplayDelay", nullptr, "%.2fx");
             draw_checkbox("Autoplay On-Screen Indicator", QoLTools::autoplay_indicator, "QoLAutoplayIndicator",
-               "Shows an AUTO badge in the top right corner during dialogue. Its diamond fills up until the next line, and pulses while a voice is speaking.");
+               "Shows an AUTO badge in the top-right corner during dialogue.");
             ImGui::Unindent();
          }
          draw_checkbox("Faster Battles (F6 / RB in Battle, Hold RT)", QoLTools::battle_speed_enabled, "QoLBattleSpeed",
-            "Speeds up combat only (toggle with RB in battle or F6, or hold RT during battle to temporarily fast-forward). Exploration, cutscenes, victory animation, and results stay at normal speed.");
+            "Speeds up combat (toggle with RB in battle or F6, or hold RT to fast-forward). Exploration, cutscenes, and victory screens stay at normal speed.");
          ImGui::Indent();
          draw_slider("Battle Speed", QoLTools::battle_speed_scale, 1.0f, 2.5f, 1.5f, "QoLBattleSpeedScale", nullptr, "%.2fx");
          draw_checkbox("Battle Speed Timeline Indicator", QoLTools::battle_speed_indicator, "QoLBattleSpeedIndicator",
-            "Shows a compact speed badge to the right of the battle timeline whenever battle fast-forward is active.");
+            "Shows a speed badge next to the battle timeline while battle fast-forward is active.");
          ImGui::Unindent();
          draw_checkbox("Skip Any FMV (Esc / Space / Start / B)", QoLTools::skip_fmv, "QoLSkipFMV",
-            "Allows cleanly skipping all pre-rendered FMVs including unskippable intro/story movies.");
+            "Allows skipping any pre-rendered movie with Esc, Space, Start, or B.");
 
          ImGui::Spacing();
          ImGui::TextDisabled("Loading, Draw Distance & Audio");
          draw_checkbox("Faster Loading", FastLoad::enabled, "FastLoad",
-            "Unpacks rooms with up to 8 threads instead of one. The game's own code does the work, and the data is the same.");
+            "Loads areas faster using multiple CPU threads.");
          draw_checkbox("Skip Startup Logos", QoLTools::skip_startup_logos, "QoLSkipLogos",
-            "Goes straight to the title once loading has finished (about 6 seconds faster). Applies from the next launch.");
+            "Skips publisher and developer logo screens on launch. Takes effect on the next start.");
          draw_checkbox("Extended NPC & Effect Draw Distance", QoLTools::extended_draw_distance, "QoLDrawDistance",
-            "Characters, objects and effects appear farther away than the game's own limit (usually 100 m).");
+            "Increases the distance at which NPCs, props, and effects remain visible.");
          if (QoLTools::extended_draw_distance)
          {
             ImGui::Indent();
@@ -1342,7 +1343,7 @@ public:
             ImGui::Unindent();
          }
          draw_checkbox("Mute in Background", QoLTools::mute_in_background, "QoLMuteInBackground",
-            "Mutes the game while another application has focus.");
+            "Mutes game audio while another window has focus.");
          ImGui::Spacing();
       }
 
@@ -1355,7 +1356,7 @@ public:
          {
             if (CameraTools::free_cam) CameraTools::ResetFreeCam();
          }
-         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Full 6-DOF Free Camera (toggle anytime with F9 or clicking L3+R3 together; mutes game controller & keyboard input while active).\nKeyboard: I/K/J/L or Numpad 8/5/4/6 = move, U/O or Numpad 7/9 = down/up, Arrow Keys = look, Shift = fast, Ctrl = slow.\nGamepad: Left Stick = move, Right Stick = look, RT/LT = up/down, RB/LB = zoom in/out, D-Pad Left/Right = tilt, D-Pad Up/Down = FOV, R3 = reset zoom/FOV/tilt.");
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Full 6-DOF Free Camera (toggle with F9 or L3+R3).\nKeyboard: I/K/J/L or Numpad 8/5/4/6 = move, U/O or Numpad 7/9 = down/up, Arrow Keys = look, Shift = fast, Ctrl = slow.\nGamepad: Left Stick = move, Right Stick = look, RT/LT = up/down, RB/LB = zoom in/out, D-Pad Left/Right = tilt, D-Pad Up/Down = FOV, R3 = reset.");
          if (!cam_hook_ok)
          {
             ImGui::EndDisabled();
@@ -1367,13 +1368,13 @@ public:
             ImGui::Indent();
             draw_slider("Free Cam Speed", CameraTools::free_cam_speed, 40.f, 1000.f, 260.f, "FreeCamSpeed", nullptr, "%.0f");
             draw_checkbox("Restore Hidden Scenery in Free Cam", CullingFix::restore_rail_walls_in_freecam, "FreeCamRestoreRailWalls",
-               "Shows walls and scenery that the game hides for its own fixed camera while Free Cam is active.");
+               "Shows walls and scenery that are normally hidden behind the fixed camera while Free Cam is active.");
             if (ImGui::Button("Snap Free Cam to Game Camera")) CameraTools::ResetFreeCam();
             ImGui::Unindent();
          }
 
          draw_checkbox("Smoother Camera", CameraTools::smooth_follow, "CameraSmoothFollow",
-            "Critically-damped camera follow smoothing with soft ease-in/ease-out.");
+            "Smooths gameplay camera movement with gentle acceleration and deceleration.");
          if (CameraTools::smooth_follow)
          {
             ImGui::Indent();
@@ -1381,16 +1382,16 @@ public:
             ImGui::Unindent();
          }
          draw_checkbox("Unlock Low-Angle Camera (Gamepad)", CameraTools::unlock_low_angles, "CameraUnlockLowAngles",
-            "Smoothly lets the controller right stick tilt past the game's low-angle clamp and wiggle fixed-camera rooms while always pivoting around Hinako (click R3 to reset).");
+            "Allows tilting the camera lower than the game's built-in angle limit with the right stick (click R3 to reset).");
          draw_checkbox("Cutscene Look-Around (Right Stick)", CameraTools::cutscene_wiggle, "CameraCutsceneWiggle",
-            "Lets the controller right stick gently look around in cutscenes. The camera glides back to the original shot when you let go (click R3 to return at once).");
+            "Lets you gently look around during cutscenes with the right stick. Glides back on release (click R3 to reset immediately).");
          if (buffer_upgrades) draw_switch(&Shadows::camera_fade_sphere);
 
          ImGui::Spacing();
          draw_slider("Camera Zoom Distance", CameraTools::zoom_scale, 0.05f, 2.0f, 1.f, "CameraZoomScale",
-            "Scales gameplay camera distance (pull down to 0.05x for close-up / first-person view).", "%.2fx");
+            "Adjusts gameplay camera distance (down to 0.05x for close-up / first-person view).", "%.2fx");
          draw_slider("Camera Low-Angle Offset", CameraTools::eye_height_offset, -120.f, 120.f, 0.f, "CameraEyeHeightOffset",
-            "Lowers or raises the gameplay camera past the game's built-in low-angle restriction.", "%.0f cm");
+            "Raises or lowers gameplay camera height.", "%.0f cm");
          draw_slider("Camera Target Height", CameraTools::target_height_offset, -80.f, 80.f, 0.f, "CameraTargetHeightOffset", nullptr, "%.0f cm");
          draw_slider("Camera FOV Offset", CameraTools::fov_offset_deg, -30.f, 45.f, 0.f, "CameraFovOffsetDeg", nullptr, "%+.1f deg");
          ImGui::Spacing();
@@ -1401,6 +1402,8 @@ public:
    void DrawImGuiDevSettings(DeviceData& device_data) override
    {
       ImGui::Checkbox("Smooth Shading Ramps", &ramp_upgrades);
+      if (ImGui::Checkbox("Fix School Map HUD Overlap", &DebugTools::fix_school_map_hud))
+         reshade::set_config_value(nullptr, NAME, "FixSchoolMapHud", DebugTools::fix_school_map_hud);
       ImGui::Checkbox("Log Buffer Report (slow)", &BufferReport::enabled);
       ImGui::Checkbox("DXR Split-Screen A/B (F8: Left=Vanilla, Right=DXR)", &DXRPasses::split_screen_ab);
       if (ImGui::Checkbox("Experimental: Hybrid RT Shadows (DXR)", &DXRPasses::rt_shadows))

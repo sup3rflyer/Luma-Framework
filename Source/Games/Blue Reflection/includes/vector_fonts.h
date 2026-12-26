@@ -805,14 +805,16 @@ namespace VectorFonts
    inline void DrawImGuiSettings(reshade::api::effect_runtime* runtime)
    {
       if (ImGui::Checkbox("Sharp Native Text", &text_resolution_enabled)) reshade::set_config_value(runtime, NAME, "TextResolution", text_resolution_enabled);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Draws text at the resolution of the screen instead of at 1080p. Changes with the next text that is shown.");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Renders dialogue and UI text at native display resolution instead of upscaling from 1080p.");
+#if DEVELOPMENT
       if (text_resolution_enabled)
       {
          ImGui::Indent();
          if (ImGui::Checkbox("Exact Letter Shapes", &exact_glyphs_enabled)) reshade::set_config_value(runtime, NAME, "ExactGlyphs", exact_glyphs_enabled);
-         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Letters keep their exact size and height above the line, instead of being rounded to 1080p pixels. Needs an output above 1080p.");
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Preserves sub-pixel glyph sizing and baseline alignment above 1080p.");
          ImGui::Unindent();
       }
+#endif
    }
 
    // For the interface and the dev tools, like "squashed 3, small 12"

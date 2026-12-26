@@ -1535,9 +1535,9 @@ namespace FramePacing
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
          ImGui::SetTooltip(
-            "VSync: Synchronizes frames to your display with low input latency (SyncInterval=1, MaxFrameLatency=1). Recommended for fixed-refresh displays.\n"
-            "VRR / Unlocked: Disables VSync with guarded tearing and an optional high-precision FPS limit. Best for G-Sync / FreeSync displays.\n"
-            "Original: Passes the game's Present calls through untouched.");
+            "VSync: Low-latency display sync. Best for fixed-refresh displays.\n"
+            "VRR / Unlocked: Disables VSync with an optional FPS cap. Best for G-Sync and FreeSync displays.\n"
+            "Original: Uses the game's built-in presentation mode.");
       }
 
       if (present_mode == PresentMode::VrrTearingPaced)
@@ -1554,7 +1554,7 @@ namespace FramePacing
          }
          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          {
-            ImGui::SetTooltip("Frame rate cap used in VRR / Unlocked mode (0 = Unlimited, 30..240 FPS).");
+            ImGui::SetTooltip("Frame rate cap in VRR / Unlocked mode (0 = Unlimited, 30-240 FPS).");
          }
          DrawResetButton(fps_limit, 60.f, "FramePacingFpsLimit", runtime);
          ImGui::Unindent();
@@ -1566,7 +1566,7 @@ namespace FramePacing
       }
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
-         ImGui::SetTooltip("Shows the loading icon sooner (0.25s instead of 1s) so brief loads don't feel longer than they are.");
+         ImGui::SetTooltip("Displays the loading icon sooner during area transitions.");
       }
 
       const auto& s = Get();

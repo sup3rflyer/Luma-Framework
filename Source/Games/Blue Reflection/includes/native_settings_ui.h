@@ -709,13 +709,13 @@ namespace NativeSettingsUI
             s.confirm = true;
             c.settings.push_back(s);
          }
-         c.settings.push_back(MakeToggle("DXRReflections", "Ray Traced Reflections", "Full 360-degree hardware ray traced reflections on floors, glass, and water. High GPU cost.", &DXRPasses::rt_reflections, false));
+         c.settings.push_back(MakeToggle("DXRReflections", "Ray Traced Reflections", "Hardware ray-traced reflections on floors, glass, and water. High GPU cost.", &DXRPasses::rt_reflections, true));
          c.settings.back().note = &DXRNote;
-         c.settings.push_back(MakeToggle("DXRGI", "Ray Traced GI & AO", "Hardware ray traced global illumination and geometric ambient occlusion with 360-degree bounce light. High GPU cost.", &DXRPasses::rt_gi, false));
+         c.settings.push_back(MakeToggle("DXRGI", "Ray Traced GI & AO", "Hardware ray-traced global illumination and ambient occlusion for natural indirect lighting. High GPU cost.", &DXRPasses::rt_gi, true));
          c.settings.back().note = &DXRNote;
          c.settings.push_back(MakeToggle("VolumetricFog", "Volumetric Fog", "Smooth atmospheric haze and 3D volumetric sunbeams through windows, pillars, and trees.", &VolumetricFog::enabled, true));
-         c.settings.push_back(MakeToggle("VfxLights", "VFX & World Lights", "Spells, battle effects, portals, and glowing surfaces dynamically light up nearby floors and characters.", &VfxLights::enabled, true));
-         c.settings.push_back(MakeToggle("QoLDrawDistance", "Extended Draw Distance", "Increases NPC, prop, and effect visibility distance beyond the game's 100 m limit. Moderate GPU/CPU cost outdoors.", &QoLTools::extended_draw_distance, true));
+         c.settings.push_back(MakeToggle("VfxLights", "VFX & World Lights", "Spells, battle effects, portals, and glowing surfaces dynamically illuminate nearby floors and characters.", &VfxLights::enabled, true));
+         c.settings.push_back(MakeToggle("QoLDrawDistance", "Extended Draw Distance", "Increases NPC, prop, and effect visibility distance outdoors. Moderate GPU/CPU cost.", &QoLTools::extended_draw_distance, true));
       }
 
       {
@@ -859,7 +859,7 @@ namespace NativeSettingsUI
             default: return "Speeds up combat only (RB to toggle, or hold RT).";
             }
          };
-         c.settings.push_back(MakeToggle("CameraSmoothFollow", "Smoother Camera", "Critically-damped camera follow smoothing with soft ease-in/ease-out.", &CameraTools::smooth_follow, true));
+         c.settings.push_back(MakeToggle("CameraSmoothFollow", "Smoother Camera", "Smooths gameplay camera movement with gentle acceleration and deceleration.", &CameraTools::smooth_follow, true));
       }
       return categories;
    }
