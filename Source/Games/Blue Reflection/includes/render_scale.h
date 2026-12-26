@@ -236,13 +236,30 @@ namespace RenderScale
       if (decided) return;
       decided = true;
       if (chosen <= Native || chosen >= ModeCount || !super_resolution) return; // Without it, a smaller scene would only look worse
-      auto* const base = reinterpret_cast<uint8_t*>(GetModuleHandleW(L"BLUE_REFLECTION.exe"));
+      auto* const base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
       if (!base) return;
       active = chosen; // Before the hooks, they use it
       failed = !InstallHooks(base);
       if (failed) active = Native;
       else status = names[chosen];
       reshade::log::message(IsActive() ? reshade::log::level::info : reshade::log::level::warning, std::format("Blue Reflection: upscale mode {}: {}", names[chosen], IsActive() ? "on" : status).c_str());
+   }
+
+   inline void Shutdown(bool process_terminating = false)
+   {
+      if (process_terminating) return;
+      Hooks& hooks = GetHooks();
+      if (hooks.effects) hooks.effects = {};
+      if (hooks.targets) hooks.targets = {};
+      if (hooks.height) hooks.height = {};
+      if (hooks.width) hooks.width = {};
+      if (hooks.base && IsActive())
+      {
+         for (const Patch& patch : patches)
+            if (Matches(hooks.base + patch.address, patch.ours, sizeof(patch.ours)))
+               WriteCode(hooks.base + patch.address, patch.original, sizeof(patch.original));
+      }
+      active.store(Native, std::memory_order_release);
    }
 
    // ---- The frame
@@ -258,13 +275,14 @@ namespace RenderScale
       com_ptr<ID3D11ShaderResourceView> effects_srv;
       com_ptr<ID3D11RenderTargetView> effects_rtv;
 
+      std::mutex depth_mutex;
       com_ptr<ID3D11Resource> depth_owner; // Of the scene
       com_ptr<ID3D11ShaderResourceView> depth_srv;
       com_ptr<ID3D11Texture2D> depth;
       com_ptr<ID3D11DepthStencilView> depth_dsv; // Of the size of the screen
       com_ptr<ID3D11DepthStencilState> depth_write;
       com_ptr<ID3D11Buffer> settings;
-      bool depth_bound = false, depth_filled = false; // In this frame
+      std::atomic<bool> depth_bound = false, depth_filled = false; // In this frame
 
       com_ptr<ID3D11SamplerState> linear;
 
@@ -273,6 +291,7 @@ namespace RenderScale
       com_ptr<ID3D11RenderTargetView> lit_rtv;
       com_ptr<ID3D11ShaderResourceView> lit_srv;
       com_ptr<ID3D11Resource> lit_owner; // The game's large target that ours stands for, in this frame
+      com_ptr<ID3D11RenderTargetView> lit_owner_rtv; // Original RTV in case scene_hash binds it without reflections_hash running first
       std::atomic<ID3D11DeviceContext*> lit_recorder = nullptr; // Records the scene. Other threads draw shadows
       bool lit_bound = false; // Is the target now
       bool lit_done = false;  // Nothing is drawn into it anymore, but it can still be read
@@ -283,10 +302,13 @@ namespace RenderScale
 
    inline void ResetFrame(DeviceState& state)
    {
-      state.substituting = state.depth_bound = state.depth_filled = false;
+      state.substituting = false;
+      state.depth_bound.store(false, std::memory_order_relaxed);
+      state.depth_filled.store(false, std::memory_order_relaxed);
       state.scene = state.clean = nullptr;
       state.clean_srv = nullptr;
       state.lit_owner = nullptr;
+      state.lit_owner_rtv = nullptr;
       state.lit_recorder = nullptr;
       state.lit_bound = state.lit_done = false;
    }
@@ -326,7 +348,7 @@ namespace RenderScale
       state.depth_srv = nullptr;
       state.depth_dsv = nullptr;
       state.depth = nullptr;
-      state.depth_filled = false;
+      state.depth_filled.store(false, std::memory_order_relaxed);
       D3D11_TEXTURE2D_DESC desc = scene_desc;
       desc.Width = output_width.load(std::memory_order_relaxed);
       desc.Height = output_height.load(std::memory_order_relaxed);
@@ -368,12 +390,13 @@ namespace RenderScale
          return reinterpret_cast<ID3D11RenderTargetView*>(view);
       };
       com_ptr<ID3D11Resource> drawn;
+      com_ptr<ID3D11RenderTargetView> drawn_view;
       if (recorder && state.lit_owner && IsOutput(color_desc))
       {
          lock.lock();
-         const com_ptr<ID3D11RenderTargetView> view = GetUpgraded(rtvs[0].handle);
+         drawn_view = GetUpgraded(rtvs[0].handle);
          lock.unlock();
-         view->GetResource(&drawn);
+         if (drawn_view) drawn_view->GetResource(&drawn);
       }
       if (drawn && drawn.get() == state.lit_owner.get())
       {
@@ -381,10 +404,12 @@ namespace RenderScale
          {
             ID3D11RenderTargetView* const target = state.lit_rtv.get();
             context->OMSetRenderTargets(1, &target, depth_view);
+            state.lit_owner_rtv = drawn_view;
             state.lit_bound = true;
             return;
          }
          state.lit_owner = nullptr; // It gets something else
+         state.lit_owner_rtv = nullptr;
       }
       if (!depth_view) return;
       depth_view->GetResource(&depth);
@@ -392,11 +417,18 @@ namespace RenderScale
       if (color_desc.Width == depth_desc.Width && color_desc.Height == depth_desc.Height) return;
       com_ptr<ID3D11Device> device;
       context->GetDevice(&device);
-      const bool ours = IsOutput(color_desc) && IsScene(depth_desc) && depth_desc.SampleDesc.Count == 1 && color_desc.SampleDesc.Count == 1 && CreateDepth(device.get(), state, depth_view, depth.get(), depth_desc);
+      com_ptr<ID3D11DepthStencilView> depth_dsv;
+      bool ours = false;
+      if (IsOutput(color_desc) && IsScene(depth_desc) && depth_desc.SampleDesc.Count == 1 && color_desc.SampleDesc.Count == 1)
+      {
+         const std::lock_guard depth_lock(state.depth_mutex);
+         ours = CreateDepth(device.get(), state, depth_view, depth.get(), depth_desc);
+         if (ours) depth_dsv = state.depth_dsv;
+      }
 #if DEVELOPMENT
       LogMismatch(color_desc, depth_desc, ours);
 #endif
-      if (!ours) return;
+      if (!ours || !depth_dsv) return;
 
       ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
       com_ptr<ID3D11RenderTargetView> retained[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
@@ -408,61 +440,84 @@ namespace RenderScale
          targets[i] = retained[i].get();
       }
       lock.unlock();
-      context->OMSetRenderTargets(count, targets, state.depth_dsv.get());
-      state.depth_bound = true;
+      context->OMSetRenderTargets(count, targets, depth_dsv.get());
+      state.depth_bound.store(true, std::memory_order_release);
       depth_binds.fetch_add(1, std::memory_order_relaxed);
    }
 
    // What the game clears in the depth buffer of the scene while it uses ours
    inline void OnClearDepth(ID3D11DeviceContext* context, ID3D11DepthStencilView* view, const float* depth, const uint8_t* stencil, DeviceState& state)
    {
-      if (!IsActive() || !state.depth_filled || !state.depth_dsv) return;
+      if (!IsActive() || !state.depth_filled.load(std::memory_order_acquire)) return;
+      com_ptr<ID3D11Resource> depth_owner;
+      com_ptr<ID3D11DepthStencilView> depth_dsv;
+      {
+         const std::lock_guard depth_lock(state.depth_mutex);
+         depth_owner = state.depth_owner;
+         depth_dsv = state.depth_dsv;
+      }
+      if (!depth_dsv) return;
       com_ptr<ID3D11Resource> resource;
       view->GetResource(&resource);
-      if (resource.get() == state.depth_owner.get())
-         context->ClearDepthStencilView(state.depth_dsv.get(), (depth ? D3D11_CLEAR_DEPTH : 0u) | (stencil ? D3D11_CLEAR_STENCIL : 0u), depth ? *depth : 1.f, stencil ? *stencil : 0);
+      if (resource.get() == depth_owner.get())
+         context->ClearDepthStencilView(depth_dsv.get(), (depth ? D3D11_CLEAR_DEPTH : 0u) | (stencil ? D3D11_CLEAR_STENCIL : 0u), depth ? *depth : 1.f, stencil ? *stencil : 0);
    }
 
    // Before the first draw that looks at our depth buffer
    inline void FillDepth(ID3D11Device* device, ID3D11DeviceContext* context, const DeviceData& device_data, DeviceState& state, float jitter_x, float jitter_y)
    {
+      com_ptr<ID3D11DepthStencilView> depth_dsv;
+      com_ptr<ID3D11ShaderResourceView> depth_srv;
+      {
+         const std::lock_guard depth_lock(state.depth_mutex);
+         depth_dsv = state.depth_dsv;
+         depth_srv = state.depth_srv;
+      }
+      if (!depth_dsv) return;
       com_ptr<ID3D11DepthStencilView> view;
       context->OMGetRenderTargets(0, nullptr, &view);
-      if (view.get() != state.depth_dsv.get()) return;
+      if (view.get() != depth_dsv.get()) return;
       com_ptr<ID3D11DepthStencilState> depth_state;
       UINT reference;
       context->OMGetDepthStencilState(&depth_state, &reference);
       D3D11_DEPTH_STENCIL_DESC desc = CD3D11_DEPTH_STENCIL_DESC(D3D11_DEFAULT);
       if (depth_state) depth_state->GetDesc(&desc);
       if (!desc.DepthEnable && !desc.StencilEnable) return;
-      state.depth_filled = true;
+      if (state.depth_filled.exchange(true, std::memory_order_acq_rel)) return;
       depth_fills.fetch_add(1, std::memory_order_relaxed);
-      context->ClearDepthStencilView(state.depth_dsv.get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+      context->ClearDepthStencilView(depth_dsv.get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
       const com_ptr<ID3D11VertexShader> vs = FindVertexShader(device_data, CompileTimeStringHash("Copy VS"));
       const com_ptr<ID3D11PixelShader> ps = FindPixelShader(device_data, CompileTimeStringHash("BR Scale Depth"));
-      if (!vs || !ps || !state.depth_srv) return;
-      if (!state.depth_write)
+      if (!vs || !ps || !depth_srv) return;
+      com_ptr<ID3D11DepthStencilState> depth_write;
+      com_ptr<ID3D11Buffer> settings_buf;
       {
-         CD3D11_DEPTH_STENCIL_DESC write{ CD3D11_DEFAULT() };
-         write.DepthFunc = D3D11_COMPARISON_ALWAYS;
-         if (FAILED(device->CreateDepthStencilState(&write, &state.depth_write))) return;
-      }
-      if (!state.settings)
-      {
-         const CD3D11_BUFFER_DESC buffer(16, D3D11_BIND_CONSTANT_BUFFER);
-         if (FAILED(device->CreateBuffer(&buffer, nullptr, &state.settings))) return;
+         const std::lock_guard depth_lock(state.depth_mutex);
+         if (!state.depth_write)
+         {
+            CD3D11_DEPTH_STENCIL_DESC write{ CD3D11_DEFAULT() };
+            write.DepthFunc = D3D11_COMPARISON_ALWAYS;
+            if (FAILED(device->CreateDepthStencilState(&write, &state.depth_write))) return;
+         }
+         if (!state.settings)
+         {
+            const CD3D11_BUFFER_DESC buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+            if (FAILED(device->CreateBuffer(&buffer, nullptr, &state.settings))) return;
+         }
+         depth_write = state.depth_write;
+         settings_buf = state.settings;
       }
       const float settings[4] = { float(render_width) / float(output_width), float(render_height) / float(output_height), jitter_x, jitter_y };
       com_ptr<ID3D11GeometryShader> geometry_shader;
       context->GSGetShader(&geometry_shader, nullptr, nullptr);
       DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
       graphics_state.Cache(context, device_data.uav_max_count);
-      context->UpdateSubresource(state.settings.get(), 0, nullptr, settings, 0, 0);
-      ID3D11Buffer* const buffer = state.settings.get();
-      ID3D11ShaderResourceView* const srv = state.depth_srv.get();
+      context->UpdateSubresource(settings_buf.get(), 0, nullptr, settings, 0, 0);
+      ID3D11Buffer* const buffer = settings_buf.get();
+      ID3D11ShaderResourceView* const srv = depth_srv.get();
       const D3D11_VIEWPORT viewport = { 0.f, 0.f, float(output_width), float(output_height), 0.f, 1.f };
-      context->OMSetRenderTargets(0, nullptr, state.depth_dsv.get());
-      context->OMSetDepthStencilState(state.depth_write.get(), 0);
+      context->OMSetRenderTargets(0, nullptr, depth_dsv.get());
+      context->OMSetDepthStencilState(depth_write.get(), 0);
       context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
       context->RSSetViewports(1, &viewport);
       context->RSSetState(nullptr);
@@ -524,8 +579,21 @@ namespace RenderScale
       Scope(ID3D11Device* device, ID3D11DeviceContext* new_context, const DeviceData& device_data, DeviceState& new_state, uint32_t shader_hash, float jitter_x, float jitter_y)
       {
          if (!IsActive()) return;
-         if (new_state.depth_bound && !new_state.depth_filled) FillDepth(device, new_context, device_data, new_state, jitter_x, jitter_y);
-         if (shader_hash == scene_hash) new_state.lit_done = true;
+         if (new_state.depth_bound.load(std::memory_order_acquire) && !new_state.depth_filled.load(std::memory_order_acquire)) FillDepth(device, new_context, device_data, new_state, jitter_x, jitter_y);
+         if (shader_hash == scene_hash)
+         {
+            if (new_state.lit_bound && new_state.lit_owner_rtv)
+            {
+               com_ptr<ID3D11DepthStencilView> bound_dsv;
+               new_context->OMGetRenderTargets(0, nullptr, &bound_dsv);
+               ID3D11RenderTargetView* const orig = new_state.lit_owner_rtv.get();
+               new_context->OMSetRenderTargets(1, &orig, bound_dsv.get());
+            }
+            new_state.lit_done = true;
+            new_state.lit_bound = false;
+            new_state.lit_owner = nullptr;
+            new_state.lit_owner_rtv = nullptr;
+         }
          if (new_state.lit_owner ? new_context == new_state.lit_recorder.load(std::memory_order_relaxed) : shader_hash == copy_hash && !new_state.lit_done) UseLit(device, new_context, new_state, shader_hash);
          const bool first = shader_hash == scene_hash, write_back = shader_hash == write_back_hash && new_state.clean, composite = shader_hash == composite_hash || shader_hash == sbg_composite_hash;
          if (!first && !write_back && !new_state.substituting) return;
@@ -570,7 +638,8 @@ namespace RenderScale
             return;
          }
 
-         const bool changed = context != nullptr; // By "UseLit()", which has the originals then
+         const bool changed = srvs_changed; // By "UseLit()", which has the originals then
+         bool substituted_here = false;
          ID3D11ShaderResourceView* views[slots];
          for (UINT i = 0; i < slots; i++)
          {
@@ -583,6 +652,7 @@ namespace RenderScale
             {
                views[i] = new_state.clean_srv.get();
                context = new_context;
+               substituted_here = true;
             }
          }
          if (shader_hash == composite_hash && bound[effects_slot])
@@ -591,13 +661,15 @@ namespace RenderScale
             {
                views[effects_slot] = large;
                context = new_context;
+               substituted_here = true;
             }
          }
-         if (context)
+         if (substituted_here)
          {
             if (!changed)
                for (UINT i = 0; i < slots; i++) retained[i] = bound[i];
-            context->PSSetShaderResources(0, slots, views);
+            new_context->PSSetShaderResources(0, slots, views);
+            srvs_changed = true;
             substituted.fetch_add(1, std::memory_order_relaxed);
          }
          if (composite)
@@ -608,8 +680,8 @@ namespace RenderScale
 
       ~Scope()
       {
-         if (viewport_count != 0) context->RSSetViewports(viewport_count, viewports);
-         else if (context) context->PSSetShaderResources(0, slots, originals);
+         if (viewport_count != 0 && context) context->RSSetViewports(viewport_count, viewports);
+         if (srvs_changed && context) context->PSSetShaderResources(0, slots, originals);
          if (state) state->substituting = starts;
       }
 
@@ -679,6 +751,7 @@ namespace RenderScale
          for (UINT i = 0; i < slots; i++) retained[i] = bound[i];
          new_context->PSSetShaderResources(0, slots, views);
          context = new_context;
+         srvs_changed = true;
          looked_at = 0xFF;
          lit_reads.fetch_add(1, std::memory_order_relaxed);
       }
@@ -697,6 +770,7 @@ namespace RenderScale
 
       DeviceState* state = nullptr;
       bool starts = false;
+      bool srvs_changed = false;
       ID3D11ShaderResourceView* originals[slots] = {};
       com_array<ID3D11ShaderResourceView, slots> retained;
       D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];

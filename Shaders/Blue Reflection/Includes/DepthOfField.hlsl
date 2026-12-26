@@ -77,10 +77,11 @@ float3 DOFComposite(float3 scene, float amount, DOFLayers layers)
 	const float mix = side == 0.0 ? 0.0 : dot(DOFLevels(DOFVariance(DOFRadius(amount), layers.scale)), 1.0);
 	if (side < 0.0)
 	{
-		// The layers hold "mix" as their coverage inside evenly blurred objects, so undo that before using it as opacity.
-		// What shows through is the blurred picture behind: the game left the sharp one there, which is why single strands stood out of blurred hair
-		const float4 near_full = layers.near_blur / max(max(mix, layers.near_blur.a), 0.001);
-		return lerp(scene, layers.behind * (1.0 - near_full.a) + near_full.rgb, mix);
+		// A pixel in the near field blends from sharp scene to blurred near-over-behind by its own blur "mix".
+		// When a more strongly blurred foreground object spreads over a less-blurred near pixel (layers.near_blur.a > mix),
+		// its near blur must still cover "scene" cleanly rather than snapping back to sharp scene — continuous with side >= 0 as mix -> 0.
+		const float eff_mix = max(mix, layers.near_blur.a);
+		return scene * (1.0 - eff_mix) + layers.behind * (eff_mix - layers.near_blur.a) + layers.near_blur.rgb;
 	}
 	// In focus or far: the near layer spreads over it
 	return lerp(scene, layers.behind, mix) * (1.0 - layers.near_blur.a) + layers.near_blur.rgb;

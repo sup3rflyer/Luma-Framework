@@ -195,7 +195,7 @@ namespace UnormRange
    }
 
    // Draws in place of the game if the target is the finished image
-   inline bool Draw(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, uint32_t shader_hash, std::function<void()>* original_draw, DrawTargets* cached = nullptr, bool preserve_hdr_backbuffer = false)
+   inline bool Draw(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, uint32_t shader_hash, std::function<void()>* original_draw, DrawTargets* cached = nullptr, bool preserve_hdr_backbuffer = false, ID3D11PixelShader* override_limited = nullptr)
    {
       if (!original_draw || shader_hash == 0) return false;
       if (auto_texture_format_upgrade_shader_hashes.contains(shader_hash)) return false; // These write the finished image, our versions of them stay in range
@@ -228,7 +228,8 @@ namespace UnormRange
 
       com_ptr<ID3D11PixelShader> original;
       context->PSGetShader(&original, nullptr, nullptr);
-      const com_ptr<ID3D11PixelShader> limited = GetLimitedShader(device, state, shader_hash);
+      const com_ptr<ID3D11PixelShader> limited_holder = override_limited ? nullptr : GetLimitedShader(device, state, shader_hash);
+      ID3D11PixelShader* const limited = override_limited ? override_limited : limited_holder.get();
       bool above = !limited, below = !limited;
       if (target.BlendEnable)
       {
@@ -239,7 +240,7 @@ namespace UnormRange
       // The limited shader already keeps the UI element itself within [0, 1].
       if (is_back_buffer && preserve_hdr_backbuffer) above = false;
 
-      if (limited) context->PSSetShader(limited.get(), nullptr, 0);
+      if (limited) context->PSSetShader(limited, nullptr, 0);
       (*original_draw)();
       if (above || below)
       {

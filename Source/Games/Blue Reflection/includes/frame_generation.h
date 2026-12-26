@@ -7,8 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -16,11 +18,17 @@
 #include "FidelityFX/host/ffx_frameinterpolation.h"
 #include "FidelityFX/host/ffx_opticalflow.h"
 
+#include "fg_camera.h"
+#include "fg_dlssg.h"
+#include "fg_fsr_dx12.h"
+#include "fg_xess.h"
+
 // Frame generation: shows two pictures for every frame of the game, a generated one and then the real one. See "notes/PLAN-framegen.md".
 //  - Timing: both are presented right after each other with vsync, so the display itself spaces them evenly. For that the game has to make at least half as many frames as the display shows,
 //    and it never makes more: every frame takes two refreshes. No thread or timer of ours is involved.
-//  - Picture: the interpolation of FSR 3, on D3D11, from the motion vectors and the depth that Super Resolution gets.
-//  - Interface: it would be torn apart, so the interpolation works on the picture without it ("clean"). That one goes to the screen the same way as the real one: "DrawClean" for the copy of the game,
+//  - Backends: NVIDIA DLSS-G (direct NGX D3D12), AMD FidelityFX DX12 (FSR 4.0.2 ML on RDNA 4 / FSR 3.1.6 on other DX12 GPUs, with native DX11 FSR 3 fallback), and Intel XeSS-FG 1.3 (via virtual DX12 swapchain bridge).
+//    Only one backend context is ever allocated at a time; switching backends releases the previous one completely first.
+//  - Interface: it would be torn apart, so interpolation runs on the picture without it ("clean"). That one goes to the screen the same way as the real one: "DrawClean" for the copy of the game,
 //    "OnDisplayComposed" for the pass of Luma. Where both differ is interface, and it goes back onto the generated picture, see "Luma_BR_FrameGenerationInterface.hlsl". The same goes for everything that ReShade draws.
 namespace FrameGeneration
 {
@@ -30,16 +38,67 @@ namespace FrameGeneration
       On = 1,
       Repeat = 2, // Shows every frame twice, only to test the timing
    };
-   inline bool chosen = false; // The setting
+
+   // Stored in ReShade.ini under "FrameGeneration" (0 = Off and 1 = Auto stay backward compatible with the old bool setting)
+   enum class UserBackend : int
+   {
+      Off = 0,
+      Auto = 1,
+      DLSS = 2,
+      FSR = 3,
+      XeSS = 4,
+      Count = 5,
+   };
+   inline constexpr const char* user_backend_names[int(UserBackend::Count)] = { "Off", "Auto", "DLSS", "FSR", "XeSS" };
+
+   enum class Backend : int
+   {
+      None = 0,
+      DLSSG = 1,
+      FSR_DX12 = 2,
+      FSR_DX11 = 3,
+      XeSS = 4,
+   };
+
+   inline constexpr const char* GetBackendShortName(Backend b)
+   {
+      switch (b)
+      {
+      case Backend::DLSSG: return "DLSS";
+      case Backend::FSR_DX12: return "FSR";
+      case Backend::FSR_DX11: return "FSR 3 (DX11)";
+      case Backend::XeSS: return "XeSS";
+      default: return "Off";
+      }
+   }
+
+   inline int chosen = int(UserBackend::Off); // The setting (UserBackend)
    inline std::atomic<Mode> mode = Mode::Off; // For this frame, see "Update()"
+   inline std::atomic<Backend> active_backend = Backend::None;
    inline int queue_length = 2; // Pictures that may wait for the display
 
    constexpr int minimum_refresh_rate = 100; // Below, the game would run at less than 50 fps for it
    inline std::atomic<int> refresh_rate = 0; // Of the display that shows the game. 0 = not known yet
    inline std::atomic<float> late_share = 0.f; // Of the last frames: how many took longer than their two pictures. The display then shows the second one for too long
-   inline std::atomic<bool> failed = false; // Until the next start
-   // Refreshes for each picture. Fast displays get more than one: at 240 Hz the game would have to make 120 fps otherwise
-   inline int GetInterval() { return std::clamp((refresh_rate + 5) / 120, 1, 4); }
+   inline std::atomic<HWND> target_window = nullptr;
+
+   // Hardware / DLL availability probed once on device creation (zero VRAM)
+   inline std::atomic<bool> probed = false;
+   inline std::atomic<UINT> gpu_vendor = 0;
+   inline std::atomic<bool> dlssg_supported = false;
+   inline std::atomic<bool> fsr_dx12_supported = false;
+   inline std::atomic<bool> xess_supported = false;
+   inline std::string dlssg_unavailable_reason = "Requires an NVIDIA RTX 40/50 GPU and Windows HAGS.";
+   inline std::string xess_unavailable_reason = "Requires libxess_fg.dll and libxell.dll.";
+
+   // Per-backend runtime failure latches (cleared if user picks another backend or resets)
+   inline std::atomic<bool> dlssg_failed = false;
+   inline std::atomic<bool> fsr_dx12_failed = false;
+   inline std::atomic<bool> fsr_dx11_failed = false;
+   inline std::atomic<bool> xess_failed = false;
+
+   // Refreshes for each picture. Fast displays get more than one: at 180/240 Hz the game would have to make 90/120 fps otherwise
+   inline int GetInterval() { return std::clamp((refresh_rate + 60) / 120, 1, 4); }
    inline int GetNeededFps() { return int(std::lround(float(refresh_rate) / float(2 * GetInterval()))); }
 
    inline std::atomic<uint32_t> frames = 0, generated = 0, resets = 0, failures = 0, clean_copies = 0, whole_copies = 0; // Since the start
@@ -47,9 +106,92 @@ namespace FrameGeneration
    inline std::atomic<float> cost_ms = 0.f; // Of the graphics card
 #if DEVELOPMENT
    inline bool repeat = false, debug_view = false, use_clean = true;
+   inline bool dev_force_fsr_dx11 = false;
+   inline bool dev_ignore_refresh_rate = false;
    inline std::atomic<int> dump_step = 0;
    inline std::filesystem::path dump_folder;
 #endif
+
+   inline bool IsBackendAvailable(UserBackend ub)
+   {
+      switch (ub)
+      {
+      case UserBackend::Off: return true;
+      case UserBackend::Auto:
+         return (dlssg_supported && !dlssg_failed) || (fsr_dx12_supported && !fsr_dx12_failed) || !fsr_dx11_failed || (xess_supported && !xess_failed);
+      case UserBackend::DLSS: return dlssg_supported && !dlssg_failed;
+      case UserBackend::FSR: return (fsr_dx12_supported && !fsr_dx12_failed) || !fsr_dx11_failed;
+      case UserBackend::XeSS: return xess_supported && !xess_failed;
+      default: return false;
+      }
+   }
+
+   inline Backend ResolveBackend(int user_choice)
+   {
+      const UserBackend ub = UserBackend(std::clamp(user_choice, 0, int(UserBackend::Count) - 1));
+      const auto pick_fsr = []() -> Backend
+      {
+#if DEVELOPMENT
+         if (dev_force_fsr_dx11) return fsr_dx11_failed ? Backend::None : Backend::FSR_DX11;
+#endif
+         if (fsr_dx12_supported && !fsr_dx12_failed) return Backend::FSR_DX12;
+         return fsr_dx11_failed ? Backend::None : Backend::FSR_DX11;
+      };
+      switch (ub)
+      {
+      case UserBackend::Off: return Backend::None;
+      case UserBackend::DLSS: return (dlssg_supported && !dlssg_failed) ? Backend::DLSSG : Backend::None;
+      case UserBackend::FSR: return pick_fsr();
+      case UserBackend::XeSS: return (xess_supported && !xess_failed) ? Backend::XeSS : Backend::None;
+      case UserBackend::Auto:
+      {
+         const UINT vendor = gpu_vendor.load(std::memory_order_relaxed);
+         if (vendor == 0x10DE && dlssg_supported && !dlssg_failed) return Backend::DLSSG;
+         if (vendor == 0x8086 && xess_supported && !xess_failed) return Backend::XeSS;
+         if (const Backend fsr = pick_fsr(); fsr != Backend::None) return fsr;
+         if (dlssg_supported && !dlssg_failed) return Backend::DLSSG;
+         if (xess_supported && !xess_failed) return Backend::XeSS;
+         return Backend::None;
+      }
+      default: return Backend::None;
+      }
+   }
+
+   inline void OnCreateDevice(ID3D11Device* device)
+   {
+      if (!device || probed.exchange(true)) return;
+      com_ptr<IDXGIDevice> dxgi_dev;
+      com_ptr<IDXGIAdapter> adapter;
+      if (SUCCEEDED(device->QueryInterface(&dxgi_dev)) && SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) && adapter)
+      {
+         DXGI_ADAPTER_DESC desc = {};
+         if (SUCCEEDED(adapter->GetDesc(&desc))) gpu_vendor = desc.VendorId;
+      }
+#if ENABLE_NGX && ENABLE_D3D12_INTEROP
+      dlssg_supported = DlssGBackend::Probe(adapter.get(), &dlssg_unavailable_reason);
+#else
+      dlssg_supported = false;
+#endif
+#if ENABLE_FSR4 && ENABLE_D3D12_INTEROP
+      fsr_dx12_supported = FsrDx12Backend::Probe();
+#else
+      fsr_dx12_supported = false;
+#endif
+#if ENABLE_XESS && ENABLE_D3D12_INTEROP
+      {
+         const std::filesystem::path dir = XeSSFgBackend::GetAddonDir();
+         std::error_code ec;
+         xess_supported = std::filesystem::exists(dir / XeSSFgBackend::kXellDll, ec)
+            && std::filesystem::exists(dir / XeSSFgBackend::kXefgDll, ec);
+         if (!xess_supported) xess_unavailable_reason = "libxess_fg.dll or libxell.dll not found next to the addon.";
+      }
+#else
+      xess_supported = false;
+#endif
+      reshade::log::message(reshade::log::level::info, std::format("Blue Reflection: Frame Generation backends available — DLSS-G: {}, FSR DX12: {}, FSR DX11: yes, XeSS-FG: {} (Auto -> {})",
+         dlssg_supported.load() ? "yes" : "no", fsr_dx12_supported.load() ? "yes" : "no", xess_supported.load() ? "yes" : "no",
+         GetBackendShortName(ResolveBackend(int(UserBackend::Auto)))).c_str());
+   }
 
    struct Texture
    {
@@ -67,7 +209,10 @@ namespace FrameGeneration
       float jitter_x = 0.f, jitter_y = 0.f, fov = 0.f, near_plane = 0.f, far_plane = 0.f;
       uint64_t frame = 0;
       bool cut = false;
+      CameraFrame camera;
       com_ptr<ID3D11ComputeShader> interface_shader; // Null while it is still compiling
+      com_ptr<ID3D11ComputeShader> encode_pq_shader;
+      com_ptr<ID3D11ComputeShader> decode_pq_shader;
    };
 
    // Of the thread that presents, except for "clean"
@@ -75,14 +220,20 @@ namespace FrameGeneration
    {
       com_ptr<ID3D11Device> device;
       com_ptr<ID3D11DeviceContext> context;
+      com_ptr<IDXGIAdapter> adapter;
       D3D11_TEXTURE2D_DESC desc = {}; // Of the back buffer
       Texture real, between, output, composed;
+      Texture pq_in, pq_out; // For HDR PQ conversion (DLSS-G FP16 PQ or XeSS-FG R10G10B10A2 PQ)
+      DXGI_FORMAT pq_format = DXGI_FORMAT_UNKNOWN;
       Scene scene;
-      bool has_scene = false, is_composed = false;
+      std::atomic<bool> has_scene = false;
+      bool is_composed = false;
       uint64_t last_frame = UINT64_MAX;
       uint64_t frame_id = 0;
       std::chrono::steady_clock::time_point last_time = {};
+      Backend running_backend = Backend::None;
 
+      // Native DX11 FSR 3.1.0 fallback state
       void* scratch = nullptr;
       FfxInterface backend = {};
       FfxFrameInterpolationContext interpolation = {};
@@ -91,8 +242,20 @@ namespace FrameGeneration
       uint32_t render_width = 0, render_height = 0;
       FfxDimensions2D flow_size = {};
       com_ptr<ID3D11Texture2D> previous_depth, dilated_depth, dilated_motion, flow_vectors, flow_cuts;
+
+      // DX12 interop backends (at most one initialized at a time)
+#if ENABLE_NGX && ENABLE_D3D12_INTEROP
+      DlssGBackend dlssg;
+#endif
+#if ENABLE_FSR4 && ENABLE_D3D12_INTEROP
+      FsrDx12Backend fsr_dx12;
+#endif
+#if ENABLE_XESS && ENABLE_D3D12_INTEROP
+      XeSSFgBackend xess;
+#endif
+
       int errors = 0;
-      int without_scene = 0; // Frames in a row
+      std::atomic<int> without_scene = 0; // Frames in a row
       com_ptr<ID3D11Buffer> interface_constants;
       float interface_white = 0.f; // In there
 
@@ -113,12 +276,33 @@ namespace FrameGeneration
       return *state;
    }
 
+   inline const char* GetActiveProviderName()
+   {
+      const Backend b = active_backend.load(std::memory_order_relaxed);
+      const State& state = Get();
+      switch (b)
+      {
+#if ENABLE_NGX && ENABLE_D3D12_INTEROP
+      case Backend::DLSSG: return state.dlssg.ProviderName();
+#endif
+#if ENABLE_FSR4 && ENABLE_D3D12_INTEROP
+      case Backend::FSR_DX12: return state.fsr_dx12.ProviderName();
+#endif
+      case Backend::FSR_DX11: return "FSR 3 (DX11)";
+#if ENABLE_XESS && ENABLE_D3D12_INTEROP
+      case Backend::XeSS: return state.xess.ProviderName();
+#endif
+      default: return "Off";
+      }
+   }
+
    inline bool IsActive() { return mode != Mode::Off; }
    inline bool IsGenerating() { return mode == Mode::On; }
 
    // Once per frame, before its present. While it can't work it has to be off: it would only hold the game at half the refresh rate
    inline void Update(HWND window, bool has_super_resolution)
    {
+      if (window) target_window.store(window, std::memory_order_relaxed);
       static uint32_t count = 0;
       if (count++ % 64 == 0) // The window can be moved to another display
       {
@@ -129,10 +313,16 @@ namespace FrameGeneration
          const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
          if (monitor && GetMonitorInfoW(monitor, &info) && EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &display)) refresh_rate = int(display.dmDisplayFrequency);
       }
-      Mode wanted = chosen && has_super_resolution && !failed && refresh_rate >= minimum_refresh_rate ? Mode::On : Mode::Off;
+      const Backend resolved = ResolveBackend(chosen);
+      bool hz_ok = refresh_rate >= minimum_refresh_rate;
+#if DEVELOPMENT
+      if (dev_ignore_refresh_rate) hz_ok = true;
+#endif
+      Mode wanted = chosen != int(UserBackend::Off) && resolved != Backend::None && has_super_resolution && hz_ok ? Mode::On : Mode::Off;
 #if DEVELOPMENT
       if (repeat) wanted = Mode::Repeat;
 #endif
+      active_backend.store(wanted == Mode::On ? resolved : Backend::None, std::memory_order_relaxed);
       if (mode.exchange(wanted) != wanted) late_share = 0.f;
    }
 
@@ -151,7 +341,7 @@ namespace FrameGeneration
       }
    }
 
-   inline void ReleaseContexts(State& state)
+   inline void ReleaseFsrDx11Contexts(State& state)
    {
       if (state.has_interpolation) Call(ffxFrameInterpolationContextDestroy, &state.interpolation);
       if (state.has_flow) Call(ffxOpticalflowContextDestroy, &state.flow);
@@ -161,13 +351,31 @@ namespace FrameGeneration
       state.backend = {};
       state.previous_depth = state.dilated_depth = state.dilated_motion = state.flow_vectors = state.flow_cuts = nullptr;
       state.render_width = state.render_height = 0;
+   }
+
+   inline void ReleaseActiveBackend(State& state)
+   {
+      ReleaseFsrDx11Contexts(state);
+#if ENABLE_NGX && ENABLE_D3D12_INTEROP
+      state.dlssg.Release();
+#endif
+#if ENABLE_FSR4 && ENABLE_D3D12_INTEROP
+      state.fsr_dx12.Release();
+#endif
+#if ENABLE_XESS && ENABLE_D3D12_INTEROP
+      state.xess.Release();
+#endif
+      state.pq_in = state.pq_out = {};
+      state.pq_format = DXGI_FORMAT_UNKNOWN;
+      state.running_backend = Backend::None;
       state.last_frame = UINT64_MAX;
+      state.errors = 0;
    }
 
    inline void Release()
    {
       State& state = Get();
-      ReleaseContexts(state);
+      ReleaseActiveBackend(state);
       state.real = state.between = state.output = state.composed = {};
       state.scene = {};
       state.has_scene = false;
@@ -179,6 +387,7 @@ namespace FrameGeneration
          state.cleaned = 0;
       }
       state.desc = {};
+      state.adapter = nullptr;
       state.context = nullptr;
       state.device = nullptr;
    }
@@ -201,6 +410,8 @@ namespace FrameGeneration
    inline void RegisterShaders()
    {
       native_shaders_definitions.emplace(CompileTimeStringHash("BR Frame Generation Interface"), ShaderDefinition{ "Luma_BR_FrameGenerationInterface", reshade::api::pipeline_subobject_type::compute_shader });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR Frame Generation Encode PQ"), ShaderDefinition{ "Luma_BR_FrameGenerationColor", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "encode_pq_cs" });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR Frame Generation Decode PQ"), ShaderDefinition{ "Luma_BR_FrameGenerationColor", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "decode_pq_cs" });
    }
 
    // After Super Resolution, on the immediate context. The textures stay as they are until the present
@@ -217,6 +428,7 @@ namespace FrameGeneration
    {
       if (!IsGenerating()) return;
       State& state = Get();
+      if (state.without_scene.load(std::memory_order_relaxed) > 6 && !state.has_scene.load(std::memory_order_relaxed)) return;
       com_ptr<ID3D11RenderTargetView> target;
       {
          const std::lock_guard lock(state.clean_mutex);
@@ -329,10 +541,10 @@ namespace FrameGeneration
       return FFX_OK;
    }
 
-   inline bool CreateContexts(State& state, uint32_t render_width, uint32_t render_height)
+   inline bool CreateFsrDx11Contexts(State& state, uint32_t render_width, uint32_t render_height)
    {
       if (state.has_interpolation && state.has_flow && state.render_width == render_width && state.render_height == render_height) return true;
-      ReleaseContexts(state);
+      ReleaseFsrDx11Contexts(state);
       constexpr uint32_t effects = 2;
       const size_t size = ffxGetScratchMemorySizeDX11(effects);
       state.scratch = std::calloc(size, 1);
@@ -363,6 +575,35 @@ namespace FrameGeneration
       return true;
    }
 
+   inline bool EnsurePqTextures(State& state, DXGI_FORMAT format)
+   {
+      if (state.pq_in.texture && state.pq_out.texture && state.pq_format == format) return true;
+      state.pq_in = state.pq_out = {};
+      D3D11_TEXTURE2D_DESC like = state.desc;
+      like.Format = format;
+      if (!CreateTexture(state.device.get(), like, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, state.pq_in)
+         || !CreateTexture(state.device.get(), like, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, state.pq_out))
+      {
+         state.pq_in = state.pq_out = {};
+         state.pq_format = DXGI_FORMAT_UNKNOWN;
+         return false;
+      }
+      state.pq_format = format;
+      return true;
+   }
+
+   inline void RunColorPass(ID3D11DeviceContext* context, ID3D11ComputeShader* shader, ID3D11ShaderResourceView* src, ID3D11UnorderedAccessView* dst, UINT w, UINT h)
+   {
+      ID3D11ShaderResourceView* const no_srv = nullptr;
+      ID3D11UnorderedAccessView* const no_uav = nullptr;
+      context->CSSetShader(shader, nullptr, 0);
+      context->CSSetShaderResources(0, 1, &src);
+      context->CSSetUnorderedAccessViews(0, 1, &dst, nullptr);
+      context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+      context->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
+      context->CSSetShaderResources(0, 1, &no_srv);
+   }
+
 #if DEVELOPMENT
    inline void Dump(State& state, ID3D11Resource* resource, const char* name)
    {
@@ -385,40 +626,30 @@ namespace FrameGeneration
    }
 #endif
 
-   inline void OnError(State& state)
+   inline void OnBackendError(State& state, Backend b)
    {
       failures++;
       if (++state.errors < 5) return;
-      failed = true;
-      reshade::log::message(reshade::log::level::warning, "Blue Reflection: frame generation doesn't work here, it stays off until the next start of the game");
+      ReleaseActiveBackend(state);
+      switch (b)
+      {
+      case Backend::DLSSG: dlssg_failed = true; break;
+      case Backend::FSR_DX12: fsr_dx12_failed = true; break;
+      case Backend::FSR_DX11: fsr_dx11_failed = true; break;
+      case Backend::XeSS: xess_failed = true; break;
+      default: break;
+      }
+      reshade::log::message(reshade::log::level::warning, std::format("Blue Reflection: {} frame generation failed repeatedly and was disabled", GetBackendShortName(b)).c_str());
    }
 
-   // Makes the picture between the last frame and this one, into "output". False if there is none: no scene, a cut, or the first one. Changes the compute state
-   inline bool Generate(State& state, float white, float interface_white)
+   inline GenStatus GenerateFsrDx11(State& state, ID3D11Resource* clean, float white, float milliseconds, bool reset)
    {
-      const bool has_scene = std::exchange(state.has_scene, false), is_composed = std::exchange(state.is_composed, false);
-      if (!has_scene || state.cleaned < 3 || !state.scene.motion_vectors || !state.scene.depth || !state.scene.interface_shader) return false;
       const Scene& scene = state.scene;
-      if (!CreateContexts(state, scene.render_width, scene.render_height))
+      if (!CreateFsrDx11Contexts(state, scene.render_width, scene.render_height))
       {
-         ReleaseContexts(state);
-         OnError(state);
-         return false;
+         ReleaseFsrDx11Contexts(state);
+         return GenStatus::Failed;
       }
-      const auto now = std::chrono::steady_clock::now();
-      const float milliseconds = std::clamp(std::chrono::duration<float, std::milli>(now - state.last_time).count(), 1.f, 100.f);
-      state.last_time = now;
-      const bool reset = scene.cut || state.last_frame + 1 != scene.frame;
-      state.last_frame = scene.frame;
-      if (reset) state.frame_id += 2; // The library also starts again after a gap
-      else
-      {
-         state.frame_id++;
-         late_share = late_share * 0.98f + (milliseconds * float(refresh_rate) > 2500.f * float(GetInterval()) ? 0.02f : 0.f);
-      }
-
-      const Texture& clean_texture = is_composed ? state.composed : state.clean;
-      ID3D11Resource* const clean = clean_texture.texture.get();
       const FfxCommandList commands = ffxGetCommandListDX11(state.context.get());
       const FfxBackbufferTransferFunction transfer = state.desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? FFX_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
 
@@ -452,10 +683,9 @@ namespace FrameGeneration
       dispatch.commandList = commands;
       dispatch.displaySize = { state.desc.Width, state.desc.Height };
       dispatch.renderSize = prepare.renderSize;
-      dispatch.currentBackBuffer = GetResource(clean); // It could take the picture with the interface too, but it only decides pixel by pixel whether to show it. That leaves holes in letters, and see-through panels stand still
+      dispatch.currentBackBuffer = GetResource(clean);
 #if DEVELOPMENT
       if (debug_view) dispatch.flags |= FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW;
-      if (!use_clean) flow.color = dispatch.currentBackBuffer = GetResource(state.real.texture.get());
 #endif
       dispatch.output = GetResource(state.between.texture.get(), FFX_RESOURCE_STATE_UNORDERED_ACCESS);
       dispatch.interpolationRect = { 0, 0, int32_t(state.desc.Width), int32_t(state.desc.Height) };
@@ -478,20 +708,119 @@ namespace FrameGeneration
       dispatch.dilatedMotionVectors = GetResource(state.dilated_motion.get());
       dispatch.reconstructedPrevDepth = GetResource(state.previous_depth.get());
 
-      const bool success = Call(ffxFrameInterpolationPrepare, &state.interpolation, static_cast<const FfxFrameInterpolationPrepareDescription*>(&prepare)) && Call(ffxOpticalflowContextDispatch, &state.flow, static_cast<const FfxOpticalflowDispatchDescription*>(&flow))
+      const bool ok = Call(ffxFrameInterpolationPrepare, &state.interpolation, static_cast<const FfxFrameInterpolationPrepareDescription*>(&prepare))
+         && Call(ffxOpticalflowContextDispatch, &state.flow, static_cast<const FfxOpticalflowDispatchDescription*>(&flow))
          && Call(ffxFrameInterpolationDispatch, &state.interpolation, static_cast<const FfxFrameInterpolationDispatchDescription*>(&dispatch));
-      if (!success)
+      if (!ok) return GenStatus::Failed;
+      return reset ? GenStatus::Skipped : GenStatus::Generated;
+   }
+
+   // Makes the picture between the last frame and this one, into "output". False if there is none: no scene, a cut, or the first one. Changes the compute state
+   inline bool Generate(State& state, float white, float interface_white)
+   {
+      const bool has_scene = state.has_scene.exchange(false, std::memory_order_acq_rel), is_composed = std::exchange(state.is_composed, false);
+      if (!has_scene || state.cleaned < 3 || !state.scene.motion_vectors || !state.scene.depth || !state.scene.interface_shader) return false;
+      const Scene& scene = state.scene;
+      const Backend wanted = active_backend.load(std::memory_order_relaxed);
+      if (wanted == Backend::None) return false;
+
+      if (state.running_backend != wanted)
       {
-         OnError(state);
+         ReleaseActiveBackend(state);
+         state.running_backend = wanted;
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      const float milliseconds = std::clamp(std::chrono::duration<float, std::milli>(now - state.last_time).count(), 1.f, 100.f);
+      state.last_time = now;
+      const bool reset = scene.cut || state.last_frame + 1 != scene.frame;
+      state.last_frame = scene.frame;
+      if (reset) state.frame_id += 2; // FSR also starts again after a gap
+      else
+      {
+         state.frame_id++;
+         late_share = late_share * 0.98f + (milliseconds * float(refresh_rate) > 2500.f * float(GetInterval()) ? 0.02f : 0.f);
+      }
+
+      const Texture& clean_texture = is_composed ? state.composed : state.clean;
+      ID3D11Texture2D* color_src = clean_texture.texture.get();
+      ID3D11ShaderResourceView* color_src_srv = clean_texture.srv.get();
+#if DEVELOPMENT
+      if (!use_clean)
+      {
+         color_src = state.real.texture.get();
+         color_src_srv = state.real.srv.get();
+      }
+#endif
+      const bool is_hdr = state.desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+      const bool needs_pq = is_hdr && (wanted == Backend::DLSSG || wanted == Backend::XeSS);
+      if (needs_pq)
+      {
+         if (!scene.encode_pq_shader || !scene.decode_pq_shader) return false; // Still compiling
+         const DXGI_FORMAT pq_fmt = wanted == Backend::XeSS ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+         if (!EnsurePqTextures(state, pq_fmt))
+         {
+            OnBackendError(state, wanted);
+            state.last_frame = UINT64_MAX;
+            return false;
+         }
+         RunColorPass(state.context.get(), scene.encode_pq_shader.get(), color_src_srv, state.pq_in.uav.get(), state.desc.Width, state.desc.Height);
+      }
+
+      GenStatus status = GenStatus::Failed;
+      switch (wanted)
+      {
+#if ENABLE_NGX && ENABLE_D3D12_INTEROP
+      case Backend::DLSSG:
+         status = state.dlssg.Generate(state.device.get(), state.context.get(), state.adapter.get(),
+            needs_pq ? state.pq_in.texture.get() : color_src, scene.depth.get(), scene.motion_vectors.get(),
+            needs_pq ? state.pq_out.texture.get() : state.between.texture.get(),
+            state.desc.Width, state.desc.Height, scene.render_width, scene.render_height,
+            needs_pq ? state.pq_format : state.desc.Format, is_hdr,
+            scene.jitter_x, scene.jitter_y, scene.camera, reset);
+         break;
+#endif
+#if ENABLE_FSR4 && ENABLE_D3D12_INTEROP
+      case Backend::FSR_DX12:
+         status = state.fsr_dx12.Generate(state.device.get(), state.context.get(), state.adapter.get(),
+            color_src, scene.depth.get(), scene.motion_vectors.get(), state.between.texture.get(),
+            state.desc.Width, state.desc.Height, scene.render_width, scene.render_height,
+            state.desc.Format, scene.jitter_x, scene.jitter_y, milliseconds, white, scene.camera, state.frame_id, reset);
+         break;
+#endif
+      case Backend::FSR_DX11:
+         status = GenerateFsrDx11(state, color_src, white, milliseconds, reset);
+         break;
+#if ENABLE_XESS && ENABLE_D3D12_INTEROP
+      case Backend::XeSS:
+         status = state.xess.Generate(state.device.get(), state.context.get(), state.adapter.get(), target_window.load(std::memory_order_relaxed),
+            needs_pq ? state.pq_in.texture.get() : color_src, scene.depth.get(), scene.motion_vectors.get(),
+            needs_pq ? state.pq_out.texture.get() : state.between.texture.get(),
+            state.desc.Width, state.desc.Height, scene.render_width, scene.render_height,
+            needs_pq ? state.pq_format : state.desc.Format, is_hdr,
+            scene.jitter_x, scene.jitter_y, scene.camera, reset);
+         break;
+#endif
+      default:
+         break;
+      }
+
+      if (status == GenStatus::Failed)
+      {
+         OnBackendError(state, wanted);
          state.last_frame = UINT64_MAX;
          return false;
       }
       state.errors = 0;
-      if (reset)
+      if (status == GenStatus::Skipped)
       {
          resets++;
          return false;
       }
+
+      if (needs_pq)
+         RunColorPass(state.context.get(), scene.decode_pq_shader.get(), state.pq_out.srv.get(), state.between.uav.get(), state.desc.Width, state.desc.Height);
+
       ID3D11DeviceContext* const context = state.context.get();
       const float constants[4] = { std::pow((std::max)(interface_white, 1.f) / srgb_white_level, 1.f / 2.2f) };
       if (!state.interface_constants)
@@ -504,7 +833,7 @@ namespace FrameGeneration
       state.interface_white = constants[0];
       ID3D11Buffer* const buffer = state.interface_constants.get();
       context->CSSetConstantBuffers(0, 1, &buffer);
-      ID3D11UnorderedAccessView* const no_uavs[8] = {}; // The library leaves its own bound
+      ID3D11UnorderedAccessView* const no_uavs[8] = {}; // Backends may leave UAVs bound
       context->CSSetUnorderedAccessViews(0, 8, no_uavs, nullptr);
       ID3D11ShaderResourceView* const srvs[3] = { state.between.srv.get(), state.real.srv.get(), clean_texture.srv.get() };
       context->CSSetShaderResources(0, 3, srvs);
@@ -560,7 +889,7 @@ namespace FrameGeneration
    // For each present while it's off: gives the display queue its normal length back
    inline void OnInactive(IDXGISwapChain* swapchain)
    {
-      if (applied_latency <= 1) return;
+      if (applied_latency <= 1 && Get().running_backend == Backend::None) return;
       Release();
       com_ptr<ID3D11Device> device;
       if (SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&device)))) ApplyLatency(device.get());
@@ -572,6 +901,8 @@ namespace FrameGeneration
       Release();
       back_buffer->GetDevice(&state.device);
       state.device->GetImmediateContext(&state.context);
+      com_ptr<IDXGIDevice> dxgi_dev;
+      if (SUCCEEDED(state.device->QueryInterface(&dxgi_dev))) dxgi_dev->GetAdapter(&state.adapter);
       state.desc = desc;
       ID3D11Device* const device = state.device.get();
       Texture clean;
@@ -584,7 +915,7 @@ namespace FrameGeneration
       if (!success)
       {
          Release();
-         OnError(state);
+         OnBackendError(state, active_backend.load(std::memory_order_relaxed));
          return false;
       }
       const std::lock_guard lock(state.clean_mutex);
@@ -608,10 +939,10 @@ namespace FrameGeneration
       frames++;
       const UINT interval = UINT(GetInterval());
       // Menus, movies and loading screens run at the full rate, like without all this. A few frames later, so that a short gap doesn't change the pace
-      state.without_scene = mode == Mode::On && !state.has_scene ? state.without_scene + 1 : 0;
-      if (state.without_scene > 6)
+      const int miss = mode == Mode::On && !state.has_scene.load(std::memory_order_relaxed) ? state.without_scene.load(std::memory_order_relaxed) + 1 : 0;
+      state.without_scene.store(miss > 6 ? 7 : miss, std::memory_order_relaxed);
+      if (miss > 6)
       {
-         state.without_scene = 7;
          return present(interval, flags);
       }
       bool success = false;

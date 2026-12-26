@@ -53,6 +53,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint index 
    GroupMemoryBarrierWithGroupSync();
 
    const int2 pixel = int2(group.xy * size + thread.xy);
+   if (any(pixel >= int2(dimensions))) return;
    const float4 between = generated[pixel];
    if (differs == 0)
    {

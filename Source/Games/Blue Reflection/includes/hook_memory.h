@@ -8,7 +8,7 @@ namespace HookMemory
    {
       static bool success = false;
       if (success) return true;
-      auto* const base = reinterpret_cast<uint8_t*>(GetModuleHandleW(L"BLUE_REFLECTION.exe"));
+      auto* const base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
       if (!base) return false;
       static const std::shared_ptr<safetyhook::Allocator> allocator = safetyhook::Allocator::global();
       auto allocation = allocator->allocate_near({ base }, 16, 0x7F000000); // The range counts from the hook, so this stays a bit closer

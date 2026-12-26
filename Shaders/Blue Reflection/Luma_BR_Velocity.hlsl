@@ -1,5 +1,9 @@
 // Where every pixel of the scene was in the last frame, for DLSS and FSR. See "dlaa.h"
 
+#if AMOUNT
+#include "Includes/DepthOfField.hlsl"
+#endif
+
 cbuffer Settings : register(b0)
 {
 	row_major float4x4 reproject; // From the screen of this frame to the one of the last frame
@@ -12,7 +16,8 @@ cbuffer Settings : register(b0)
 	float2 prev_jitter; // Previous frame's viewport jitter in pixels (matches prev_flat_depth storage)
 	float2 output_size; // Of the finished picture. The same as "size", unless the scene is smaller ("UPSCALE")
 	float2 scale;       // size / output_size
-	float2 pad1;
+	float dof_scale;    // >0 when SteadyFocus runs on DoF CoC (0 for backdrop coverage mask)
+	float pad1;
 };
 
 cbuffer Object : register(b1)
@@ -157,7 +162,11 @@ float4 Steady(float2 pos)
 	const int2 depth_pixel = pixel;
 #endif
 	const float4 now = image.Load(int3(pixel, 0));
+#if AMOUNT
+	float4 result = float4(now.a, now.a, 0.0, now.a);
+#else
 	float4 result = now;
+#endif
 	[branch] if (has_history != 0.0)
 	{
 		const int2 max_coord = int2(size) - 1;
@@ -210,7 +219,30 @@ float4 Steady(float2 pos)
 #if AMOUNT
 				old = old.r;
 #endif
-				result = lerp(now, clamp(old, low, high), 0.9 / (1.0 + dot(velocity, velocity) * 0.05)); // Nobody sees the wobble of what moves fast, but the average would wash out thin lines
+				const float4 blended = lerp(now, clamp(old, low, high), 0.9 / (1.0 + dot(velocity, velocity) * 0.05)); // Nobody sees the wobble of what moves fast, but the average would wash out thin lines
+#if AMOUNT
+				// Keep the pure temporal EMA in result.r (fed back to history & read by backdrop matte),
+				// and store the focal-plane-safe resolved DoF CoC in result.g (written back to DOFMerge.a).
+				// Averaging near (<0.5) with in-focus (0.5) or far (>0.5) cancels blur toward 0.5 and leaves
+				// sharp unblurred outlines around foreground silhouettes; resolve to near (low) or background (high)
+				// using the temporally-stable foreground coverage t_fg whenever the near side actually blurs.
+				const float avg = blended.a;
+				float resolved = avg;
+				if (dof_scale > 0.0 && low.a < 0.495 && high.a >= 0.495 && (high.a - low.a) > 0.02)
+				{
+					const float near_mix = dot(DOFLevels(DOFVariance(DOFRadius(low.a), dof_scale)), 1.0);
+					const float snap_w = smoothstep(0.05, 0.35, near_mix);
+					if (snap_w > 0.0)
+					{
+						const float t_fg = saturate((high.a - avg) / max(high.a - low.a, 1e-4));
+						const float target = (t_fg >= 0.25) ? low.a : high.a;
+						resolved = lerp(avg, target, snap_w);
+					}
+				}
+				result = float4(avg, resolved, 0.0, avg);
+#else
+				result = blended;
+#endif
 			}
 		}
 	}
@@ -222,15 +254,15 @@ float4 steady_ps(float4 pos : SV_Position) : SV_Target0
 	return Steady(pos.xy);
 }
 
-// The amount is in the alpha channel of the image, and alone in its history
-float steady_amount_ps(float4 pos : SV_Position) : SV_Target0
+// The amount is in the alpha channel of the image; .r keeps the pure EMA history (also read by backdrop matte), .g keeps the focal-plane-safe DoF amount
+float2 steady_amount_ps(float4 pos : SV_Position) : SV_Target0
 {
-	return Steady(pos.xy).a;
+	return Steady(pos.xy).rg;
 }
 
 float4 amount_back_ps(float4 pos : SV_Position) : SV_Target0
 {
-	return history.Load(int3(pos.xy, 0)).r;
+	return history.Load(int3(pos.xy, 0)).g;
 }
 
 // Mean of (output of DLSS - what it got) over 8 x 8 pixels, into a texture of an eighth of the size. See "output_ps"

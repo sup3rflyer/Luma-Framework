@@ -776,9 +776,9 @@ namespace HDROutput
          reshade::log::message(reshade::log::level::warning, message);
       }
 
-      // For PostEffectFade (0x20A31303): read cb0 fade offset c = lerp(Start, End, Rate).rgb * a; attenuate highlights when c < 0
-      bool fade_has_neg = false;
-      bool fade_is_black = false;
+      // For PostEffectFade (0x20A31303): read cb0 fade offset c = lerp(Start, End, Rate).rgb * a; attenuate highlights for both fade-to-black (c < 0) and fade-to-white (c > 0)
+      bool fade_attenuates = false;
+      bool fade_is_opaque = false;
       FLOAT fade_factor[4] = { 1.f, 1.f, 1.f, 1.f };
       if (shader_hash == 0x20A31303u)
       {
@@ -790,13 +790,13 @@ namespace HDROutput
             float f[4];
             for (int i = 0; i < 4; i++) f[i] = cb[i] + cb[8] * (cb[4 + i] - cb[i]);
             const float c0 = f[0] * f[3], c1 = f[1] * f[3], c2 = f[2] * f[3];
-            if (c0 < -1e-4f || c1 < -1e-4f || c2 < -1e-4f)
+            if (std::fabs(c0) > 1e-4f || std::fabs(c1) > 1e-4f || std::fabs(c2) > 1e-4f)
             {
-               fade_has_neg = true;
-               fade_factor[0] = std::clamp(1.f + c0, 0.f, 1.f);
-               fade_factor[1] = std::clamp(1.f + c1, 0.f, 1.f);
-               fade_factor[2] = std::clamp(1.f + c2, 0.f, 1.f);
-               fade_is_black = (fade_factor[0] <= 1e-4f && fade_factor[1] <= 1e-4f && fade_factor[2] <= 1e-4f);
+               fade_attenuates = true;
+               fade_factor[0] = std::clamp(1.f - std::fabs(c0), 0.f, 1.f);
+               fade_factor[1] = std::clamp(1.f - std::fabs(c1), 0.f, 1.f);
+               fade_factor[2] = std::clamp(1.f - std::fabs(c2), 0.f, 1.f);
+               fade_is_opaque = (fade_factor[0] <= 1e-4f && fade_factor[1] <= 1e-4f && fade_factor[2] <= 1e-4f);
             }
          }
       }
@@ -873,13 +873,13 @@ namespace HDROutput
          context->OMSetBlendState(add_state, factor, sample_mask);
          context->OMSetDepthStencilState(ro_depth, stencil_ref);
          if (!passthrough1) draw_highlights();
-         else if (s0 && !fade_is_black)
+         else if (s0 && !fade_is_opaque)
          {
             // Passthrough onto back buffer: use BR HDR Copy with t0=black, t1=highlights -> outputs max(highlights, 0) added to BB
             const com_ptr<ID3D11PixelShader> hdr_copy = FindPixelShader(device_data, CompileTimeStringHash("BR HDR Copy"));
             if (hdr_copy)
             {
-               if (fade_has_neg && state.add_factor_rgb)
+               if (fade_attenuates && state.add_factor_rgb)
                   context->OMSetBlendState(state.add_factor_rgb.get(), fade_factor, sample_mask);
                com_ptr<ID3D11ShaderResourceView> orig_t1;
                com_ptr<ID3D11PixelShader> orig_ps;
@@ -916,7 +916,7 @@ namespace HDROutput
 
       if (passthrough1 && s0)
       {
-         if (fade_is_black)
+         if (fade_is_opaque)
          {
             if (dst_existed)
             {
@@ -925,7 +925,7 @@ namespace HDROutput
                dst_slot->alpha_dirty = false;
             }
          }
-         else if (!fade_has_neg && dst_slot->texture.width == s0->texture.width && dst_slot->texture.height == s0->texture.height)
+         else if (!fade_attenuates && dst_slot->texture.width == s0->texture.width && dst_slot->texture.height == s0->texture.height)
          {
             context->CopyResource(dst_slot->texture.texture.get(), s0->texture.texture.get());
             dst_slot->alpha_dirty = s0->alpha_dirty;
@@ -940,7 +940,7 @@ namespace HDROutput
                com_ptr<ID3D11BlendState> orig_blend;
                FLOAT orig_factor[4];
                UINT orig_mask = 0xFFFFFFFFu;
-               if (fade_has_neg && state.write_factor_rgb)
+               if (fade_attenuates && state.write_factor_rgb)
                {
                   context->OMGetBlendState(&orig_blend, orig_factor, &orig_mask);
                   context->OMSetBlendState(state.write_factor_rgb.get(), fade_factor, orig_mask);
@@ -958,7 +958,7 @@ namespace HDROutput
                context->PSSetShaderResources(0, 2, restore);
                ID3D11RenderTargetView* orig_rtv = targets.rtvs[0].get();
                context->OMSetRenderTargets(1, &orig_rtv, targets.dsv.get());
-               if (fade_has_neg && state.write_factor_rgb)
+               if (fade_attenuates && state.write_factor_rgb)
                   context->OMSetBlendState(orig_blend.get(), orig_factor, orig_mask);
             }
          }

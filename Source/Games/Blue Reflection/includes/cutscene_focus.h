@@ -57,6 +57,12 @@ namespace CutsceneFocus
    inline std::atomic<uint32_t> gpu_focus_cut = 0;   // "cut_count" when it was measured
    inline std::atomic<uint32_t> gpu_dispatches = 0, gpu_reads = 0;
    inline std::atomic<float> near_cm = 0.f, far_cm = 0.f;
+   inline std::atomic<float> near_blur_ndc_z = 0.f; // NDC depth below which foreground pixels have visible near-DoF blur (0 = none)
+
+   inline float GetNearBlurNdcZ()
+   {
+      return near_blur_ndc_z.load(std::memory_order_relaxed);
+   }
 
    // From any thread. True in every event, also during those in the middle of play
    inline bool IsEventActive()
@@ -993,6 +999,23 @@ namespace CutsceneFocus
       t.same_thread = same_thread;
       focus = out.focus;
       aperture = out.aperture;
+      // Compute the exact NDC depth where near-field DoF reaches >= 0.65 px blur (at 1080p ref height):
+      // closer than this, faded outlines, wispy hair, and sheer cloth must write foreground depth so DoF blurs them cleanly.
+      float z_near = 0.f;
+      const float zn = near_cm.load(std::memory_order_relaxed);
+      const float zf = far_cm.load(std::memory_order_relaxed);
+      const float tan_half = (fov > 0.01f && fov < 3.0f) ? std::tan(fov * 0.5f) : 0.f;
+      if (aperture > 0.001f && focus > 1.f && tan_half > 1e-4f && zn > 0.f && zf > zn)
+      {
+         const float k = aperture * kReferenceHeight / (2.f * focus * tan_half);
+         if (k > 1e-4f)
+         {
+            const float d_near = focus / (1.f + 0.65f / k);
+            if (d_near > zn)
+               z_near = std::clamp((zf / (zf - zn)) * (1.f - zn / d_near), 0.f, 1.f);
+         }
+      }
+      near_blur_ndc_z.store(z_near, std::memory_order_relaxed);
       const std::lock_guard lock(s.mutex);
       s.telemetry = std::move(t);
    }

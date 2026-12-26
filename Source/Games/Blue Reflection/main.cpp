@@ -54,6 +54,7 @@
 #include "includes\freeze_frame.h"
 #include "includes\window_fix.h"
 #include "includes\controller_prompts.h"
+#include "includes\ui_polish.h"
 #include "includes\dxr_passes.h"
 #include "includes\vfx_lights.h"
 #if DEVELOPMENT
@@ -135,6 +136,7 @@ struct GameDeviceDataBlueReflection final : public GameDeviceData
    SamplerUpgrades::DeviceState sampler_upgrades_state;
    DXRPasses::DeviceState dxr_state;
    VfxLights::DeviceState vfx_lights_state;
+   UIPolish::DeviceState ui_polish_state;
    bool post_composite_drawn = false;
    bool dxr_gi_latched_frame = false;
    bool dxr_gi_active_frame = false;
@@ -291,6 +293,7 @@ namespace
    {
       QoLTools::autoplay_button_family = ControllerPrompts::GetActiveFamily();
       QoLTools::DrawAutoplayIndicator(DebugTools::hide_hud, runtime);
+      QoLTools::DrawBattleSpeedIndicator(DebugTools::hide_hud, runtime);
       if (DeviceData* const device_data = runtime->get_device()->get_private_data<DeviceData>()) NativeSettingsUI::DrawOverlay(runtime, *device_data);
    }
 
@@ -340,6 +343,11 @@ namespace
          device_data.sr_type = sr_type;
          device_data.sr_suppressed = false;
          if (sr_type != SR::Type::None) return;
+         if (RenderScale::chosen != RenderScale::Native)
+         {
+            RenderScale::chosen = RenderScale::Native;
+            reshade::set_config_value(nullptr, NAME, "UpscaleMode", RenderScale::chosen);
+         }
          device_data.sr_output_color = nullptr;
          device_data.sr_exposure = nullptr;
          device_data.sr_render_resolution_scale = 1.f;
@@ -415,14 +423,17 @@ public:
       PostUpgrades::RegisterShaders();
       DXRPasses::RegisterShaders();
       VfxLights::RegisterShaders();
+      UIPolish::RegisterShaders();
       FramePacing::EnsureTimerResolution();
    }
 
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
       device_data.game = new GameDeviceDataBlueReflection;
+      FrameGeneration::OnCreateDevice(native_device);
       ClothFix::Install();
       FocusFix::Install();
+      UIPolish::InstallHooks();
 #if ENABLE_SR
       RenderScale::OnCreateDevice(buffer_upgrades && sr_user_type != SR::UserType::None);
 #endif
@@ -441,6 +452,7 @@ public:
          FreezeFrame::OnDestroyDevice(device);
          DebugTools::OnDestroyDevice(device);
          NativeSettingsUI::OnDestroyDevice(device);
+         ControllerPrompts::OnDestroyDevice(device);
          RampUpgrade::OnDestroyDevice(device);
          DepthPrecision::OnDestroyDevice();
          DXRPasses::DeviceState& dxr_state = game_device_data->dxr_state;
@@ -454,6 +466,9 @@ public:
             }
             GpuProfiler::Shutdown();
          }
+#if DEVELOPMENT
+         DrawProfiler::Shutdown();
+#endif
       }
 
       device_data.game = nullptr; // Before the delete: the events that it causes check for this
@@ -463,6 +478,7 @@ public:
    void OnInitSwapchain(reshade::api::swapchain* swapchain) override
    {
       WindowFix::OnInitSwapchain(swapchain);
+      FocusFix::OnInitSwapchain(swapchain);
       FramePacing::OnInitSwapchain(swapchain);
    }
 
@@ -518,7 +534,7 @@ public:
       }
       SamplerUpgrades::OnDraw(native_device_context, game_device_data.sampler_upgrades_state, shader_hash, !compute && original_draw_dispatch_func, game_device_data.post_composite_drawn); // Before any pass of ours
       Shadows::OnDraw(native_device_context, game_device_data.shadows_state, shader_hash, compute); // Before anything reads the shadow maps
-      CharacterShading::BlendLines(native_device_context, device_data, game_device_data.character_shading_state, shader_hash, compute);
+      CharacterShading::BlendLines(native_device_context, device_data, game_device_data.character_shading_state, shader_hash, compute, CutsceneFocus::GetNearBlurNdcZ());
       const uint3& vfx_groups = last_draw_dispatch_data.dispatch_count;
       VfxLights::OnDraw(native_device, native_device_context, device_data, game_device_data.vfx_lights_state, shader_hash, compute, compute ? vfx_groups.x * vfx_groups.y * vfx_groups.z : 0u, original_draw_dispatch_func);
 
@@ -600,6 +616,7 @@ public:
       const DebugTools::MenuBackdropScope menu_backdrop(native_device, native_device_context, shader_hash, game_device_data.post_composite_drawn);
       const FreezeFrame::Scope freeze_frame(native_device, native_device_context, device_data, shader_hash);
       const ControllerPrompts::DrawScope controller_prompts(native_device, native_device_context, shader_hash);
+      const UIPolish::DrawScope ui_polish(native_device, native_device_context, device_data, game_device_data.ui_polish_state, shader_hash);
       const CharacterShading::Scope character(native_device, native_device_context, device_data, game_device_data.character_shading_state, original_shader_hashes, original_draw_dispatch_func, forward_shadow.context != nullptr, dl_jx, dl_jy);
       const VfxLights::DrawScope vfx_lights(native_device, native_device_context, device_data, game_device_data.vfx_lights_state, shader_hash, uint32_t(original_shader_hashes.vertex_shaders[0]));
       dlaa.Capture(); // After CharacterShading::Scope so DLAA Stream-Out captures the exact patched/tapered/widened outline VS positions
@@ -625,7 +642,7 @@ public:
          {
             if (!OpaqueAlpha::Draw(native_device, native_device_context, device_data, game_device_data.opaque_alpha_blend_states, original_draw_dispatch_func, &draw_targets))
                (*original_draw_dispatch_func)();
-            DLAA::SteadyFocus(native_device, native_device_context, device_data, game_device_data.dlaa_state);
+            DLAA::SteadyFocus(native_device, native_device_context, device_data, game_device_data.dlaa_state, DepthOfField::enabled ? DepthOfField::size : 1.f);
             return DrawOrDispatchOverrideType::Replaced;
          }
          if (shader_hash == 0x48DAFA39u) game_device_data.dxr_state.seen_water_gb_this_frame = true;
@@ -667,7 +684,7 @@ public:
                if (!OpaqueAlpha::Draw(native_device, native_device_context, device_data, game_device_data.opaque_alpha_blend_states, original_draw_dispatch_func, &draw_targets))
                   (*original_draw_dispatch_func)();
             };
-            if (DepthOfField::DrawTranslucent(native_device, native_device_context, game_device_data.depth_of_field_state, shader_hash, forward_shadow.context != nullptr, &alpha_safe_draw))
+            if (DepthOfField::DrawTranslucent(native_device, native_device_context, game_device_data.depth_of_field_state, shader_hash, forward_shadow.context != nullptr, &alpha_safe_draw, CutsceneFocus::GetNearBlurNdcZ()))
                return DrawOrDispatchOverrideType::Replaced;
          }
          if (DepthOfField::enabled && CharacterShading::IsHair(shader_hash))
@@ -677,7 +694,7 @@ public:
                if (!OpaqueAlpha::Draw(native_device, native_device_context, device_data, game_device_data.opaque_alpha_blend_states, original_draw_dispatch_func, &draw_targets))
                   (*original_draw_dispatch_func)();
             };
-            if (CharacterShading::DrawHairSplit(native_device, native_device_context, game_device_data.character_shading_state, shader_hash, forward_shadow.context != nullptr, &alpha_safe_draw))
+            if (CharacterShading::DrawHairSplit(native_device, native_device_context, game_device_data.character_shading_state, shader_hash, forward_shadow.context != nullptr, &alpha_safe_draw, CutsceneFocus::GetNearBlurNdcZ()))
                return DrawOrDispatchOverrideType::Replaced;
          }
          const Bloom::Scope bloom(native_device, native_device_context, device_data, game_device_data.bloom_state, shader_hash, DXRPasses::GetRoomKeySRV(game_device_data.dxr_state));
@@ -735,7 +752,7 @@ public:
             const auto draw_sdr = [&]
             {
                if (OpaqueAlpha::Draw(native_device, native_device_context, device_data, game_device_data.opaque_alpha_blend_states, original_draw_dispatch_func, &draw_targets)) return;
-               if (UnormRange::enabled && UnormRange::Draw(native_device, native_device_context, device_data, game_device_data.unorm_range_state, shader_hash, original_draw_dispatch_func, &draw_targets, hdr_active)) return;
+               if (UnormRange::enabled && UnormRange::Draw(native_device, native_device_context, device_data, game_device_data.unorm_range_state, shader_hash, original_draw_dispatch_func, &draw_targets, hdr_active, ui_polish.limited_ps.get())) return;
                (*original_draw_dispatch_func)();
             };
             std::function<void()> sdr_draw = std::ref(draw_sdr); // Without a copy, which would need memory for every draw
@@ -745,7 +762,7 @@ public:
                return DrawOrDispatchOverrideType::Replaced;
             }
             if (auto* const tracked = HDROutput::GetTrackedTarget(native_device_context, hdr_state, &draw_targets))
-               HDROutput::Cover(native_device, native_device_context, hdr_state, tracked, UnormRange::GetLimitedShader(native_device, game_device_data.unorm_range_state, shader_hash).get(), original_draw_dispatch_func);
+               HDROutput::Cover(native_device, native_device_context, hdr_state, tracked, ui_polish.limited_ps ? ui_polish.limited_ps.get() : UnormRange::GetLimitedShader(native_device, game_device_data.unorm_range_state, shader_hash).get(), original_draw_dispatch_func);
          }
          if (OpaqueAlpha::Draw(native_device, native_device_context, device_data, game_device_data.opaque_alpha_blend_states, original_draw_dispatch_func, &draw_targets))
          {
@@ -753,7 +770,7 @@ public:
             if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred, *original_draw_dispatch_func);
             return DrawOrDispatchOverrideType::Replaced;
          }
-         if (UnormRange::enabled && UnormRange::Draw(native_device, native_device_context, device_data, game_device_data.unorm_range_state, shader_hash, original_draw_dispatch_func, &draw_targets, hdr_active))
+         if (UnormRange::enabled && UnormRange::Draw(native_device, native_device_context, device_data, game_device_data.unorm_range_state, shader_hash, original_draw_dispatch_func, &draw_targets, hdr_active, ui_polish.limited_ps.get()))
          {
             if (shader_hash == HDROutput::copy_hash) OnEndOfFrameCopy(native_device, native_device_context, device_data, game_device_data, draw_targets, is_deferred, *original_draw_dispatch_func);
             return DrawOrDispatchOverrideType::Replaced;
@@ -766,7 +783,7 @@ public:
             return DrawOrDispatchOverrideType::Replaced;
          }
       }
-      if (render_scale.context || vfx_lights.context || depth_of_field.context || adaptive_dof.context || character.context || dlaa.context || forward_shadow.context || gbuf_fade.context || sampler_upgrades.context || menu_backdrop.context || freeze_frame.context || controller_prompts.context)
+      if (render_scale.context || vfx_lights.context || depth_of_field.context || adaptive_dof.context || character.context || dlaa.context || forward_shadow.context || gbuf_fade.context || sampler_upgrades.context || menu_backdrop.context || freeze_frame.context || controller_prompts.context || ui_polish.context)
       {
          (*original_draw_dispatch_func)();
          return DrawOrDispatchOverrideType::Replaced;
@@ -895,6 +912,7 @@ public:
       for (const Switch& item : switches) reshade::get_config_value(runtime, NAME, item.key, *item.value);
       if (reshade::get_config_value(runtime, NAME, "UpscaleMode", RenderScale::chosen)) RenderScale::chosen = std::clamp<int>(RenderScale::chosen, RenderScale::Native, RenderScale::ModeCount - 1);
       reshade::get_config_value(runtime, NAME, "FrameGeneration", FrameGeneration::chosen);
+      FrameGeneration::chosen = std::clamp(FrameGeneration::chosen, 0, int(FrameGeneration::UserBackend::Count) - 1);
       reshade::get_config_value(runtime, NAME, "DepthOfFieldSize", DepthOfField::size);
       reshade::get_config_value(runtime, NAME, "CutsceneDofStrength", CutsceneFocus::strength);
       reshade::get_config_value(runtime, NAME, "DepthOfFieldBokeh", DepthOfField::bokeh);
@@ -908,9 +926,11 @@ public:
       reshade::get_config_value(runtime, NAME, "VideoHDR", VideoHDR::enabled);
       reshade::get_config_value(runtime, NAME, "VideoHDRStrength", VideoHDR::strength);
       reshade::get_config_value(runtime, NAME, "DXRReflections", DXRPasses::rt_reflections);
-      reshade::get_config_value(runtime, NAME, "DXRShadows", DXRPasses::rt_shadows);
       reshade::get_config_value(runtime, NAME, "DXRGI", DXRPasses::rt_gi);
+#if DEVELOPMENT
+      reshade::get_config_value(runtime, NAME, "DXRShadows", DXRPasses::rt_shadows);
       reshade::get_config_value(runtime, NAME, "DXRSunSoftness", DXRPasses::sun_softness);
+#endif
       reshade::get_config_value(runtime, NAME, "DXRGIStrength", DXRPasses::gi_strength);
       reshade::get_config_value(runtime, NAME, "DXRReflectionStrength", DXRPasses::refl_strength);
       reshade::get_config_value(runtime, NAME, "DXRCullKeepRadius", CullingFix::keep_radius_m);
@@ -929,12 +949,14 @@ public:
       reshade::get_config_value(runtime, NAME, "QoLAlwaysSprint", QoLTools::always_sprint);
       reshade::get_config_value(runtime, NAME, "QoLSprintSpeed", QoLTools::sprint_multiplier);
       reshade::get_config_value(runtime, NAME, "QoL360Movement", QoLTools::smooth_360_movement);
+      reshade::get_config_value(runtime, NAME, "QoLFootSlideFix", QoLTools::fix_foot_slide);
       reshade::get_config_value(runtime, NAME, "QoLCutsceneAutoplay", QoLTools::cutscene_autoplay);
       reshade::get_config_value(runtime, NAME, "QoLAutoplayDelay", QoLTools::autoplay_delay_sec);
       reshade::get_config_value(runtime, NAME, "QoLAutoplayIndicator", QoLTools::autoplay_indicator);
       reshade::get_config_value(runtime, NAME, "QoLSkipFMV", QoLTools::skip_fmv);
       reshade::get_config_value(runtime, NAME, "QoLBattleSpeed", QoLTools::battle_speed_enabled);
       reshade::get_config_value(runtime, NAME, "QoLBattleSpeedScale", QoLTools::battle_speed_scale);
+      reshade::get_config_value(runtime, NAME, "QoLBattleSpeedIndicator", QoLTools::battle_speed_indicator);
       reshade::get_config_value(runtime, NAME, "QoLDrawDistance", QoLTools::extended_draw_distance);
       reshade::get_config_value(runtime, NAME, "QoLDrawDistanceScale", QoLTools::draw_distance_scale);
       reshade::get_config_value(runtime, NAME, "QoLSkipLogos", QoLTools::skip_startup_logos);
@@ -1001,8 +1023,13 @@ public:
          FramePacing::DrawImGuiSettings(runtime);
          if (buffer_upgrades)
          {
+            const bool upscale_disabled = device_data.sr_implementations_instances.empty()
+               || device_data.sr_type == SR::Type::None
+               || (gdd && gdd->dlaa_state.disabled_after_failures);
+            if (upscale_disabled) ImGui::BeginDisabled();
             if (ImGui::Combo("Upscale Mode", &RenderScale::chosen, RenderScale::names, RenderScale::ModeCount)) reshade::set_config_value(runtime, NAME, "UpscaleMode", RenderScale::chosen);
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("DLAA keeps the full resolution, and Super Resolution only cleans edges and flicker. It replaces the game's FXAA.\nThe other modes draw the 3D scene smaller, and Super Resolution makes the full picture of it. Faster, with a little less fine detail. Menus and text stay sharp.\nThe width and height are divided by 1.5 (Quality), 1.7 (Balanced), 2 (Performance) or 3 (Ultra Performance).");
+            if (upscale_disabled) ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Native mode keeps the full resolution with native anti-aliasing. It replaces the game's FXAA.\nThe other modes draw the 3D scene smaller and upscale it to the output resolution. Faster, with a little less fine detail.\nThe width and height are divided by 1.5 (Quality), 1.7 (Balanced), 2 (Performance) or 3 (Ultra Performance).");
             const char* const sr_problem = RenderScale::failed && RenderScale::chosen != RenderScale::Native ? RenderScale::status
                : device_data.sr_implementations_instances.empty() ? "(no Super Resolution available)"
                : device_data.sr_type == SR::Type::None ? "(needs Super Resolution)"
@@ -1016,7 +1043,37 @@ public:
             }
             const char* const frame_generation_problem = NativeSettingsUI::FrameGenerationProblem(device_data);
             if (frame_generation_problem) ImGui::BeginDisabled();
-            draw_checkbox("Frame Generation", FrameGeneration::chosen, "FrameGeneration", "Shows a calculated picture between every two frames: 120 per second from a game at 60 fps. Motion gets smoother, and input reacts slightly later.\nNeeds Super Resolution and a display with 100 Hz or more. The game has to reach half the refresh rate, a faster Upscale Mode helps with that.\nWhile it is on, the Present Mode and the FPS limit are not used.");
+            const char* fg_preview = FrameGeneration::user_backend_names[std::clamp(FrameGeneration::chosen, 0, int(FrameGeneration::UserBackend::Count) - 1)];
+            std::string fg_auto_label;
+            if (FrameGeneration::chosen == int(FrameGeneration::UserBackend::Auto))
+            {
+               fg_auto_label = std::format("Auto ({})", FrameGeneration::IsGenerating() ? FrameGeneration::GetActiveProviderName() : FrameGeneration::GetBackendShortName(FrameGeneration::ResolveBackend(int(FrameGeneration::UserBackend::Auto))));
+               fg_preview = fg_auto_label.c_str();
+            }
+            else if (FrameGeneration::IsGenerating())
+            {
+               fg_auto_label = std::format("{} ({})", fg_preview, FrameGeneration::GetActiveProviderName());
+               fg_preview = fg_auto_label.c_str();
+            }
+            if (ImGui::BeginCombo("Frame Generation", fg_preview))
+            {
+               for (int i = 0; i < int(FrameGeneration::UserBackend::Count); i++)
+               {
+                  const auto ub = FrameGeneration::UserBackend(i);
+                  const bool avail = FrameGeneration::IsBackendAvailable(ub);
+                  if (!avail) ImGui::BeginDisabled();
+                  const bool selected = FrameGeneration::chosen == i;
+                  if (ImGui::Selectable(FrameGeneration::user_backend_names[i], selected) && avail)
+                  {
+                     FrameGeneration::chosen = i;
+                     reshade::set_config_value(runtime, NAME, "FrameGeneration", FrameGeneration::chosen);
+                  }
+                  if (selected) ImGui::SetItemDefaultFocus();
+                  if (!avail) ImGui::EndDisabled();
+               }
+               ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Shows a calculated picture between every two frames: 120 per second from a game at 60 fps. Motion gets smoother, and input reacts slightly later.\nSupports NVIDIA DLSS-G, AMD FidelityFX (FSR 4 / FSR 3.1), and Intel XeSS-FG.\nNeeds Super Resolution and a display with 100 Hz or more. While it is on, the Present Mode and the FPS limit are not used.");
             if (frame_generation_problem) ImGui::EndDisabled();
             if (const char* const note = frame_generation_problem ? frame_generation_problem : NativeSettingsUI::FrameGenerationNote(device_data))
             {
@@ -1087,14 +1144,6 @@ public:
             {
                ImGui::Indent();
                draw_slider("DXR GI Strength", DXRPasses::gi_strength, 0.f, 2.5f, 1.f, "DXRGIStrength");
-               ImGui::Unindent();
-            }
-            draw_checkbox("Hybrid RT Shadows (DXR)", DXRPasses::rt_shadows, "DXRShadows",
-               "Optional hybrid mode: combines hardware RT shadows with the 4K shadow maps via min(), keeping off-screen windows, dappled tree leaves, and hair intact.\nLeave OFF to use pure 4K world-snapped shadow maps + full-res contact shadows (recommended).");
-            if (DXRPasses::rt_shadows)
-            {
-               ImGui::Indent();
-               draw_slider("DXR Sun Softness", DXRPasses::sun_softness, 0.25f, 3.f, 1.f, "DXRSunSoftness");
                ImGui::Unindent();
             }
             if (DXRPasses::AnyEnabled())
@@ -1253,6 +1302,8 @@ public:
          }
          draw_checkbox("True 360-Degree Movement & Camera Deadzone Fix", QoLTools::smooth_360_movement, "QoL360Movement",
             "Replaces the game's sticky axial cross-deadzone on BOTH left stick (Hinako 360-degree movement) and right stick (Common camera rotation) with a smooth circular radial deadzone.");
+         draw_checkbox("Sync Walk & Run Cycles (Fix Foot Sliding)", QoLTools::fix_foot_slide, "QoLFootSlideFix",
+            "Matches Hinako's walk and run animation playback speeds to her true ground velocity in both School and The Common, removing vanilla's 1.0x floor and Common ice-skating.");
 
          ImGui::Spacing();
          ImGui::TextDisabled("Cutscenes & Battles");
@@ -1270,6 +1321,8 @@ public:
             "Speeds up combat only (toggle with RB in battle or F6, or hold RT during battle to temporarily fast-forward). Exploration, cutscenes, victory animation, and results stay at normal speed.");
          ImGui::Indent();
          draw_slider("Battle Speed", QoLTools::battle_speed_scale, 1.0f, 2.5f, 1.5f, "QoLBattleSpeedScale", nullptr, "%.2fx");
+         draw_checkbox("Battle Speed Timeline Indicator", QoLTools::battle_speed_indicator, "QoLBattleSpeedIndicator",
+            "Shows a compact speed badge to the right of the battle timeline whenever battle fast-forward is active.");
          ImGui::Unindent();
          draw_checkbox("Skip Any FMV (Esc / Space / Start / B)", QoLTools::skip_fmv, "QoLSkipFMV",
             "Allows cleanly skipping all pre-rendered FMVs including unskippable intro/story movies.");
@@ -1319,8 +1372,8 @@ public:
             ImGui::Unindent();
          }
 
-         draw_checkbox("Smooth Follow Camera (Ease-In / Ease-Out)", CameraTools::smooth_follow, "CameraSmoothFollow",
-            "Adds modern critically-damped camera follow smoothing with soft ease-in/ease-out and subtle movement look-ahead (instant snap on cuts & disabled during cutscenes).");
+         draw_checkbox("Smoother Camera", CameraTools::smooth_follow, "CameraSmoothFollow",
+            "Critically-damped camera follow smoothing with soft ease-in/ease-out.");
          if (CameraTools::smooth_follow)
          {
             ImGui::Indent();
@@ -1350,6 +1403,15 @@ public:
       ImGui::Checkbox("Smooth Shading Ramps", &ramp_upgrades);
       ImGui::Checkbox("Log Buffer Report (slow)", &BufferReport::enabled);
       ImGui::Checkbox("DXR Split-Screen A/B (F8: Left=Vanilla, Right=DXR)", &DXRPasses::split_screen_ab);
+      if (ImGui::Checkbox("Experimental: Hybrid RT Shadows (DXR)", &DXRPasses::rt_shadows))
+         reshade::set_config_value(nullptr, NAME, "DXRShadows", DXRPasses::rt_shadows);
+      if (DXRPasses::rt_shadows)
+      {
+         ImGui::Indent();
+         if (ImGui::SliderFloat("DXR Sun Softness", &DXRPasses::sun_softness, 0.25f, 3.f, "%.2f"))
+            reshade::set_config_value(nullptr, NAME, "DXRSunSoftness", DXRPasses::sun_softness);
+         ImGui::Unindent();
+      }
       ImGui::Text("Shading ramps upgraded: %u (pending: %u)", RampUpgrade::upgraded_count.load(), RampUpgrade::pending_count.load());
       ImGui::Text("Reflection shaders patched: %u", SaturateOutput::patched_count.load());
       ImGui::Text("Interface shaders limited: %u, draws clipped: %u", UnormRange::limited_shaders.load(), UnormRange::clipped_draws.load());
@@ -1365,6 +1427,9 @@ public:
       ImGui::Text("Ambient occlusion: %u draws, %u times without the lighting", AmbientOcclusion::draws.load(), AmbientOcclusion::missed.load());
       ImGui::Text("Character shaders: %u patched, %u failed. Draws: %u light, %u hair (%u split), %u outlines (%u GS)", CharacterShading::patched_shaders.load(), CharacterShading::failed_shaders.load(), CharacterShading::light_draws.load(), CharacterShading::hair_draws.load(), CharacterShading::hair_splits.load(), CharacterShading::outline_draws.load(), CharacterShading::outline_gs_draws.load());
       VectorFonts::DrawImGuiStatus();
+      ImGui::Text("UIPolish: G1T hooks %u/4 (%u overrides) | .kscl mips %u built (%u draws) | tilted AA %u draws",
+         UIPolish::hooks_installed.load(), UIPolish::logical_dim_overrides.load(),
+         UIPolish::built_mipchains.load(), UIPolish::mip_draws.load(), UIPolish::tilted_aa_draws.load());
       ImGui::Text("HDR videos: %u draws, %u players open", VideoHDR::draws.load(), VideoHDR::players.load());
       ImGui::Text("DLAA: %u frames, %u new starts, %u dropped, %u repaired%s. Last frame: %u jittered, %u captured (%u verts), %u moving", DLAA::frames.load(), DLAA::resets.load(), DLAA::dropped_jobs.load(), DLAA::repaired_buffers.load(), (gdd && gdd->dlaa_state.disabled_after_failures) ? " [DISABLED after failures]" : "", DLAA::jittered_draws.load(), DLAA::captured_draws.load(), DLAA::captured_vertices.load(), DLAA::moving_draws.load());
       if (gdd)
@@ -1412,7 +1477,7 @@ public:
       ImGui::NewLine();
       ImGui::TextWrapped("HDR output, higher precision, DLAA, cleaner shadows, light and post processing, optional hardware ray tracing, and camera, controller and quality of life options.");
       ImGui::TextWrapped("Built with the Luma Framework and ReShade.");
-      ImGui::TextWrapped("Uses NVIDIA DLSS (NVIDIA RTX) by NVIDIA Corporation, and AMD FidelityFX Super Resolution by Advanced Micro Devices, Inc. Neither company made or endorses this mod. Their terms are in the \"Licenses\" folder of the download.");
+      ImGui::TextWrapped("Uses NVIDIA DLSS / DLSS Frame Generation (NVIDIA RTX) by NVIDIA Corporation, AMD FidelityFX Super Resolution / Frame Generation by Advanced Micro Devices, Inc., and Intel XeSS / XeSS Frame Generation by Intel Corporation. None of these companies made or endorse this mod. Their terms are in the \"Licenses\" folder of the download.");
    }
 };
 
@@ -1496,6 +1561,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    if (ul_reason_for_call == DLL_PROCESS_DETACH)
    {
       reshade::unregister_overlay("OSD", OnAutoplayHudOverlay);
+      UIPolish::UnregisterEvents();
       ControllerPrompts::UnregisterEvents();
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchainEvent);
       reshade::unregister_event<reshade::addon_event::set_fullscreen_state>(OnSetFullscreenStateEvent);
@@ -1511,17 +1577,24 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       QoLTools::Shutdown(process_terminating);
       FastLoad::Shutdown(process_terminating);
       VectorFonts::Shutdown(process_terminating);
+      UIPolish::Shutdown(process_terminating);
       WindowFix::OnProcessDetach(process_terminating);
       CutsceneFocus::Shutdown(process_terminating);
       CameraTools::Shutdown(process_terminating);
       DepthPrecision::Shutdown(process_terminating);
       CullingFix::Shutdown(process_terminating);
+      RenderScale::Shutdown(process_terminating);
       FramePacing::OnProcessDetach(lpReserved != nullptr);
       if (!lpReserved)
       {
+         FrameGeneration::Release();
          FreezeFrame::OnDestroyDevice(nullptr);
          DebugTools::OnDestroyDevice(nullptr);
          NativeSettingsUI::OnDestroyDevice(nullptr);
+         ControllerPrompts::OnDestroyDevice(nullptr);
+#if DEVELOPMENT
+         DrawProfiler::Shutdown();
+#endif
          GpuProfiler::Shutdown();
       }
    }
@@ -1543,6 +1616,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       NativeSettingsUI::callbacks = MakeNativeSettingsCallbacks();
       reshade::register_overlay("OSD", OnAutoplayHudOverlay);
       ControllerPrompts::RegisterEvents();
+      UIPolish::RegisterEvents();
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchainEvent);
       reshade::register_event<reshade::addon_event::set_fullscreen_state>(OnSetFullscreenStateEvent);
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegionEvent);

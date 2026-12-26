@@ -329,10 +329,12 @@ namespace CharacterPatches
       return Apply(tokens, count, edits);
    }
 
-   // Splits forward alpha-blended shaders with the standard "mad o0.xyzw, rColor, rB, rC" epilogue (e.g. 0x8706CDC6 sheer reflector outfits)
-   // into an opaque depth-writing pass (alpha >= threshold) and a sheer read-only-depth pass (alpha < threshold) so translucent fabric
-   // no longer overwrites background depth and punches sharp holes into Depth of Field.
-   inline Tokens AlphaSplit(const uint32_t* tokens, size_t count, float threshold, bool keep_opaque)
+   // Splits forward alpha-blended shaders with the standard "mad o0.xyzw, rColor, rB, rC" epilogue (e.g. 0x8706CDC6 sheer reflector outfits, hair)
+   // into an opaque depth-writing pass (alpha >= eff_threshold) and a sheer read-only-depth pass (alpha < eff_threshold).
+   // When near_threshold < threshold and SV_Position.z is declared, pixels in the near-blurred foreground (pos.z < cb[cb_slot][0].x)
+   // use near_threshold instead of threshold so wispy foreground hair and sheer cloth write foreground depth and blur smoothly in DoF
+   // while in-focus characters keep the higher threshold so wispy tips never punch sharp holes into far-blurred backgrounds.
+   inline Tokens AlphaSplit(const uint32_t* tokens, size_t count, float threshold, bool keep_opaque, float near_threshold = -1.f, uint32_t cb_slot = 9u)
    {
       std::vector<Instruction> code;
       if (!Parse(tokens, count, code) || code.size() < 4) return {};
@@ -341,15 +343,44 @@ namespace CharacterPatches
       const uint32_t* const out = tokens + code[last - 1].start;
       if (code[last - 1].opcode != op_mad || code[last - 1].length != 9 || !IsWrite(out + 1, output, mask_xyzw) || out[2] != 0 || !IsTemp(out + 3) || !IsTemp(out + 5) || !IsTemp(out + 7)) return {};
       const uint32_t rColor = out[4], rB = out[6], rC = out[8];
+
+      size_t first_cb = 0;
+      uint32_t pos_reg = UINT32_MAX;
+      for (size_t i = 0; i < code.size(); i++)
+      {
+         const uint32_t* t = tokens + code[i].start;
+         if (code[i].opcode == op_dcl_constant_buffer && first_cb == 0) first_cb = i;
+         if (code[i].opcode == op_dcl_input_ps_siv && code[i].length >= 4 && t[3] == 1u && ((t[1] >> 4) & mask_z) != 0)
+            pos_reg = t[2];
+      }
+      const bool use_near = (near_threshold >= 0.f && near_threshold < threshold && first_cb != 0 && pos_reg != UINT32_MAX);
+
       std::vector<Edit> edits;
+      if (use_near)
+      {
+         Tokens decl;
+         Add(decl, op_dcl_constant_buffer, { { 0x00208E46u, cb_slot, 1 } });
+         edits.push_back({ code[first_cb].start, 0, std::move(decl) });
+      }
       uint32_t n = 0;
       if (!AddTemp(tokens, code, edits, n)) return {};
       Tokens test;
       Add(test, op_mad, { Write(temp, n, mask_x), ReadOne(temp, rColor, 3), ReadOne(temp, rB, 3), ReadOne(temp, rC, 3) });
-      if (keep_opaque) Add(test, op_lt, { Write(temp, n, mask_y), ReadOne(temp, n, 0), Number(threshold) });
-      else Add(test, op_lt, { Write(temp, n, mask_y), Number(threshold), ReadOne(temp, n, 0) });
+      if (use_near)
+      {
+         Add(test, op_lt, { Write(temp, n, mask_z), ReadOne(input, pos_reg, 2), BufferOne(cb_slot, 0, 0) });
+         Add(test, op_movc, { Write(temp, n, mask_z), ReadOne(temp, n, 2), Number(near_threshold), Number(threshold) });
+         if (keep_opaque) Add(test, op_lt, { Write(temp, n, mask_y), ReadOne(temp, n, 0), ReadOne(temp, n, 2) });
+         else Add(test, op_lt, { Write(temp, n, mask_y), ReadOne(temp, n, 2), ReadOne(temp, n, 0) });
+      }
+      else
+      {
+         if (keep_opaque) Add(test, op_lt, { Write(temp, n, mask_y), ReadOne(temp, n, 0), Number(threshold) });
+         else Add(test, op_lt, { Write(temp, n, mask_y), Number(threshold), ReadOne(temp, n, 0) });
+      }
       Add(test, op_discard | 0x00040000u, { ReadOne(temp, n, 1) });
       edits.push_back({ code[last - 1].start, 0, std::move(test) });
+      std::stable_sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.start < b.start; });
       return Apply(tokens, count, edits);
    }
 

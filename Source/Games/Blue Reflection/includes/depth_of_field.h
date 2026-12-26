@@ -21,6 +21,8 @@ namespace DepthOfField
    constexpr uint32_t dof_blur_front_hash = 0x3E7C3954; // Post: DoF Blur Front (1x/frame, unused when our DoF replaces fKIDSDOFType == 0)
    constexpr uint32_t dof_blur_back_hash = 0x170B9B40;  // Post: DoF Blur Back (6x/frame)
    constexpr float translucent_alpha_threshold = 0.75f;
+   constexpr float translucent_near_alpha_threshold = 0.20f;
+   constexpr UINT translucent_near_cb_slot = 9u;
    constexpr UINT blur_front_slot = 2, exposure_slot = 3, merge_slot = 4, blur_back_slot = 5, effects_slot = 8, layers_slot = 14, layers_count = 10, effects_blur_slot = 25; // Of the composite, which uses 0 to 12 itself (t24 = emission)
 
    inline bool enabled = true;
@@ -92,7 +94,8 @@ namespace DepthOfField
       Layer effects_blur[2]; // At a quarter: downsampled effects, then CoC-blurred effects (bound to t25)
       UINT effects_width = 0, effects_height = 0;
       UINT effects_blur_width = 0, effects_blur_height = 0;
-      com_ptr<ID3D11Buffer> settings, amount_settings;
+      com_ptr<ID3D11Buffer> settings, amount_settings, translucent_near_cb;
+      float last_translucent_near_z = -1.f;
       std::mutex translucent_mutex; // Of "translucent_shaders": the thread that records the draws and the one that presents create them
       com_ptr<ID3D11PixelShader> translucent_shaders[TranslucentVariantCount]; // Never replaced once they exist
       // Private copy of scene depth so sheer reflector cape layers (alpha < 0.75) self-occlude 100% identically
@@ -142,8 +145,8 @@ namespace DepthOfField
       if (shader_hash != translucent_cloth_hash || !code || !shader_object || size % sizeof(uint32_t) != 0) return;
       const uint32_t* const tokens = reinterpret_cast<const uint32_t*>(code);
       const size_t count = size / sizeof(uint32_t);
-      const auto opaque = CharacterPatches::AlphaSplit(tokens, count, translucent_alpha_threshold, true);
-      const auto sheer = CharacterPatches::AlphaSplit(tokens, count, translucent_alpha_threshold, false);
+      const auto opaque = CharacterPatches::AlphaSplit(tokens, count, translucent_alpha_threshold, true, translucent_near_alpha_threshold, translucent_near_cb_slot);
+      const auto sheer = CharacterPatches::AlphaSplit(tokens, count, translucent_alpha_threshold, false, translucent_near_alpha_threshold, translucent_near_cb_slot);
       if (opaque.empty() || sheer.empty()) return;
       auto build = [&](const CharacterPatches::Tokens& prog)
       {
@@ -287,7 +290,7 @@ namespace DepthOfField
    //   2) Scene depth is copied to a private depth buffer, and sheer pixels (alpha < 0.75) render with ORIGINAL DepthWrite=ALL
    //      against that private copy — preserving 100% vanilla self-occlusion on overlapping translucent cape folds while keeping
    //      the background depth intact in the main scene depth buffer so DoF never gets a sharp cutout hole!
-   inline bool DrawTranslucent(ID3D11Device* device, ID3D11DeviceContext* context, DeviceState& state, uint32_t shader_hash, bool use_forward_shadow, std::function<void()>* original_draw)
+   inline bool DrawTranslucent(ID3D11Device* device, ID3D11DeviceContext* context, DeviceState& state, uint32_t shader_hash, bool use_forward_shadow, std::function<void()>* original_draw, float near_blur_z = 0.f)
    {
       if (!enabled || !OpaqueAlpha::enabled || shader_hash != translucent_cloth_hash || !original_draw) return false;
       com_ptr<ID3D11BlendState> blend;
@@ -358,10 +361,26 @@ namespace DepthOfField
          if (entry->second.second) pass2_dss = entry->second.second.get();
       }
 
+      if (!state.translucent_near_cb)
+      {
+         const CD3D11_BUFFER_DESC bd(16, D3D11_BIND_CONSTANT_BUFFER);
+         if (FAILED(device->CreateBuffer(&bd, nullptr, &state.translucent_near_cb))) return false;
+      }
+      if (state.last_translucent_near_z != near_blur_z)
+      {
+         const float cb_data[4] = { near_blur_z, 0.f, 0.f, 0.f };
+         context->UpdateSubresource(state.translucent_near_cb.get(), 0, nullptr, cb_data, 0, 0);
+         state.last_translucent_near_z = near_blur_z;
+      }
+
       com_ptr<ID3D11PixelShader> orig_ps;
       context->PSGetShader(&orig_ps, nullptr, nullptr);
+      com_ptr<ID3D11Buffer> orig_cb;
+      context->PSGetConstantBuffers(translucent_near_cb_slot, 1, &orig_cb);
+      ID3D11Buffer* const near_cb = state.translucent_near_cb.get();
+      context->PSSetConstantBuffers(translucent_near_cb_slot, 1, &near_cb);
 
-      // Pass 1: opaque trim/ribbons write to main scene depth normally
+      // Pass 1: opaque trim/ribbons (and near-blurred foreground cape folds) write to main scene depth normally
       context->PSSetShader(op_ps, nullptr, 0);
       (*original_draw)();
 
@@ -377,6 +396,8 @@ namespace DepthOfField
       if (pass2_dss != dss.get()) context->OMSetDepthStencilState(dss.get(), stencil_ref);
       context->OMSetRenderTargets(1, &rtv_raw, dsv.get());
       context->PSSetShader(orig_ps.get(), nullptr, 0);
+      ID3D11Buffer* const restore_cb = orig_cb.get();
+      context->PSSetConstantBuffers(translucent_near_cb_slot, 1, &restore_cb);
       translucent_splits++;
       return true;
    }
@@ -732,6 +753,7 @@ namespace DepthOfField
       state.skipped_native_dof_this_frame = false;
       state.star_merge_width = state.star_merge_height = 0;
       state.has_amount = false;
+      state.last_translucent_near_z = -1.f;
    }
 
    inline void OnPresent(DeviceState& state)

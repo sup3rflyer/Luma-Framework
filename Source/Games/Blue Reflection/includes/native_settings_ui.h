@@ -548,7 +548,7 @@ namespace NativeSettingsUI
    }
    inline const char* FrameGenerationProblem(const DeviceData& device_data)
    {
-      if (FrameGeneration::failed) return "Doesn't work on this system.";
+      if (!FrameGeneration::IsBackendAvailable(FrameGeneration::UserBackend::Auto)) return "Doesn't work on this system.";
       if (const char* const problem = callbacks.sr_problem ? callbacks.sr_problem(device_data) : nullptr) return problem;
       const int refresh_rate = FrameGeneration::refresh_rate;
       if (refresh_rate >= FrameGeneration::minimum_refresh_rate) return nullptr;
@@ -611,13 +611,13 @@ namespace NativeSettingsUI
 
       {
          Category& c = categories[0];
-         c.name = "Graphics & Ray Tracing";
+         c.name = "Graphics";
          {
             Setting s;
             s.kind = Kind::Choice;
             s.label = "Super Resolution";
             s.describe_option = [](const DeviceData& d, int i) -> std::string { // Short enough for a note above
-               if (i == 0) return RenderScale::IsActive() ? "The smaller scene of the upscale mode is only stretched, and looks soft." : "No DLAA and no upscaling, only the game's own FXAA.";
+               if (i == 0) return "No Super Resolution, only the game's own FXAA.";
                const std::string common = "For DLAA and upscaling. ";
                if (!callbacks.sr_available(d, i)) return common + "This one doesn't work on this system.";
                switch (i)
@@ -627,7 +627,7 @@ namespace NativeSettingsUI
                case 3: return common + "Works on nearly every graphics card.";
                // The driver compiles its shaders when it first runs (30 seconds on an RTX 5090) and keeps them for the next start
                case 4: return common + "Cleaner than FSR 3. The first use can pause the game for about 30 seconds.";
-               default: return common + "By Intel.";
+               default: return common + "Intel XeSS (Intel Arc XMX or any Shader Model 6.4+ graphics card).";
                }
             };
             s.options = { "None", "Auto", "DLSS", "FSR 3", "FSR 4", "XeSS" };
@@ -656,28 +656,66 @@ namespace NativeSettingsUI
             s.set_choice = [](DeviceData&, int i, bool) { RenderScale::chosen = i; };
             s.default_choice = [](const DeviceData&) { return int(RenderScale::Native); };
             s.describe_option = [](const DeviceData& d, int i) -> std::string {
-               if (i <= RenderScale::Native) return "Full resolution. Super Resolution only cleans edges and flicker. The best picture, and the highest GPU cost.";
+               if (i <= RenderScale::Native) return "Full resolution with native anti-aliasing. The best picture, and the highest GPU cost.";
                const auto [width, height] = RenderScale::GetSize(uint32_t(d.output_resolution.x), uint32_t(d.output_resolution.y), i);
-               return std::format("Draws the 3D scene at {} x {}, Super Resolution enlarges it. Faster, less fine detail. Menus stay sharp.", width, height);
+               return std::format("Draws the 3D scene at {} x {} and upscales to the output resolution.", width, height);
             };
-            s.note = [](const DeviceData& d) -> const char* {
-               if (RenderScale::chosen != RenderScale::Native && RenderScale::failed) return "Unavailable with this version of the game, it stays at DLAA.";
-               if (const char* const problem = callbacks.sr_problem ? callbacks.sr_problem(d) : nullptr) return problem;
+            s.unavailable = [](const DeviceData& d) -> const char* {
+               return callbacks.sr_problem ? callbacks.sr_problem(d) : nullptr;
+            };
+            s.note = [](const DeviceData&) -> const char* {
+               if (RenderScale::chosen != RenderScale::Native && RenderScale::failed) return "Unavailable with this version of the game, it stays at native resolution.";
                return RenderScale::chosen != RenderScale::active.load(std::memory_order_relaxed) ? "Takes effect after restarting the game." : nullptr;
             };
             s.confirm = true;
             c.settings.push_back(s);
          }
-         c.settings.push_back(MakeToggle("FrameGeneration", "Frame Generation", "Shows a calculated picture between every two frames, for smoother motion on fast displays. Input reacts slightly later.", &FrameGeneration::chosen, false, &FrameGenerationProblem));
-         c.settings.back().note = &FrameGenerationNote;
-         c.settings.push_back(MakeToggle("DXRReflections", "Ray Traced Reflections", "Full 360-degree hardware ray traced reflections on floors, glass, and water. High GPU cost; fine-tune in the Luma overlay.", &DXRPasses::rt_reflections, false));
+         {
+            Setting s;
+            s.kind = Kind::Choice;
+            s.key = "FrameGeneration";
+            s.label = "Frame Generation";
+            static_assert(int(FrameGeneration::UserBackend::Count) <= std::tuple_size_v<decltype(s.options)>);
+            for (const char* const name : FrameGeneration::user_backend_names) s.options[size_t(s.option_count++)] = name;
+            s.selector = true;
+            s.get_choice = [](const DeviceData&) { return std::clamp(FrameGeneration::chosen, 0, int(FrameGeneration::UserBackend::Count) - 1); };
+            s.set_choice = [](DeviceData&, int i, bool) { FrameGeneration::chosen = std::clamp(i, 0, int(FrameGeneration::UserBackend::Count) - 1); };
+            s.default_choice = [](const DeviceData&) { return int(FrameGeneration::UserBackend::Off); };
+            s.option_available = [](const DeviceData&, int i) { return FrameGeneration::IsBackendAvailable(FrameGeneration::UserBackend(i)); };
+            s.unavailable = &FrameGenerationProblem;
+            s.note = &FrameGenerationNote;
+            s.describe_option = [](const DeviceData&, int i) -> std::string {
+               const auto ub = FrameGeneration::UserBackend(i);
+               if (ub == FrameGeneration::UserBackend::Off) return "Shows a calculated picture between every two frames for smoother motion on 100+ Hz displays. Input reacts slightly later.";
+               if (!FrameGeneration::IsBackendAvailable(ub))
+               {
+                  if (ub == FrameGeneration::UserBackend::DLSS) return FrameGeneration::dlssg_unavailable_reason;
+                  if (ub == FrameGeneration::UserBackend::XeSS) return FrameGeneration::xess_unavailable_reason;
+                  return "This backend isn't available on this system.";
+               }
+               switch (ub)
+               {
+               case FrameGeneration::UserBackend::Auto:
+                  return std::format("Picks the best backend for this graphics card ({}).", FrameGeneration::GetBackendShortName(FrameGeneration::ResolveBackend(int(FrameGeneration::UserBackend::Auto))));
+               case FrameGeneration::UserBackend::DLSS:
+                  return "NVIDIA DLSS Frame Generation (RTX 40/50 series with Hardware-accelerated GPU Scheduling).";
+               case FrameGeneration::UserBackend::FSR:
+                  return "AMD FidelityFX Frame Generation (FSR 4 ML on RDNA 4, FSR 3.1 on other GPUs). Works on every graphics card.";
+               case FrameGeneration::UserBackend::XeSS:
+                  return "Intel XeSS Frame Generation (Intel Arc XMX or any Shader Model 6.4+ graphics card).";
+               default: return "";
+               }
+            };
+            s.confirm = true;
+            c.settings.push_back(s);
+         }
+         c.settings.push_back(MakeToggle("DXRReflections", "Ray Traced Reflections", "Full 360-degree hardware ray traced reflections on floors, glass, and water. High GPU cost.", &DXRPasses::rt_reflections, false));
          c.settings.back().note = &DXRNote;
          c.settings.push_back(MakeToggle("DXRGI", "Ray Traced GI & AO", "Hardware ray traced global illumination and geometric ambient occlusion with 360-degree bounce light. High GPU cost.", &DXRPasses::rt_gi, false));
          c.settings.back().note = &DXRNote;
-         c.settings.push_back(MakeToggle("DXRShadows", "Hybrid RT Shadows", "Combines hardware ray traced shadows with 4K shadow maps. Leave OFF for pure 4K shadow maps + contact shadows (faster).", &DXRPasses::rt_shadows, false));
-         c.settings.back().note = &DXRNote;
-         c.settings.push_back(MakeToggle("VolumetricFog", "Volumetric Fog", "Smooth atmospheric haze and 3D shadow-marched volumetric sunbeams through windows, pillars, and trees.", &VolumetricFog::enabled, true));
-         c.settings.push_back(MakeToggle("VfxLights", "VFX & World Lights", "Spells, battle effects, vending machines, portals, and glowing surfaces dynamically light up nearby floors and characters.", &VfxLights::enabled, true));
+         c.settings.push_back(MakeToggle("VolumetricFog", "Volumetric Fog", "Smooth atmospheric haze and 3D volumetric sunbeams through windows, pillars, and trees.", &VolumetricFog::enabled, true));
+         c.settings.push_back(MakeToggle("VfxLights", "VFX & World Lights", "Spells, battle effects, portals, and glowing surfaces dynamically light up nearby floors and characters.", &VfxLights::enabled, true));
+         c.settings.push_back(MakeToggle("QoLDrawDistance", "Extended Draw Distance", "Increases NPC, prop, and effect visibility distance beyond the game's 100 m limit. Moderate GPU/CPU cost outdoors.", &QoLTools::extended_draw_distance, true));
       }
 
       {
@@ -687,7 +725,7 @@ namespace NativeSettingsUI
             Setting s;
             s.kind = Kind::Choice;
             s.label = "Display Mode";
-            s.text = "HDR also turns on HDR in Windows. Brightness is read from Windows automatically; only adjust below if needed.";
+            s.text = "HDR also turns on HDR in Windows. Brightness is read from Windows automatically.";
             s.options = { "SDR", "HDR" };
             s.option_count = 2;
             s.present = [] { return callbacks.set_display_mode != nullptr; };
@@ -707,7 +745,7 @@ namespace NativeSettingsUI
             s.kind = Kind::Choice;
             s.key = "WindowDisplayMode";
             s.label = "Window Mode";
-            s.text = "Switches between Borderless Fullscreen and standard centered Windowed mode live without restarting.";
+            s.text = "Switches between Borderless Fullscreen and standard centered Windowed mode.";
             s.options = { "Borderless Fullscreen", "Windowed" };
             s.option_count = 2;
             s.selector = true;
@@ -727,7 +765,7 @@ namespace NativeSettingsUI
             s.kind = Kind::Choice;
             s.key = "FramePacingPresentMode";
             s.label = "Present Mode";
-            s.options = { "Low-Latency VSync", "VRR / Tearing + Limiter", "Game Default" };
+            s.options = { "VSync", "VRR / Unlocked", "Original" };
             s.option_count = 3;
             s.selector = true;
             s.get_choice = [](const DeviceData&) { return int(FramePacing::present_mode); };
@@ -738,34 +776,33 @@ namespace NativeSettingsUI
             s.describe = [](const DeviceData&) -> const char* {
                switch (FramePacing::present_mode)
                {
-               case FramePacing::PresentMode::LowLatencyVSync: return "Low-Latency VSync (recommended): several buffers with MaxFrameLatency=1 for smooth pacing and low input lag.";
-               case FramePacing::PresentMode::VrrTearingPaced: return "VRR / Tearing + Limiter: SyncInterval=0 with guarded tearing and a precision waitable FPS cap.";
-               default: return "Game Default: passes the game's Present calls through untouched.";
+               case FramePacing::PresentMode::LowLatencyVSync: return "Synchronizes frames to your display with low input latency. Recommended for fixed-refresh displays.";
+               case FramePacing::PresentMode::VrrTearingPaced: return "Disables VSync with tearing support and an optional FPS limit. Best for G-Sync / FreeSync displays.";
+               default: return "Uses the game's original presentation mode untouched.";
                }
             };
             s.without_upgrades = true;
             c.settings.push_back(s);
          }
-         c.settings.push_back(MakeSlider("FramePacingFpsLimit", "FPS Limit", "Precision frame rate cap used in VRR / Tearing mode (0 = No Limit, 30..240 FPS).", &FramePacing::fps_limit, 60.f, 0.f, 240.f, 1.f, "%.0f FPS", [](const DeviceData&) -> const char* { return FramePacing::present_mode == FramePacing::PresentMode::VrrTearingPaced ? nullptr : "Needs the Present Mode \"VRR / Tearing + Limiter\"."; }));
+         c.settings.push_back(MakeSlider("FramePacingFpsLimit", "FPS Limit", "Frame rate cap used in VRR / Unlocked mode (0 = No Limit, 30..240 FPS).", &FramePacing::fps_limit, 60.f, 0.f, 240.f, 1.f, "%.0f FPS", [](const DeviceData&) -> const char* { return FramePacing::present_mode == FramePacing::PresentMode::VrrTearingPaced ? nullptr : "Needs Present Mode set to \"VRR / Unlocked\"."; }));
          c.settings.back().note = &PresentModeNote;
          c.settings.back().sanitize = &SanitizeFpsLimit;
          c.settings.back().changed = &PacingChanged;
          c.settings.back().zero_text = "No Limit";
          c.settings.back().without_upgrades = true;
-         c.settings.push_back(MakeSlider("ScenePeakWhite", "HDR Peak Brightness", "The brightest nits value your display can emit. Directly calibrating in Windows is recommended.", &cb_luma_global_settings.ScenePeakWhite, 1000.f, 400.f, 10000.f, 10.f, "%.0f", &NeedsHDR));
+         c.settings.push_back(MakeSlider("ScenePeakWhite", "HDR Peak Brightness", "The brightest nits value your display can emit.", &cb_luma_global_settings.ScenePeakWhite, 1000.f, 400.f, 10000.f, 10.f, "%.0f", &NeedsHDR));
          c.settings.back().fast_step = 100.f;
          c.settings.back().get_default = [](const DeviceData& d) { return float(d.default_user_peak_white); };
          c.settings.back().to_config = [](const DeviceData& d, float value) { return value == d.default_user_peak_white ? 0.f : value; };
          c.settings.back().changed = &GlobalSettingsChanged;
          c.settings.back().without_upgrades = true;
          c.settings.back().only_reset_if_available = true;
-         c.settings.push_back(MakeSlider("ScenePaperWhite", "HDR Paper White", "Overall scene brightness in nits. Keep comfortably below peak brightness to preserve HDR dynamic range.", &cb_luma_global_settings.ScenePaperWhite, 203.f, srgb_white_level, 500.f, 1.f, "%.0f", &NeedsHDR));
+         c.settings.push_back(MakeSlider("ScenePaperWhite", "HDR Reference White", "Overall scene brightness in nits. Keep comfortably below peak brightness to preserve HDR dynamic range.", &cb_luma_global_settings.ScenePaperWhite, 203.f, srgb_white_level, 500.f, 1.f, "%.0f", &NeedsHDR));
          c.settings.back().get_default = [](const DeviceData&) { return float(default_paper_white); };
          c.settings.back().note = [](const DeviceData&) -> const char* { return IsHDR() && cb_luma_global_settings.ScenePaperWhite > cb_luma_global_settings.ScenePeakWhite ? "This is above the peak brightness, the image will look bad." : nullptr; };
          c.settings.back().changed = &GlobalSettingsChanged;
          c.settings.back().without_upgrades = true;
          c.settings.back().only_reset_if_available = true;
-         c.settings.push_back(MakeToggle("TextResolution", "Sharp Native Text", "Renders menus and dialogue text at full native display resolution instead of stretched 1080p.", &VectorFonts::text_resolution_enabled, true));
       }
 
       {
@@ -777,7 +814,7 @@ namespace NativeSettingsUI
             s.kind = Kind::Choice;
             s.key = "ControllerPromptLayout";
             s.label = "Controller Prompts";
-            s.text = "Button icons shown throughout the UI. Changes immediately.\nAuto follows the connected controller and prefers PlayStation or Switch when multiple are plugged in.";
+            s.text = "Button icons shown throughout the UI. Changes immediately.";
             s.options = { "Auto", ControllerPrompts::family_names[0], ControllerPrompts::family_names[1], ControllerPrompts::family_names[2] };
             s.option_count = 4;
             s.selector = true;
@@ -791,12 +828,38 @@ namespace NativeSettingsUI
             s.without_upgrades = true;
             c.settings.push_back(s);
          }
-         c.settings.push_back(MakeToggle("QoLSprint", "Sprint", "Hold Shift or Right Trigger (or tap L3) to sprint across School and The Common with scaled run animation.", &QoLTools::sprint_enabled, true));
-         c.settings.push_back(MakeSlider("QoLSprintSpeed", "Sprint Speed", "How much faster than running a sprint is (up to 4x). The run animation speeds up with it.", &QoLTools::sprint_multiplier, 1.45f, 1.f, 4.f, 0.05f, "%.2fx", needs_sprint));
-         c.settings.push_back(MakeToggle("QoLCutsceneAutoplay", "Cutscene Autoplay", "Automatically advances dialogue after text and voice finish (also toggleable with RB in cutscenes or F7). Pauses on choices.", &QoLTools::cutscene_autoplay, false));
-         c.settings.push_back(MakeToggle("QoLBattleSpeed", "Faster Battles", "Speeds up combat only (toggle with RB in battle or F6, or hold RT to speed up). Victory animation and results stay at normal speed.", &QoLTools::battle_speed_enabled, false));
-         c.settings.push_back(MakeToggle("QoLDrawDistance", "Extended Draw Distance", "Increases NPC, prop, and effect visibility distance beyond the game's 100 m limit. Moderate GPU/CPU cost outdoors.", &QoLTools::extended_draw_distance, true));
-         c.settings.push_back(MakeToggle("CameraSmoothFollow", "Smooth Follow Camera", "Critically-damped camera follow smoothing with soft ease-in/ease-out (instant snap on cuts; off during cutscenes).", &CameraTools::smooth_follow, true));
+         c.settings.push_back(MakeToggle("QoLSprint", "Sprint", "Hold Shift to sprint across School and The Common.", &QoLTools::sprint_enabled, true));
+         c.settings.back().describe = [](const DeviceData&) -> const char* {
+            if (!QoLTools::last_input_is_gamepad.load(std::memory_order_relaxed)) return "Hold Shift to sprint across School and The Common.";
+            switch (ControllerPrompts::GetActiveFamily())
+            {
+            case 2: return "Hold R2 (or tap L3) to sprint across School and The Common.";
+            case 3: return "Hold ZR (or tap L3) to sprint across School and The Common.";
+            default: return "Hold RT (or tap L3) to sprint across School and The Common.";
+            }
+         };
+         c.settings.push_back(MakeSlider("QoLSprintSpeed", "Sprint Speed", "How much faster than running a sprint is.", &QoLTools::sprint_multiplier, 1.45f, 1.f, 4.f, 0.05f, "%.2fx", needs_sprint));
+         c.settings.push_back(MakeToggle("QoLCutsceneAutoplay", "Cutscene Autoplay", "Automatically advances dialogue after text and voice finish (F7). Pauses on choices.", &QoLTools::cutscene_autoplay, false));
+         c.settings.back().describe = [](const DeviceData&) -> const char* {
+            if (!QoLTools::last_input_is_gamepad.load(std::memory_order_relaxed)) return "Automatically advances dialogue after text and voice finish (F7). Pauses on choices.";
+            switch (ControllerPrompts::GetActiveFamily())
+            {
+            case 2: return "Automatically advances dialogue after text and voice finish (R1). Pauses on choices.";
+            case 3: return "Automatically advances dialogue after text and voice finish (R). Pauses on choices.";
+            default: return "Automatically advances dialogue after text and voice finish (RB). Pauses on choices.";
+            }
+         };
+         c.settings.push_back(MakeToggle("QoLBattleSpeed", "Faster Battles", "Speeds up combat only (F6 to toggle).", &QoLTools::battle_speed_enabled, false));
+         c.settings.back().describe = [](const DeviceData&) -> const char* {
+            if (!QoLTools::last_input_is_gamepad.load(std::memory_order_relaxed)) return "Speeds up combat only (F6 to toggle).";
+            switch (ControllerPrompts::GetActiveFamily())
+            {
+            case 2: return "Speeds up combat only (R1 to toggle, or hold R2).";
+            case 3: return "Speeds up combat only (R to toggle, or hold ZR).";
+            default: return "Speeds up combat only (RB to toggle, or hold RT).";
+            }
+         };
+         c.settings.push_back(MakeToggle("CameraSmoothFollow", "Smoother Camera", "Critically-damped camera follow smoothing with soft ease-in/ease-out.", &CameraTools::smooth_follow, true));
       }
       return categories;
    }
@@ -1409,11 +1472,11 @@ namespace NativeSettingsUI
    // The page
    // ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
-   constexpr float first_row_y = 285.f;
+   constexpr float first_row_y = 286.f;
    constexpr float row_height = 75.f;
-   constexpr size_t visible_rows = 7;
+   constexpr size_t visible_rows = 6; // Shows 6 full rows; longer lists clip the 7th row half-covered at list_bottom as a scroll cue
    constexpr float list_top = 250.f;
-   constexpr float list_bottom = 772.f;
+   constexpr float list_bottom = 740.f;
    constexpr float reset_row_y = 915.f;
    constexpr float tab_x = 755.f;
    constexpr float tab_y = 131.f;
@@ -1804,7 +1867,7 @@ namespace NativeSettingsUI
 
       if (page.rows.size() > visible_rows)
       {
-         constexpr float top = 255.f, bottom = 765.f;
+         constexpr float top = 255.f, bottom = 735.f;
          const float count = float(page.rows.size());
          const float thumb_top = top + (bottom - top) * page.scroll / count;
          painter.Rect(1473.5f, top, 1476.5f, bottom, color_track_line, 0.35f);

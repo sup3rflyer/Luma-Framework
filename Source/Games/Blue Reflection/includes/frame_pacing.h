@@ -1526,7 +1526,7 @@ namespace FramePacing
    inline void DrawImGuiSettings(reshade::api::effect_runtime* runtime = nullptr)
    {
       int mode_idx = static_cast<int>(present_mode);
-      if (ImGui::Combo("Present Mode", &mode_idx, "Low-Latency VSync (Recommended)\0VRR / Tearing + Precision Limiter\0Game Default\0"))
+      if (ImGui::Combo("Present Mode", &mode_idx, "VSync (Recommended)\0VRR / Unlocked\0Original\0"))
       {
          present_mode = static_cast<PresentMode>(mode_idx);
          Get().next_frame_qpc = 0;
@@ -1535,9 +1535,9 @@ namespace FramePacing
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
          ImGui::SetTooltip(
-            "Low-Latency VSync: SyncInterval=1, several buffers, and MaxFrameLatency=1 for ultra-even frame pacing with minimal input lag.\n"
-            "VRR / Tearing + Precision Limiter: SyncInterval=0 with guarded ALLOW_TEARING and high-resolution waitable timer + spin-tail FPS cap.\n"
-            "Game Default: Passes the game's Present arguments through untouched.");
+            "VSync: Synchronizes frames to your display with low input latency (SyncInterval=1, MaxFrameLatency=1). Recommended for fixed-refresh displays.\n"
+            "VRR / Unlocked: Disables VSync with guarded tearing and an optional high-precision FPS limit. Best for G-Sync / FreeSync displays.\n"
+            "Original: Passes the game's Present calls through untouched.");
       }
 
       if (present_mode == PresentMode::VrrTearingPaced)
@@ -1554,7 +1554,7 @@ namespace FramePacing
          }
          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          {
-            ImGui::SetTooltip("Precision frame rate cap used in VRR / Tearing mode (0 = Unlimited, 30..240 FPS).");
+            ImGui::SetTooltip("Frame rate cap used in VRR / Unlocked mode (0 = Unlimited, 30..240 FPS).");
          }
          DrawResetButton(fps_limit, 60.f, "FramePacingFpsLimit", runtime);
          ImGui::Unindent();
@@ -1566,7 +1566,7 @@ namespace FramePacing
       }
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
-         ImGui::SetTooltip("Shows the game's loading icon after a quarter of a second instead of a full second, so short loads between rooms don't look like a freeze.");
+         ImGui::SetTooltip("Shows the loading icon sooner (0.25s instead of 1s) so brief loads don't feel longer than they are.");
       }
 
       const auto& s = Get();

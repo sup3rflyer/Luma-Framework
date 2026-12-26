@@ -85,7 +85,8 @@ namespace DLAA
       float prev_jitter[2];
       float output_size[2];
       float scale[2];
-      float padding2[2];
+      float dof_scale;
+      float padding2;
    };
    static_assert(sizeof(Settings) % 16 == 0, "DLAA::Settings must be 16-byte aligned");
 
@@ -99,6 +100,7 @@ namespace DLAA
       float jitter_x = 0.f, jitter_y = 0.f;
       bool reset = false;
       float fov = 0.f, near_plane = 0.f, far_plane = 0.f;
+      FrameGeneration::CameraFrame camera;
       uint64_t frame_index = 0;
       ID3D11DeviceContext* context = nullptr; // That recorded it. Only to compare
       uint32_t queued_at = 0;                 // In presents
@@ -1015,7 +1017,7 @@ namespace DLAA
    }
 
    // Takes the wobble of the jitter out of the edges of a picture, see the shader. It has the size of the scene, or with "focus" also the one of the finished picture. Changes the graphics state
-   inline void DrawSteady(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, DeviceState::Steady& steady, ID3D11RenderTargetView* target, bool focus)
+   inline void DrawSteady(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, DeviceState::Steady& steady, ID3D11RenderTargetView* target, bool focus, float dof_size = 0.f)
    {
       com_ptr<ID3D11Resource> resource;
       target->GetResource(&resource);
@@ -1034,7 +1036,7 @@ namespace DLAA
          if (desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1 || (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS) || (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) return;
          const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 1);
          if (FAILED(device->CreateShaderResourceView(resource.get(), &view, &steady.srv))) return;
-         const CD3D11_TEXTURE2D_DESC history(focus ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, desc.Width, desc.Height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+         const CD3D11_TEXTURE2D_DESC history(focus ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, desc.Width, desc.Height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
          for (int i = 0; i < 2; i++)
          {
             if (FAILED(device->CreateTexture2D(&history, nullptr, &steady.textures[i])) || FAILED(device->CreateShaderResourceView(steady.textures[i].get(), nullptr, &steady.srvs[i])) || FAILED(device->CreateRenderTargetView(steady.textures[i].get(), nullptr, &steady.rtvs[i]))) return;
@@ -1045,6 +1047,7 @@ namespace DLAA
       }
       const int now = state.frame & 1;
       Settings settings = state.settings_data;
+      settings.dof_scale = (focus && dof_size > 0.f) ? (std::max)(float(desc.Height) / 1080.f * dof_size, 0.01f) : 0.f;
       if (steady.last_frame + 1 != state.frame) settings.has_history = 0.f;
       steady.last_frame = state.frame;
       context->UpdateSubresource(state.settings.get(), 0, nullptr, &settings, 0, 0);
@@ -1087,7 +1090,7 @@ namespace DLAA
    }
 
    // After the pass that finds out how much every pixel is out of focus, from the moved depth buffer
-   inline void SteadyFocus(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state)
+   inline void SteadyFocus(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, float dof_size = 1.f)
    {
       if (!IsScheduled(device_data, state) || state.recorder != GetCurrentThreadId()) return;
       com_ptr<ID3D11RenderTargetView> target;
@@ -1096,7 +1099,7 @@ namespace DLAA
       const KeepGeometryShader geometry_shader(context);
       DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
       graphics_state.Cache(context, device_data.uav_max_count);
-      DrawSteady(device, context, device_data, state, state.focus_steady, target.get(), true);
+      DrawSteady(device, context, device_data, state, state.focus_steady, target.get(), true, dof_size);
       graphics_state.Restore(context);
    }
 
@@ -1224,7 +1227,10 @@ namespace DLAA
          device_data.has_drawn_sr = device_data.taa_detected = true; // For the sign in the menu
          frames++;
          if (reset) resets++;
-         FrameGeneration::SetScene({ job.motion_vectors, job.depth_buffer, job.render_width, job.render_height, job.jitter_x, job.jitter_y, job.fov, job.near_plane, job.far_plane, job.frame_index, reset, FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Interface")) });
+         FrameGeneration::SetScene({ job.motion_vectors, job.depth_buffer, job.render_width, job.render_height, job.jitter_x, job.jitter_y, job.fov, job.near_plane, job.far_plane, job.frame_index, reset, job.camera,
+            FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Interface")),
+            FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Encode PQ")),
+            FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Decode PQ")) });
       }
       else
       {
@@ -1396,6 +1402,7 @@ namespace DLAA
       job.fov = float(2.0 * std::atan(1.0 / lens.zoom));
       job.near_plane = float(lens.near_plane);
       job.far_plane = float(lens.far_plane);
+      job.camera = FrameGeneration::DeriveCameraFrame(current.camera, reproject, !reset, job.near_plane, job.far_plane, job.fov, float(state.output_width) / float((std::max)(state.output_height, 1u)));
       job.frame_index = state.frame;
       job.context = context;
       job.queued_at = state.presents;

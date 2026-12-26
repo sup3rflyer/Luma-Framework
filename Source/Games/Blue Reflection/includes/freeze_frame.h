@@ -32,6 +32,7 @@ namespace FreezeFrame
       case 0x639234B9u: // ipu ps#1 (2D copy)
       case 0x60CE6F46u: // ipushading (7x7 Gaussian blur)
       case 0xC0F1085Bu: // PostEffectCrossFade
+      case 0xBF0D8DF0u: // PostEffectWave
       case 0xD701336Bu: // PostEffectBlur
       case 0x46E7631Au: // PostEffectBlurOld
       case 0x5F60B7C7u: // PostEffectWaveOutside

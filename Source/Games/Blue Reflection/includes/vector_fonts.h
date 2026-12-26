@@ -29,6 +29,7 @@ namespace VectorFonts
 {
    inline bool text_resolution_enabled = true; // Applies to text boxes when they are created, or when their text changes
    inline bool exact_glyphs_enabled = true;
+   inline bool outline_fix_enabled = true; // Fixes missing/chamfered diagonal corners in 0x00D76F40 (CalcOutlineOffset)
 
    constexpr float kMinScale = 1.01f; // Below that everything is left as it is
    constexpr float kMaxScale = 4.f;
@@ -57,13 +58,14 @@ namespace VectorFonts
    using TextPassFn = uint8_t (*)(void* renderer, uint32_t mask, void* cache, void* texture, uintptr_t a5, void* style, void* a7);
    using EmitQuadIntFn = void (*)(void* context, const int32_t* positions, const float* uvs, const uint32_t* colors, float z);
    using EmitQuadFloatFn = void (*)(void* context, const float* positions, const float* uvs, const uint32_t* colors, float z);
+   using CalcOutlineOffsetFn = void (*)(float* out_x, float* out_y, int32_t dir_idx, const uint8_t* style);
 
    enum MidSite : uint32_t { Destroy, ResizeWidth, ResizeHeight, JobSize, ClipSize, Icon, GlyphTransformed, GlyphPlain, MidSiteCount };
    constexpr uint32_t kPhase1MidSites = GlyphTransformed; // The first ones
 
    struct State
    {
-      safetyhook::InlineHook create_hook, pass_hook, emit_hook;
+      safetyhook::InlineHook create_hook, pass_hook, emit_hook, outline_hook;
       safetyhook::MidHook mid_hooks[MidSiteCount];
       uint32_t tries = 0;
       bool install_done = false;
@@ -75,6 +77,7 @@ namespace VectorFonts
       TextPassFn pass_original = nullptr;
       EmitQuadIntFn emit_original = nullptr;
       EmitQuadFloatFn emit_float = nullptr;
+      CalcOutlineOffsetFn outline_original = nullptr;
 
       std::shared_mutex mutex; // "textures", only held for a moment
       std::unordered_map<uintptr_t, BoxTexture> textures; // By ktgl::CDX11Texture*
@@ -85,16 +88,18 @@ namespace VectorFonts
       return s;
    }
 
-   inline std::atomic<bool> scale_active = false, exact_active = false; // Copies of the settings for the game's threads
+   inline std::atomic<bool> scale_active = false, exact_active = false, outline_active = false; // Copies of the settings for the game's threads
    inline std::atomic<uint32_t> icon_generation = 0;
    inline void NotifyIconsChanged() { icon_generation.fetch_add(1, std::memory_order_relaxed); }
    inline std::atomic<uint32_t> active_calls = 0;
    // For the interface and the dev tools
-   inline std::atomic<bool> phase1_ok = false, phase2_ok = false;
+   inline std::atomic<bool> phase1_ok = false, phase2_ok = false, outline_fix_ok = false;
    inline std::atomic<float> output_scale = 1.f;
    inline std::atomic<uint32_t> tracked_textures = 0, native_fallbacks = 0;
    inline std::atomic<uint64_t> tracked_bytes = 0;
    inline std::atomic<uint64_t> scaled_passes_count = 0, exact_glyphs_count = 0, scaled_icons_count = 0;
+   inline std::atomic<uint64_t> outline_calls_count = 0, outline_corner_fixes_count = 0, outline_zero_diag_fixes_count = 0;
+   inline std::atomic<float> last_outline_width = 0.f, last_outline_scale_x = 0.f, last_outline_scale_y = 0.f;
    // Why glyphs of scaled text boxes stayed at the game's positions. Off: switched off. Squashed, Vertical, Faded: not supported (see "OnGlyphTransformed").
    // NoGlyph: the font's record wasn't found, which should never happen. Small: less than a pixel. Mismatch: not where the font's record puts it, which should never happen either
    enum ExactReject : uint32_t { Off, Squashed, Vertical, Faded, NoGlyph, Small, Mismatch, ExactRejectCount };
@@ -482,6 +487,86 @@ namespace VectorFonts
       PrepareExactQuad(ctx.rdi, ctx.rbx + ctx.rsi, 0, 0, reinterpret_cast<const int32_t*>(ctx.rbp - 0x19u), reinterpret_cast<const uint32_t*>(ctx.rbp - 0x29u));
    }
 
+   // --- Outline corner fix ---
+
+   // Return address of call 0x00D76F40 inside 0x00D8BEB0 (cached layout text boxes, which apply out_x/out_y directly as float matrix translations).
+   // The other caller (0x00DB2D27 in 0x00DB2BF0, direct-to-screen text) truncates out_x/out_y via cvttss2si, so it gets rounded integers.
+   constexpr uint32_t kOutlineFloatReturnRva = 0x00D8BFB0u;
+
+   // 0x00D76F40: computes one of the 8 outline offsets (in 1080p logical units) from style->outline_width (+0x58) and scale (+0x18/+0x1C).
+   // Vanilla computes round(kScale[i] * w * scale) with kScale = {1,1,1,1, 0.7171,...}. Whenever 0.5 <= w*scale < 0.697 (e.g. FreeSpace titles),
+   // cardinals round to +-1 logical px (+-2 px at 4K) while all four diagonals round to 0 (collapsing behind the glyph and leaving 2x2 square
+   // notches at every 90-degree outer corner). For thicker outlines (w*scale = 2.0), cardinals round to 2 while diagonals round to 1 (indented corners).
+   // Fix: keep the exact vanilla integer cardinal radius per axis, and only push diagonal passes OUTWARD when vanilla's integer rounding falls short
+   // of the Euclidean radius |c|/sqrt(2). Never shrink diagonals inward below vanilla's |van_d| (e.g. w*scale = 1.2 where vanilla already uses +-1,
+   // because shrinking semi-transparent white outlines below 1.0 exposes the dark drop shadow drawn at +1 px underneath button-prompt text).
+   inline void OnCalcOutlineOffset(float* out_x, float* out_y, int32_t dir_idx, const uint8_t* style)
+   {
+      const uintptr_t return_address = reinterpret_cast<uintptr_t>(_ReturnAddress());
+      const ActiveCallGuard guard;
+      const auto& s = Get();
+      outline_calls_count.fetch_add(1, std::memory_order_relaxed);
+      if (!outline_active.load(std::memory_order_relaxed) || !out_x || !out_y || !style || dir_idx < 0 || dir_idx >= 8)
+      {
+         s.outline_original(out_x, out_y, dir_idx, style);
+         return;
+      }
+
+      static constexpr float kDir[8][2] = {
+         { -1.f,  0.f }, {  1.f,  0.f }, {  0.f,  1.f }, {  0.f, -1.f },
+         { -1.f,  1.f }, { -1.f, -1.f }, {  1.f,  1.f }, {  1.f, -1.f },
+      };
+      constexpr float kInvSqrt2 = 0.7071067811865475f;
+      constexpr float kVanillaDiagScale = 0.7171000242233276f;
+
+      const float outline_width = Read<float>(reinterpret_cast<uintptr_t>(style) + 0x58u);
+      const float scale_x = Read<float>(reinterpret_cast<uintptr_t>(style) + 0x18u);
+      const float scale_y = Read<float>(reinterpret_cast<uintptr_t>(style) + 0x1Cu);
+      const float raw_x = outline_width * scale_x;
+      const float raw_y = outline_width * scale_y;
+      if (!std::isfinite(raw_x) || !std::isfinite(raw_y) || std::fabs(raw_x) > 1024.f || std::fabs(raw_y) > 1024.f)
+      {
+         s.outline_original(out_x, out_y, dir_idx, style);
+         return;
+      }
+
+      const auto round_half_away = [](float v) -> float {
+         return float(int32_t(v + (v < 0.f ? -0.5f : 0.5f)));
+      };
+
+      const float cx = round_half_away(raw_x);
+      const float cy = round_half_away(raw_y);
+
+      if (dir_idx < 4)
+      {
+         *out_x = cx * kDir[dir_idx][0];
+         *out_y = cy * kDir[dir_idx][1];
+         if (dir_idx == 0)
+         {
+            last_outline_width.store(outline_width, std::memory_order_relaxed);
+            last_outline_scale_x.store(scale_x, std::memory_order_relaxed);
+            last_outline_scale_y.store(scale_y, std::memory_order_relaxed);
+         }
+         return;
+      }
+
+      const float van_dx = round_half_away(kVanillaDiagScale * raw_x * kDir[dir_idx][0]);
+      const float van_dy = round_half_away(kVanillaDiagScale * raw_y * kDir[dir_idx][1]);
+      const float mag_x = (std::max)(std::fabs(van_dx), kInvSqrt2 * std::fabs(cx));
+      const float mag_y = (std::max)(std::fabs(van_dy), kInvSqrt2 * std::fabs(cy));
+      const float float_dx = (cx < 0.f ? -mag_x : mag_x) * kDir[dir_idx][0];
+      const float float_dy = (cy < 0.f ? -mag_y : mag_y) * kDir[dir_idx][1];
+      const bool float_caller = (return_address - s.base == kOutlineFloatReturnRva);
+      const float fx = float_caller ? float_dx : round_half_away(float_dx);
+      const float fy = float_caller ? float_dy : round_half_away(float_dy);
+      *out_x = fx;
+      *out_y = fy;
+
+      if (fx != van_dx || fy != van_dy) outline_corner_fixes_count.fetch_add(1, std::memory_order_relaxed);
+      if ((cx != 0.f || cy != 0.f) && van_dx == 0.f && van_dy == 0.f)
+         outline_zero_diag_fixes_count.fetch_add(1, std::memory_order_relaxed);
+   }
+
    // --- Installation ---
 
    struct Signature
@@ -511,6 +596,13 @@ namespace VectorFonts
    };
    constexpr safetyhook::MidHookFn kMidFunctions[MidSiteCount] = { OnDestroyTexture, OnResizeWidth, OnResizeHeight, OnJobSize, OnClipSize, OnInlineIcon, OnGlyphTransformed, OnGlyphPlain };
 
+   // 0x00D76F40: CalcOutlineOffset(float* out_x, float* out_y, int dir_idx, const Style* style). First instruction is 8 bytes (RIP-relative movss).
+   constexpr Signature kOutlineSite = {
+      0x00D76F40u, 8, 31, { 0xF3, 0x0F, 0x10, 0x15, 0x08, 0x9D, 0x3A, 0x00, 0x49, 0x63, 0xC0, 0x4C, 0x8D, 0x05, 0xAE, 0x90, 0x28, 0xFF, 0x0F, 0x57, 0xE4, 0xF3, 0x41, 0x0F, 0x10, 0x84, 0x80, 0x10, 0x1B, 0x43, 0x01 }
+   };
+   constexpr Signature kOutlineCallCheck = {
+      kOutlineFloatReturnRva - 5u, 0, 5, { 0xE8, 0x90, 0xAF, 0xFE, 0xFF }
+   };
    // Not hooked, but relied on
    constexpr uint32_t kEmitFloatRva = 0x00A18660u;
    constexpr Signature kPhase1Checks[] = {
@@ -591,10 +683,12 @@ namespace VectorFonts
       if (s.create_hook) (void)s.create_hook.disable(); // First, so that no more scaled textures are made
       if (s.pass_hook) (void)s.pass_hook.disable();
       if (s.emit_hook) (void)s.emit_hook.disable();
+      if (s.outline_hook) (void)s.outline_hook.disable();
       RemoveMidHooks(0, MidSiteCount); // Waits for all of them
       s.create_hook = {};
       s.pass_hook = {};
       s.emit_hook = {};
+      s.outline_hook = {};
    }
 
    // All or nothing. The code that creates scaled textures comes last: until then the others don't change anything
@@ -629,12 +723,27 @@ namespace VectorFonts
       return ok;
    }
 
+   inline bool InstallOutlineFix(uint8_t* base)
+   {
+      auto& s = Get();
+      if (!Matches(base, kOutlineSite) || !Matches(base, kOutlineCallCheck)) return false;
+      if (!PrepareInline(s.outline_hook, base, kOutlineSite, reinterpret_cast<void*>(&OnCalcOutlineOffset))) return false;
+      s.outline_original = s.outline_hook.original<CalcOutlineOffsetFn>();
+      if (!s.outline_hook.enable())
+      {
+         s.outline_hook = {};
+         return false;
+      }
+      return true;
+   }
+
    // False if the code isn't the one we know, or isn't unpacked yet
    inline bool InstallAt(uint8_t* base)
    {
       if (!Phase1Matches(base)) return false;
       phase1_ok.store(InstallPhase1(base), std::memory_order_release);
       phase2_ok.store(phase1_ok && InstallPhase2(base), std::memory_order_release);
+      outline_fix_ok.store(InstallOutlineFix(base), std::memory_order_release);
       Get().status = phase1_ok ? phase2_ok ? "Active" : "Active (without exact glyphs)" : "Hook failed (disabled safely)";
       return true;
    }
@@ -651,6 +760,7 @@ namespace VectorFonts
    {
       scale_active.store(text_resolution_enabled, std::memory_order_relaxed);
       exact_active.store(exact_glyphs_enabled, std::memory_order_relaxed);
+      outline_active.store(outline_fix_enabled, std::memory_order_relaxed);
       auto& s = Get();
       if (s.install_done) return;
       auto* const exe = reinterpret_cast<uint8_t*>(GetModuleHandleW(L"BLUE_REFLECTION.exe"));
@@ -661,7 +771,7 @@ namespace VectorFonts
          s.status = "Signature mismatch (disabled safely)";
       }
       s.install_done = true;
-      if (exe) reshade::log::message(reshade::log::level::info, std::format("Blue Reflection VectorFonts: {}, scale {:.3f}", s.status, output_scale.load()).c_str());
+      if (exe) reshade::log::message(reshade::log::level::info, std::format("Blue Reflection VectorFonts: {}, scale {:.3f}, outline_fix={}", s.status, output_scale.load(), outline_fix_ok.load() ? "ok" : "off").c_str());
    }
 
    // If the game goes on without us, boxes with scaled textures find that they have the wrong size and create new ones before they draw their text again
@@ -669,8 +779,10 @@ namespace VectorFonts
    {
       scale_active.store(false, std::memory_order_release);
       exact_active.store(false, std::memory_order_release);
+      outline_active.store(false, std::memory_order_release);
       phase1_ok.store(false, std::memory_order_release);
       phase2_ok.store(false, std::memory_order_release);
+      outline_fix_ok.store(false, std::memory_order_release);
       if (process_terminating) return; // The other threads are gone, and maybe were stopped in the middle of something
       auto& s = Get();
       s.install_done = true;
@@ -714,7 +826,8 @@ namespace VectorFonts
 
    inline void DrawImGuiStatus()
    {
-      ImGui::Text("Text: %s | scale %.2fx, %u textures (%.0f MB, %u kept small) | %llu passes, %llu exact glyphs (others: %s), %llu icons", Get().status.c_str(), output_scale.load(), tracked_textures.load(), TotalVramMB(),
-         native_fallbacks.load(), static_cast<unsigned long long>(scaled_passes_count.load()), static_cast<unsigned long long>(exact_glyphs_count.load()), ExactRejects().c_str(), static_cast<unsigned long long>(scaled_icons_count.load()));
+      ImGui::Text("Text: %s | scale %.2fx, %u textures (%.0f MB, %u kept small) | %llu passes, %llu exact glyphs (others: %s), %llu icons | outline fix: %s (%llu corner fixes)", Get().status.c_str(), output_scale.load(), tracked_textures.load(), TotalVramMB(),
+         native_fallbacks.load(), static_cast<unsigned long long>(scaled_passes_count.load()), static_cast<unsigned long long>(exact_glyphs_count.load()), ExactRejects().c_str(), static_cast<unsigned long long>(scaled_icons_count.load()),
+         outline_fix_ok.load() ? "ok" : "off", static_cast<unsigned long long>(outline_corner_fixes_count.load()));
    }
 }

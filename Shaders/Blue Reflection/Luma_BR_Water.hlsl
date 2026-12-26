@@ -71,30 +71,30 @@ WaterGBufferOut main(
 	// Seamless-looping liquid waves:
 	// All UV transforms use EXACT INTEGER matrices so when the game wraps scrolling UV by 1.0,
 	// every octave and analytical swell wraps by an exact integer period -> zero animation cut!
-	// Soft mip bias smooths out raw Perlin-like normal-map grain into fluid, glassy Kishida swells.
-	const float2 nBase = sRiverNormalMap.SampleBias(__smpsRiverNormalMap, uv, 1.15).xy * 2.0 - 1.0;
+	// Light mip bias keeps crisp shimmering ripples (closer to vanilla's 0.0 bias) without far-field grain.
+	const float2 nBase = sRiverNormalMap.SampleBias(__smpsRiverNormalMap, uv, 0.35).xy * 2.0 - 1.0;
 
 	// Orthogonal integer lattice rotation (scale = sqrt(5)): (2u - v, u + 2v) & (-u - 2v, 2u - v)
 	const float2 uvSwell = float2(uv.x * 2.0 - uv.y, uv.x + uv.y * 2.0);
 	const float2 uvFlow  = float2(-uv.x - uv.y * 2.0, uv.x * 2.0 - uv.y);
-	const float2 nSwell  = sRiverNormalMap.SampleBias(__smpsRiverNormalMap, uvSwell, 1.65).xy * 2.0 - 1.0;
-	const float2 nFlow   = sRiverNormalMap.SampleBias(__smpsRiverNormalMap, uvFlow,  2.10).xy * 2.0 - 1.0;
+	const float2 nSwell  = sRiverNormalMap.SampleBias(__smpsRiverNormalMap, uvSwell, 0.85).xy * 2.0 - 1.0;
+	const float2 nFlow   = sRiverNormalMap.SampleBias(__smpsRiverNormalMap, uvFlow,  1.25).xy * 2.0 - 1.0;
 
-	// Smooth analytical periodic cross-swells (exact integer harmonics of 2*pi*uv -> 100% seamless loop)
+	// Subtle analytical periodic cross-swells (exact integer harmonics of 2*pi*uv -> 100% seamless loop)
 	const float p1 = TWO_PI * (uv.x * 2.0 + uv.y * 1.0);
 	const float p2 = TWO_PI * (uv.x * 1.0 - uv.y * 2.0);
 	const float p3 = TWO_PI * (uv.x * 3.0 + uv.y * 2.0);
 	const float2 analyticGrad =
-		float2(2.0,  1.0) * cos(p1) * 0.055 +
-		float2(1.0, -2.0) * cos(p2) * 0.045 +
-		float2(3.0,  2.0) * cos(p3) * 0.022;
+		float2(2.0,  1.0) * cos(p1) * 0.032 +
+		float2(1.0, -2.0) * cos(p2) * 0.025 +
+		float2(3.0,  2.0) * cos(p3) * 0.014;
 
 	// Distance-aware fade on finer details so distant river stays calm and shimmer-free
 	const float uvRate = length(fwidth(uv));
 	const float detailFade = 1.0 - smoothstep(0.012, 0.075, uvRate);
 
-	// Calm, glassy wave slope (softened ~38% so DXR reflections of sunken ruins & sky stay crisp and readable)
-	const float2 combinedXZ = (nBase * 0.58 + nSwell * (0.26 * detailFade) + nFlow * (0.14 * detailFade) + analyticGrad * (0.55 + 0.45 * detailFade)) * 0.62;
+	// Crisp, fluid wave slope so ripples read cleanly while DXR reflections of ruins, moons & sky stay sharp
+	const float2 combinedXZ = (nBase * 0.62 + nSwell * (0.24 * detailFade) + nFlow * (0.14 * detailFade) + analyticGrad * (0.50 + 0.50 * detailFade)) * 0.72;
 	const float3 worldNormal = normalize(float3(worldNormIn.x + combinedXZ.x, worldNormIn.y, worldNormIn.z + combinedXZ.y));
 
 	// Transform to view space matching exact game mWV[3] dot products (note component order: x=mWV[0], y=mWV[1], z=mWV[2])
@@ -103,11 +103,13 @@ WaterGBufferOut main(
 		dot(mWV[1].xyz, worldNormal),
 		dot(mWV[2].xyz, worldNormal)));
 
-	// High glassy gloss + elevated base Fresnel reflectance so flooded oceans & rivers clearly reflect ruins & sky at all view angles
-	const float refinedGloss = saturate(lerp(vReflectance.w, 0.97, 0.65));
+	// Vanilla Common water authors vReflectance.w ~ 0.484 (soft satin sheen). Weight 0.86 lifts it to ~0.902 (230/255),
+	// crossing DXR RTReflections' isWater threshold (>= 0.85) AND Denoise's crisp-mirror threshold (reflRough < 0.08).
+	// Physical-range F0 floor (~0.036 vs old 0.110) keeps steep downward views clear sapphire while grazing angles ramp to 0.90 via Fresnel.
+	const float refinedGloss = saturate(lerp(vReflectance.w, 0.97, 0.86));
 	const uint glossByte = uint(refinedGloss * 255.0);
 	const float packedGloss = float(glossByte << 8) * (1.0 / 65536.0);
-	const float3 waterF0 = max(vReflectance.rgb, float3(0.085, 0.095, 0.110));
+	const float3 waterF0 = max(vReflectance.rgb, float3(0.030, 0.036, 0.044));
 
 	WaterGBufferOut o;
 	o.o0 = float4(vAlbedoColor.rgb, 1.0);
@@ -221,9 +223,13 @@ float4 main(
 	const float3 diffuseAlbedo = gb0.rgb * invF0;
 
 	// Screen UV and underwater depth at current pixel (computed BEFORE shading so surface-tension meniscus tilts N cleanly!)
+	// Clamp 1.5 texels inside screen bounds so D3D11 viewport-jittered border columns/rows (x=W-1 when jitter_x<0, y=H-1 when jitter_y<0,
+	// where hardware viewport clipping leaves depth=1.0) never leak infinite sky depth into shoreline or ocean refraction!
+	const float2 uvMargin = 1.5 / size;
 	const float2 screenUV = (clip.xy / clip.w) * float2(0.5, -0.5) + 0.5;
+	const float2 safeScreenUV = clamp(screenUV, uvMargin, 1.0 - uvMargin);
 	const float3 toCam = vCameraPos - worldPos;
-	const float bgRawDepth = sDepthMap.SampleLevel(__smpsDepthMap, screenUV, 0).x;
+	const float bgRawDepth = sDepthMap.SampleLevel(__smpsDepthMap, safeScreenUV, 0).x;
 	const float bgLinZ = 1.0 / max(saturate(vD2Z.y * bgRawDepth + vD2Z.x), 1e-6);
 	const float waterLinZ = dot(-toCam, vCameraDir);
 	const float waterDepth = max(bgLinZ - waterLinZ, 0.0);
@@ -253,10 +259,12 @@ float4 main(
 		diffAccum += d0 * gb5.w;
 		specAccum += s0 * gb5.w;
 
-		// Soft secondary broad sunlit sheen across the upgraded ripples (keeps Kishida pastel glow)
+		// Delicate Fresnel-weighted secondary sun halo around crisp glints (never creates a flat matte plastic blob)
 		const float3 H0 = normalize(V - litDir[0].xyz);
-		const float broadSpec = pow(saturate(dot(N, H0)), 48.0) * 0.22 * gb5.w * specOcc;
-		specAccum += litCol[0].xyz * broadSpec * lerp(float3(0.85, 0.92, 1.0), 1.0.xxx, 0.5);
+		const float vdotH0 = saturate(dot(V, H0));
+		const float3 F0_halo = f0 + invF0 * pow(1.0 - vdotH0, 5.0);
+		const float broadSpec = pow(saturate(dot(N, H0)), 110.0) * 0.14 * gb5.w * specOcc;
+		specAccum += litCol[0].xyz * F0_halo * broadSpec * lerp(float3(0.85, 0.92, 1.0), 1.0.xxx, 0.5);
 
 		EvaluateBlinnPhong(-litDir[1].xyz, litCol[1].xyz, N, V, f0, invF0, specPower, specNorm, specOcc, gb0.w, diffAccum, specAccum);
 	}
@@ -345,14 +353,15 @@ float4 main(
 		refrUV += waterJitter / size;
 		// Subtle surface-tension screen-space lens pull along the meniscus curvature
 		refrUV += shoreDirScreen * (meniscusAmt * 0.0085 * smoothstep(0.0, 1.5, waterDepth));
+		refrUV = clamp(refrUV, uvMargin, 1.0 - uvMargin);
 
 		const float refrRawDepth = sDepthMap.SampleLevel(__smpsDepthMap, refrUV, 0).x;
 		const float refrLinZ = 1.0 / max(saturate(vD2Z.y * refrRawDepth + vD2Z.x), 1e-6);
 		const bool invalidRefr = refrLinZ < waterLinZ;
 		if (invalidRefr)
-			refrUV = screenUV;
+			refrUV = safeScreenUV;
 
-		unrefractedBg = sRefractionMap.SampleLevel(__smpsRefractionMap, screenUV, 0).rgb;
+		unrefractedBg = sRefractionMap.SampleLevel(__smpsRefractionMap, safeScreenUV, 0).rgb;
 		const float3 refrColor = sRefractionMap.SampleLevel(__smpsRefractionMap, refrUV, 0).rgb;
 		const float effDepth = max((invalidRefr ? bgLinZ : refrLinZ) - waterLinZ, 0.0);
 		// Clearer optical water reach (1.6x) + richer sapphire-pastel deep body so submerged stairs/ruins stay visible and DXR reflections pop

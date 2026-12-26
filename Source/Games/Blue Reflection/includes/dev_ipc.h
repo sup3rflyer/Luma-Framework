@@ -115,7 +115,11 @@ namespace DevIPC
          << "  \"resolution\": [" << int(device_data.output_resolution.x) << ", " << int(device_data.output_resolution.y) << "],\n"
          << "  \"upscale\": { \"mode\": \"" << RenderScale::names[RenderScale::active.load()] << "\", \"scene\": [" << RenderScale::render_width.load() << ", " << RenderScale::render_height.load() << "], \"sr_type\": " << int(device_data.sr_type)
          << ", \"substituted\": " << RenderScale::substituted.load() << ", \"depth_binds\": " << RenderScale::depth_binds.load() << ", \"depth_fills\": " << RenderScale::depth_fills.load() << ", \"lit_draws\": " << RenderScale::lit_draws.load() << ", \"lit_reads\": " << RenderScale::lit_reads.load() << ", \"sr_frames\": " << DLAA::frames.load() << " },\n"
-         << "  \"frame_generation\": { \"mode\": " << int(FrameGeneration::mode.load()) << ", \"chosen\": " << int(FrameGeneration::chosen) << ", \"display_hz\": " << FrameGeneration::refresh_rate.load() << ", \"late_share\": " << FrameGeneration::late_share.load() << ", \"frames\": " << FrameGeneration::frames.load() << ", \"generated\": " << FrameGeneration::generated.load() << ", \"resets\": " << FrameGeneration::resets.load()
+         << "  \"frame_generation\": { \"mode\": " << int(FrameGeneration::mode.load()) << ", \"chosen\": " << FrameGeneration::chosen << ", \"backend\": \"" << FrameGeneration::GetBackendShortName(FrameGeneration::active_backend.load()) << "\", \"provider\": \"" << JsonEscape(FrameGeneration::GetActiveProviderName())
+         << "\", \"avail\": { \"dlss\": " << (FrameGeneration::IsBackendAvailable(FrameGeneration::UserBackend::DLSS) ? "true" : "false")
+         << ", \"fsr_dx12\": " << (FrameGeneration::fsr_dx12_supported.load() && !FrameGeneration::fsr_dx12_failed.load() ? "true" : "false")
+         << ", \"xess\": " << (FrameGeneration::IsBackendAvailable(FrameGeneration::UserBackend::XeSS) ? "true" : "false")
+         << " }, \"display_hz\": " << FrameGeneration::refresh_rate.load() << ", \"late_share\": " << FrameGeneration::late_share.load() << ", \"frames\": " << FrameGeneration::frames.load() << ", \"generated\": " << FrameGeneration::generated.load() << ", \"resets\": " << FrameGeneration::resets.load()
          << ", \"failures\": " << FrameGeneration::failures.load() << ", \"clean\": " << FrameGeneration::clean_copies.load() << ", \"whole\": " << FrameGeneration::whole_copies.load() << ", \"cost_ms\": " << FrameGeneration::cost_ms.load() << ", \"dump\": " << FrameGeneration::dump_step.load() << " },\n"
          << "  \"camera\": {\n"
          << "    \"active\": " << (CameraTools::cam_hook_ok.load() ? "true" : "false") << ",\n"
@@ -257,6 +261,12 @@ namespace DevIPC
          << "  },\n"
          << "  \"qol\": {\n"
          << "    \"move_hook_ok\": " << (QoLTools::move_hook_ok.load() ? "true" : "false") << ",\n"
+         << "    \"foot_slide_hook_ok\": " << (QoLTools::foot_slide_hook_ok.load() ? "true" : "false") << ",\n"
+         << "    \"fix_foot_slide\": " << (QoLTools::fix_foot_slide ? "true" : "false") << ",\n"
+         << "    \"live_move_motion_id\": " << QoLTools::live_move_motion_id.load() << ",\n"
+         << "    \"live_move_speed_cm_s\": " << QoLTools::live_move_speed_cm_s.load() << ",\n"
+         << "    \"live_anim_rate\": " << QoLTools::live_anim_rate.load() << ",\n"
+         << "    \"live_vanilla_anim_rate\": " << QoLTools::live_vanilla_anim_rate.load() << ",\n"
          << "    \"autoplay_hook_ok\": " << (QoLTools::autoplay_hook_ok.load() ? "true" : "false") << ",\n"
          << "    \"movie_hook_ok\": " << (QoLTools::movie_hook_ok.load() ? "true" : "false") << ",\n"
          << "    \"sprint_enabled\": " << (QoLTools::sprint_enabled ? "true" : "false") << ",\n"
@@ -272,8 +282,13 @@ namespace DevIPC
          << "    \"autoplay_voice\": " << (QoLTools::Get().hud_voice_playing.load() ? "true" : "false") << ",\n"
          << "    \"autoplay_progress\": " << QoLTools::Get().hud_progress.load() << ",\n"
          << "    \"autoplay_advances\": " << QoLTools::autoplay_advances.load() << ",\n"
+         << "    \"live_in_choice\": " << (QoLTools::live_in_choice.load() ? "true" : "false") << ",\n"
+         << "    \"choice_source_rva\": " << QoLTools::live_choice_source_rva.load() << ",\n"
+         << "    \"last_balloon_caller_rva\": " << QoLTools::live_last_balloon_caller_rva.load() << ",\n"
          << "    \"battle_speed_enabled\": " << (QoLTools::battle_speed_enabled ? "true" : "false") << ",\n"
          << "    \"battle_speed_scale\": " << QoLTools::battle_speed_scale << ",\n"
+         << "    \"battle_speed_indicator\": " << (QoLTools::battle_speed_indicator ? "true" : "false") << ",\n"
+         << "    \"battle_speed_hud_visible\": " << (QoLTools::live_battle_speed_hud_visible.load() ? "true" : "false") << ",\n"
          << "    \"live_in_battle\": " << (QoLTools::live_in_battle.load() ? "true" : "false") << ",\n"
          << "    \"live_battle_speed_pct\": " << QoLTools::live_battle_speed_pct.load() << ",\n"
          << "    \"extended_draw_distance\": " << (QoLTools::extended_draw_distance ? "true" : "false") << ",\n"
@@ -336,7 +351,28 @@ namespace DevIPC
          << "    \"exact_rejects\": \"" << VectorFonts::ExactRejects() << "\",\n"
          << "    \"line_squashed\": " << VectorFonts::line_squashed.load() << ",\n"
          << "    \"line_faded\": " << VectorFonts::line_faded.load() << ",\n"
-         << "    \"line_min_scale_x\": " << VectorFonts::line_min_scale_x.load() << "\n"
+         << "    \"line_min_scale_x\": " << VectorFonts::line_min_scale_x.load() << ",\n"
+         << "    \"outline_fix_enabled\": " << (VectorFonts::outline_fix_enabled ? "true" : "false") << ",\n"
+         << "    \"outline_fix_ok\": " << (VectorFonts::outline_fix_ok.load() ? "true" : "false") << ",\n"
+         << "    \"outline_calls\": " << VectorFonts::outline_calls_count.load() << ",\n"
+         << "    \"outline_corner_fixes\": " << VectorFonts::outline_corner_fixes_count.load() << ",\n"
+         << "    \"outline_zero_diag_fixes\": " << VectorFonts::outline_zero_diag_fixes_count.load() << ",\n"
+         << "    \"last_outline_width\": " << VectorFonts::last_outline_width.load() << ",\n"
+         << "    \"last_outline_scale_x\": " << VectorFonts::last_outline_scale_x.load() << ",\n"
+         << "    \"last_outline_scale_y\": " << VectorFonts::last_outline_scale_y.load() << "\n"
+         << "  },\n"
+         << "  \"ui_polish\": {\n"
+         << "    \"enabled\": " << (UIPolish::enabled ? "true" : "false") << ",\n"
+         << "    \"mipmaps\": " << (UIPolish::mipmaps_enabled ? "true" : "false") << ",\n"
+         << "    \"tilted_edge_aa\": " << (UIPolish::tilted_edge_aa_enabled ? "true" : "false") << ",\n"
+         << "    \"hooks_installed\": " << UIPolish::hooks_installed.load() << ",\n"
+         << "    \"window_pane_hooks\": " << UIPolish::window_pane_hooks.load() << ",\n"
+         << "    \"window_pane_tagged\": " << UIPolish::window_pane_tagged.load() << ",\n"
+         << "    \"window_pane_aa_skips\": " << UIPolish::window_pane_aa_skips.load() << ",\n"
+         << "    \"logical_dim_overrides\": " << UIPolish::logical_dim_overrides.load() << ",\n"
+         << "    \"built_mipchains\": " << UIPolish::built_mipchains.load() << ",\n"
+         << "    \"mip_draws\": " << UIPolish::mip_draws.load() << ",\n"
+         << "    \"tilted_aa_draws\": " << UIPolish::tilted_aa_draws.load() << "\n"
          << "  },\n"
          << "  \"frame_pacing\": {\n"
          << "    \"mode\": " << int(FramePacing::present_mode) << ",\n"
@@ -520,8 +556,20 @@ namespace DevIPC
       else if (key == "fps_limit") FramePacing::fps_limit = fv < 1.f ? 0.f : std::clamp(fv, 30.f, 240.f);
 #if DEVELOPMENT
       else if (key == "frame_latency") FramePacing::dev_frame_latency = std::clamp(int(fv), 1, 4);
-      else if (key == "frame_generation") { FrameGeneration::chosen = int(fv) == 1; FrameGeneration::repeat = int(fv) == 2; }
+      else if (key == "frame_generation") { const int iv = int(fv); FrameGeneration::repeat = iv == 2; FrameGeneration::chosen = iv == 1 ? int(FrameGeneration::UserBackend::Auto) : int(FrameGeneration::UserBackend::Off); }
+      else if (key == "fg_backend")
+      {
+         FrameGeneration::repeat = false;
+         FrameGeneration::dev_force_fsr_dx11 = false;
+         if (val == "off" || val == "0") FrameGeneration::chosen = int(FrameGeneration::UserBackend::Off);
+         else if (val == "auto" || val == "1") FrameGeneration::chosen = int(FrameGeneration::UserBackend::Auto);
+         else if (val == "dlss" || val == "2") FrameGeneration::chosen = int(FrameGeneration::UserBackend::DLSS);
+         else if (val == "fsr" || val == "3") FrameGeneration::chosen = int(FrameGeneration::UserBackend::FSR);
+         else if (val == "xess" || val == "4") FrameGeneration::chosen = int(FrameGeneration::UserBackend::XeSS);
+         else if (val == "fsr_dx11" || val == "5") { FrameGeneration::dev_force_fsr_dx11 = true; FrameGeneration::chosen = int(FrameGeneration::UserBackend::FSR); }
+      }
       else if (key == "fg_queue") FrameGeneration::queue_length = std::clamp(int(fv), 1, 8);
+      else if (key == "fg_ignore_hz") FrameGeneration::dev_ignore_refresh_rate = bv;
       else if (key == "fg_debug") FrameGeneration::debug_view = bv;
       else if (key == "fg_clean") FrameGeneration::use_clean = bv;
       else if (key == "fg_dump") { FrameGeneration::dump_folder = ipc_dir; FrameGeneration::dump_step = (std::max)(2, int(fv)); }
@@ -548,7 +596,11 @@ namespace DevIPC
       else if (key == "battle_depth_precision") DepthPrecision::enabled = bv;
       else if (key == "text_resolution") VectorFonts::text_resolution_enabled = bv;
       else if (key == "exact_glyphs") VectorFonts::exact_glyphs_enabled = bv;
+      else if (key == "outline_fix") VectorFonts::outline_fix_enabled = bv;
       else if (key == "vector_fonts_reset_line") VectorFonts::ResetLineMetrics();
+      else if (key == "ui_polish") UIPolish::enabled = bv;
+      else if (key == "ui_polish_mips") UIPolish::mipmaps_enabled = bv;
+      else if (key == "ui_polish_tilted_aa") UIPolish::tilted_edge_aa_enabled = bv;
       else if (key == "fast_load") FastLoad::enabled = bv;
       else if (key == "fast_load_log") FastLoad::log_archives = bv;
       else if (key == "virtual_pad") { CameraTools::virtual_pad_active = bv; if (!bv) { CameraTools::virtual_rx = CameraTools::virtual_ry = 0.f; CameraTools::virtual_r3 = false; } }
@@ -574,12 +626,14 @@ namespace DevIPC
       else if (key == "sprint_multiplier") QoLTools::sprint_multiplier = std::clamp(fv, 1.0f, 4.0f);
       else if (key == "force_sprint_test") QoLTools::force_sprint_test.store(bv, std::memory_order_relaxed);
       else if (key == "smooth_360_movement") QoLTools::smooth_360_movement = bv;
+      else if (key == "fix_foot_slide") QoLTools::fix_foot_slide = bv;
       else if (key == "cutscene_autoplay") QoLTools::cutscene_autoplay = bv;
       else if (key == "autoplay_delay_sec") QoLTools::autoplay_delay_sec = std::clamp(fv, 0.2f, 5.f);
       else if (key == "autoplay_indicator") QoLTools::autoplay_indicator = bv;
       else if (key == "skip_fmv") QoLTools::skip_fmv = bv;
       else if (key == "battle_speed_enabled") QoLTools::battle_speed_enabled = bv;
       else if (key == "battle_speed_scale") QoLTools::battle_speed_scale = std::clamp(fv, 1.0f, 2.5f);
+      else if (key == "battle_speed_indicator") QoLTools::battle_speed_indicator = bv;
       else if (key == "extended_draw_distance") QoLTools::extended_draw_distance = bv;
       else if (key == "draw_distance_scale") QoLTools::draw_distance_scale = std::clamp(fv, 1.0f, 3.0f);
       else if (key == "skip_startup_logos") QoLTools::skip_startup_logos = bv;

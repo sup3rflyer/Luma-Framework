@@ -16,7 +16,7 @@ namespace ClothFix
       static bool done = false;
       if (done) return;
       done = true;
-      auto* const base = reinterpret_cast<uint8_t*>(GetModuleHandleW(L"BLUE_REFLECTION.exe"));
+      auto* const base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
       if (!base) return;
       constexpr uint8_t original[] = { 0xBF, 0x01, 0x00, 0x00, 0x00, 0x44, 0x0F, 0x28, 0xDF };
       const bool success = RenderScale::Matches(base + limit_site, original, sizeof(original)) && RenderScale::WriteCode(base + limit_site + 1, &most_steps, 1);

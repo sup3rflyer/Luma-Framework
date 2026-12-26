@@ -127,6 +127,15 @@ namespace DrawProfiler
       frames = 0;
       recording.store(true, std::memory_order_release);
    }
+
+   inline void Shutdown()
+   {
+      recording.store(false, std::memory_order_release);
+      armed.store(false, std::memory_order_release);
+      waiting = false;
+      entries.clear();
+      disjoint.reset();
+   }
 }
 
 #endif // DEVELOPMENT

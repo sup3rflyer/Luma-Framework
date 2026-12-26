@@ -170,7 +170,22 @@ void main(uint3 id : SV_DispatchThreadID)
    uint2 q01 = min(q00 + uint2(0u, 1u), mx);
    uint2 q11 = min(q00 + uint2(1u, 1u), mx);
 
+   // When DLAA sub-pixel viewport jitter is negative, D3D11 viewport clipping can leave the rightmost column (fullW-1)
+   // or bottommost row (fullH-1) unrendered (depth == 1.0). Keep half-res guide texels on that border steady by falling back
+   // to the interior neighbor of the same 2x2 quad whenever the outer edge pixel reads sky while the interior has geometry.
+   uint2 guidePx = q11;
    float d11 = tDepth.Load(int3(q11, 0));
+   float dGuide = d11;
+   if (dGuide >= 0.99999 && (q11.x == mx.x || q11.y == mx.y))
+   {
+      uint2 innerPx = uint2((q11.x == mx.x) ? q00.x : q11.x, (q11.y == mx.y) ? q00.y : q11.y);
+      float dInner = tDepth.Load(int3(innerPx, 0));
+      if (dInner < 0.99999)
+      {
+         guidePx = innerPx;
+         dGuide = dInner;
+      }
+   }
    if (!skipFullDepth)
    {
       float d00 = tDepth.Load(int3(q00, 0));
@@ -202,20 +217,20 @@ void main(uint3 id : SV_DispatchThreadID)
       }
    }
 
-   uHalfDepth[id.xy] = d11;
+   uHalfDepth[id.xy] = dGuide;
 
-   float4 gb2 = tNormal.Load(int3(q11, 0));
+   float4 gb2 = tNormal.Load(int3(guidePx, 0));
 
    uint stW = 0u, stH = 0u;
    tStencil.GetDimensions(stW, stH);
-   bool isChara = (stW > 0u) ? ((tStencil.Load(int3(q11, 0)).y & 2u) != 0u) : false;
+   bool isChara = (stW > 0u) ? ((tStencil.Load(int3(guidePx, 0)).y & 2u) != 0u) : false;
 
    uint g1W = 0u, g1H = 0u;
    tGBuf1.GetDimensions(g1W, g1H);
    float f0Max = 0.0;
    if (g1W > 0u)
    {
-      float3 f0 = tGBuf1.Load(int3(q11, 0)).rgb;
+      float3 f0 = tGBuf1.Load(int3(guidePx, 0)).rgb;
       f0Max = max(f0.r, max(f0.g, f0.b));
    }
 

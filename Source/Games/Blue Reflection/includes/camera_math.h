@@ -341,6 +341,7 @@ namespace CameraMath
       float lower_stick_sign = -1.f;   // Auto-calibrated from live stick movement vs game pitch change
       float right_stick_sign = 1.f;    // Auto-calibrated from live stick movement vs game yaw change
       float elev_zero_pause = 0.f;     // Subtle tactile detent when returning from deep low angles
+      float elev_blocked_time = 0.f;   // Seconds native pitch stayed stuck while stick was held in free-orbit
       uint32_t yaw_locked_frames = 0;  // Distinguishes truly fixed-yaw scenes from Common free-orbit stick deadzone
    };
 
@@ -365,6 +366,14 @@ namespace CameraMath
       float raw_game_look[3] = {};
       // The game's own free/fixed camera flag: 1 = right stick rotates natively, 0 = fixed/rail camera, -1 = unknown
       int native_free_orbit = -1;
+      // Live in-game Camera X/Y Invert settings (0x000B1D20 / 0x000B1D30): 0 = Normal, 1 = Inverted, -1 = unknown (fallback auto-calibrate)
+      int native_invert_x = -1;
+      int native_invert_y = -1;
+      // Live CameraCFieldMap native pitch [self+0xA8] and clamp bounds [self+0x6D4..0x6D0] when free-orbiting
+      bool has_native_pitch_bounds = false;
+      float native_pitch = 0.f;
+      float native_min_pitch = 0.f;
+      float native_max_pitch = 0.f;
    };
 
    struct GameCameraMotion
@@ -476,24 +485,51 @@ namespace CameraMath
                   s.extra_yaw_target = 0.f;
                   s.extra_yaw_rad = 0.f;
                   s.elev_zero_pause = 0.f;
+                  s.elev_blocked_time = 0.f;
                   s.yaw_locked_frames = 0u;
                }
                else
                {
                   const float d_elev = game.d_elev;
                   const float d_yaw = game.d_yaw;
+                  const float elev_rate = std::fabs(d_elev) / dt_clamped;
+                  const float yaw_rate = std::fabs(d_yaw) / dt_clamped;
 
-                  // A fixed/rail camera ignores the stick. If it moves anyway it follows Hinako, which says nothing about the stick's direction
+                  // Prefer the game's live Camera X/Y Invert settings so polarity is exact from frame 0 on first Common entry
+                  // and can never flip mid-stick or from terrain/collision camera pushes. Fall back to rate-based calibration
+                  // only when those flags aren't available.
                   const bool calibrate = p.native_free_orbit != 0;
-                  if (calibrate && std::fabs(p.pad_ry) > 0.30f && std::fabs(d_elev) > 0.0025f && std::fabs(s.extra_elev_target) < 0.05f)
+                  if (p.native_invert_y >= 0)
+                     s.lower_stick_sign = (p.native_invert_y != 0) ? 1.f : -1.f;
+                  else if (calibrate && std::fabs(p.pad_ry) > 0.30f && elev_rate > 0.15f && std::fabs(s.extra_elev_target) < 0.05f)
                      s.lower_stick_sign = (d_elev < 0.f) ? (p.pad_ry > 0.f ? 1.f : -1.f) : (p.pad_ry > 0.f ? -1.f : 1.f);
-                  if (calibrate && std::fabs(p.pad_rx) > 0.30f && game.eye_driven && std::fabs(d_yaw) > 0.003f && std::fabs(s.extra_yaw_target) < 0.05f)
+
+                  if (p.native_invert_x >= 0)
+                     s.right_stick_sign = (p.native_invert_x != 0) ? -1.f : 1.f;
+                  else if (calibrate && std::fabs(p.pad_rx) > 0.30f && game.eye_driven && yaw_rate > 0.18f && std::fabs(s.extra_yaw_target) < 0.05f)
                      s.right_stick_sign = (d_yaw > 0.f) ? (p.pad_rx > 0.f ? 1.f : -1.f) : (p.pad_rx > 0.f ? -1.f : 1.f);
 
                   // Tighter upward cap (+18 deg) avoids ceiling clipping indoors; deep ground-hugging low angle (-66 deg) with zoom-out + DXR floor clearance
                   const float min_extra = (std::min)(0.f, -1.15f - eye_elev);
                   const float max_extra = (std::min)(0.32f, (std::max)(0.f, 0.92f - eye_elev));
                   const float lower_in = p.pad_ry * s.lower_stick_sign;
+
+                  // In free-orbit scenes (The Common), native SetPitch interpolates over 0.10 s with cosine ease-in, so per-frame
+                  // d_elev starts small (and smaller still at 120-240 fps). Only unlock extra pitch when the native camera is actually
+                  // at its pitch clamp [self+0x6D4..0x6D0] or blocked by terrain/hill collision past the ease-in ramp.
+                  const bool free_orbit_pitch = (p.native_free_orbit == 1);
+                  if (free_orbit_pitch && std::fabs(lower_in) > 0.35f && elev_rate < 0.06f)
+                     s.elev_blocked_time = (std::min)(s.elev_blocked_time + dt_clamped, 1.f);
+                  else
+                     s.elev_blocked_time = 0.f;
+
+                  const bool terrain_blocked = s.elev_blocked_time >= 0.15f;
+                  const bool can_lower_unlock = free_orbit_pitch
+                     ? ((p.has_native_pitch_bounds && p.native_pitch <= p.native_min_pitch + 0.025f) || terrain_blocked)
+                     : (elev_rate < 0.48f);
+                  const bool can_raise_unlock = free_orbit_pitch
+                     ? ((p.has_native_pitch_bounds && p.native_pitch >= p.native_max_pitch - 0.025f) || terrain_blocked)
+                     : (elev_rate < 0.48f);
 
                   if (std::fabs(lower_in) <= 0.12f)
                   {
@@ -511,7 +547,7 @@ namespace CameraMath
                      {
                         s.elev_zero_pause = (std::max)(0.f, s.elev_zero_pause - dt_clamped);
                      }
-                     else if (std::fabs(d_elev) < 0.008f)
+                     else if (can_lower_unlock)
                      {
                         s.extra_elev_target = std::clamp(s.extra_elev_target - lower_in * 1.55f * dt_clamped, min_extra, max_extra);
                      }
@@ -528,7 +564,7 @@ namespace CameraMath
                      {
                         s.elev_zero_pause = (std::max)(0.f, s.elev_zero_pause - dt_clamped);
                      }
-                     else if (std::fabs(d_elev) < 0.008f)
+                     else if (can_raise_unlock)
                      {
                         s.extra_elev_target = std::clamp(s.extra_elev_target - lower_in * 1.15f * dt_clamped, min_extra, max_extra);
                      }
@@ -675,6 +711,7 @@ namespace CameraMath
          s.extra_yaw_target = 0.f;
          s.extra_yaw_rad = 0.f;
          s.elev_zero_pause = 0.f;
+         s.elev_blocked_time = 0.f;
          s.yaw_locked_frames = 0u;
          s.has_prev_orbit = false;
       }
@@ -720,7 +757,8 @@ namespace CameraMath
       static constexpr float kCurve = 1.35f;
       static constexpr float kOmegaPush = 12.f;
       static constexpr float kOmegaReturn = 7.5f;
-      static constexpr float kOrbitShare = 0.55f; // Of the angle: circles the subject. The rest turns the camera in place
+      static constexpr float kPivotDistance = 45.f;    // Pivot sits slightly ahead of the lens (tripod feel + subtle 3D depth parallax)
+      static constexpr float kPivotMaxFraction = 0.35f; // Scales down in tight close-ups so the pivot stays well in front of the subject
       static constexpr float kCutDistance = 60.f; // Per pose, eye or look
       static constexpr float kCutCos = 0.88f;     // 28 deg
 
@@ -819,18 +857,16 @@ namespace CameraMath
       float side[3]; // Where the view turns to
       for (int i = 0; i < 3; i++) side[i] = (right[i] * s.cur_yaw + top[i] * s.cur_pitch) / angle;
 
-      // Circling a point ahead keeps the subject framed and gives parallax. The point is close enough that the eye can't move farther than
-      // max_shift at full stick, instead of being stopped there halfway.
-      const float max_shift = std::clamp(dist * 0.20f, 10.f, 38.f);
-      const float pivot = (std::min)(std::clamp(dist, 80.f, 450.f), max_shift / (P::kOrbitShare * P::kMaxYaw));
-      const float orbit = angle * P::kOrbitShare;
-      const float orbit_sin = std::sin(orbit), half_sin = std::sin(orbit * 0.5f), orbit_versin = 2.f * half_sin * half_sin;
+      // Rigid camera-centric rotation around a pivot slightly ahead of the lens (like a tripod head offset forward):
+      // consistent feel at every shot distance while adding subtle foreground/background 3D depth parallax.
+      const float pivot = (std::min)(P::kPivotDistance, dist * P::kPivotMaxFraction);
       const float turn_sin = std::sin(angle), turn_cos = std::cos(angle);
+      const float half_sin = std::sin(angle * 0.5f), turn_versin = 2.f * half_sin * half_sin;
       if (!(Dot3(up, up) > 1e-6f)) std::memcpy(up, top, 12);
       const float up_fwd = Dot3(up, fwd), up_side = Dot3(up, side);
       for (int i = 0; i < 3; i++)
       {
-         eye[i] += (fwd[i] * orbit_versin - side[i] * orbit_sin) * pivot;
+         eye[i] += (fwd[i] * turn_versin - side[i] * turn_sin) * pivot;
          look[i] = eye[i] + (fwd[i] * turn_cos + side[i] * turn_sin) * dist;
          up[i] += fwd[i] * (up_fwd * (turn_cos - 1.f) - up_side * turn_sin) + side[i] * (up_fwd * turn_sin + up_side * (turn_cos - 1.f));
       }

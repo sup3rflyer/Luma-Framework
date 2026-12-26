@@ -55,6 +55,7 @@ namespace CameraTools
    inline std::atomic<bool> di_kbd_hook_ok = false;
    inline std::atomic<bool> event_check_ok = false;
    inline std::atomic<bool> game_tick_ok = false;  // The game's frame start time (exe+0x1B9BDE8) can be read
+   inline std::atomic<bool> invert_flags_ok = false; // The game's Camera X/Y Invert settings (exe+0x1856854 / 0x1856850) can be read
    inline std::atomic<bool> cutscene_sync_active = false;
    inline std::atomic<bool> in_cutscene_last = false;
    inline std::atomic<uint64_t> last_pad_input_ms = 0; // Updated on any real gamepad button/stick/trigger activity
@@ -402,8 +403,8 @@ namespace CameraTools
       return true;
    }
 
-   // CameraCFieldMap drives both the fixed school rooms and the freely orbiting Common. It only feeds the right stick into
-   // its own rotation while *(this->[+0x4B8] + 0x54) is set (checked at 0x0086E554, same test as its IsFreeCamera 0x0086ECA0).
+   // CameraCFieldMap drives both the fixed school rooms and the freely orbiting Common. FieldPreStick (0x0086E540) only feeds
+   // the right stick into its rotation when BOTH *(this->[+0x4B8] + 0x54) != 0 AND *(this + 0x4C0) != 0.
    // Its pose call returns to 0x0086DF59, where `this` still sits in the caller's home slot [rsp+0x1D0].
    // Returns 1 = free orbit, 0 = fixed/rail, -1 = unknown (another controller or an unexpected layout).
    inline int ReadNativeFreeOrbit(uintptr_t exe_base, uintptr_t caller_rva, uintptr_t hook_rsp)
@@ -422,10 +423,22 @@ namespace CameraTools
       const uintptr_t self_slot = hook_rsp + 0x50u + 0x1D0u;
       if (!readable(self_slot, 8)) return -1;
       const uintptr_t self = *reinterpret_cast<const uintptr_t*>(self_slot);
-      if (!readable(self, 0x4C0u) || *reinterpret_cast<const uintptr_t*>(self) != exe_base + 0x013C4C68u) return -1; // CameraCFieldMap vtable
+      if (!readable(self, 0x6DCu) || *reinterpret_cast<const uintptr_t*>(self) != exe_base + 0x013C4C68u) return -1; // CameraCFieldMap vtable
+      if (*reinterpret_cast<const uint8_t*>(self + 0x4C0u) == 0u) return 0;
       const uintptr_t area = *reinterpret_cast<const uintptr_t*>(self + 0x4B8u);
       if (!readable(area, 0x55u)) return -1;
       return *reinterpret_cast<const uint8_t*>(area + 0x54u) != 0u ? 1 : 0;
+   }
+
+   // Live in-game Camera X-Invert (0x000B1D20 -> exe+0x1856854) and Camera Y-Invert (0x000B1D30 -> exe+0x1856850) settings.
+   // Returns 0 = Normal, 1 = Inverted, -1 = unknown.
+   inline void ReadNativeInvertFlags(const State& s, int& out_invert_x, int& out_invert_y)
+   {
+      out_invert_x = -1;
+      out_invert_y = -1;
+      if (!invert_flags_ok.load(std::memory_order_acquire) || !s.exe_base) return;
+      out_invert_y = (*reinterpret_cast<const volatile uint32_t*>(s.exe_base + 0x01856850u) != 0u) ? 1 : 0;
+      out_invert_x = (*reinterpret_cast<const volatile uint32_t*>(s.exe_base + 0x01856854u) != 0u) ? 1 : 0;
    }
 
    // The time step the game itself gave the field camera for this pose. 0x0086DB60(this, dt, ...) keeps it in its home slot
@@ -450,12 +463,17 @@ namespace CameraTools
       return true;
    }
 
-   // The field camera's current yaw (its GetYaw 0x0087C780) and pitch (GetPitch 0x0087C370), in radians
-   inline void ReadNativeOrbitAngles(uintptr_t hook_rsp, float& yaw, float& pitch)
+   // The field camera's current yaw (GetYaw 0x0087C780), pitch (GetPitch 0x0087C370), and native pitch clamp bounds
+   // ([self+0x6D4] min, [self+0x6D0] max checked in FieldApplyYawPitch 0x0086DAEB..0x0086DB22), in radians.
+   inline void ReadNativeOrbitAngles(uintptr_t hook_rsp, float& yaw, float& pitch, float& min_pitch, float& max_pitch, bool& has_bounds)
    {
-      const uintptr_t self = *reinterpret_cast<const uintptr_t*>(hook_rsp + 0x50u + 0x1D0u); // Checked by ReadNativeFreeOrbit
+      const uintptr_t self = *reinterpret_cast<const uintptr_t*>(hook_rsp + 0x50u + 0x1D0u); // Checked by ReadNativeFreeOrbit (readable 0x6DC)
       yaw = *reinterpret_cast<const float*>(self + 0x40u);
       pitch = *reinterpret_cast<const float*>(self + 0xA8u);
+      max_pitch = *reinterpret_cast<const float*>(self + 0x6D0u);
+      min_pitch = *reinterpret_cast<const float*>(self + 0x6D4u);
+      has_bounds = std::isfinite(pitch) && std::isfinite(min_pitch) && std::isfinite(max_pitch) &&
+                   min_pitch >= -1.6f && max_pitch <= 1.6f && max_pitch > min_pitch + 0.01f;
    }
 
    // CameraCFieldMap's free orbit, right before it turns S_CAMERA::eye (rax) into its yaw
@@ -556,8 +574,11 @@ namespace CameraTools
       s.has_game_cam = true;
       s.has_player_pos = got_player;
       if (got_player) std::memcpy(s.player_pos, live_player_chest, 12);
-      float native_yaw = 0.f, native_pitch = 0.f;
-      if (native_free_orbit == 1) ReadNativeOrbitAngles(ctx.rsp, native_yaw, native_pitch);
+      float native_yaw = 0.f, native_pitch = 0.f, native_min_pitch = 0.f, native_max_pitch = 0.f;
+      bool has_native_pitch_bounds = false;
+      if (native_free_orbit == 1) ReadNativeOrbitAngles(ctx.rsp, native_yaw, native_pitch, native_min_pitch, native_max_pitch, has_native_pitch_bounds);
+      int native_invert_x = -1, native_invert_y = -1;
+      ReadNativeInvertFlags(s, native_invert_x, native_invert_y);
       const CameraMath::OrbitStep orbit_step = s.orbit_step.Take(native_free_orbit == 1, native_yaw, native_pitch, step.repeat);
 
       if (free_cam)
@@ -632,6 +653,12 @@ namespace CameraTools
       std::memcpy(op.raw_game_eye, s.game_eye, 12);
       std::memcpy(op.raw_game_look, s.game_look, 12);
       op.native_free_orbit = native_free_orbit;
+      op.native_invert_x = native_invert_x;
+      op.native_invert_y = native_invert_y;
+      op.has_native_pitch_bounds = has_native_pitch_bounds;
+      op.native_pitch = native_pitch;
+      op.native_min_pitch = native_min_pitch;
+      op.native_max_pitch = native_max_pitch;
       CameraMath::ApplyOrbitStep(s.orbit, op, eye, look);
 
       {
@@ -977,6 +1004,17 @@ namespace CameraTools
          s.fn_get_event_mgr = reinterpret_cast<FnGetEventMgr>(const_cast<uint8_t*>(base + 0x006D6E60u));
          s.fn_is_event_active = reinterpret_cast<FnIsEventActive>(const_cast<uint8_t*>(base + 0x005DB8A0u));
          event_check_ok.store(true, std::memory_order_release);
+      }
+
+      // 0x000B1D20: mov eax, [rip+0x17a4b2e]; ret -> Camera X-Invert (exe+0x01856854)
+      // 0x000B1D30: mov eax, [rip+0x17a4b1a]; ret -> Camera Y-Invert (exe+0x01856850)
+      static constexpr uint8_t kCamInvertXBytes[7] = { 0x8B, 0x05, 0x2E, 0x4B, 0x7A, 0x01, 0xC3 };
+      static constexpr uint8_t kCamInvertYBytes[7] = { 0x8B, 0x05, 0x1A, 0x4B, 0x7A, 0x01, 0xC3 };
+      if (VerifyReadableBytes(base + 0x000B1D20u, kCamInvertXBytes, sizeof(kCamInvertXBytes)) &&
+          VerifyReadableBytes(base + 0x000B1D30u, kCamInvertYBytes, sizeof(kCamInvertYBytes)) &&
+          VerifyReadableBytes(base + 0x01856850u, base + 0x01856850u, 8))
+      {
+         invert_flags_ok.store(true, std::memory_order_release);
       }
 
       // 0x00B9D224: mov rax, [rsp+0x30]; mov [rip+...], rax = the frame start time stored at exe+0x1B9BDE8

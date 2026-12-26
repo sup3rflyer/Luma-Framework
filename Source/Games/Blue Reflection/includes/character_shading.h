@@ -32,7 +32,9 @@ namespace CharacterShading
 
    constexpr float skin_radius = 0.8f;              // World units, about a centimeter
    constexpr float hair_knee = 1.6f, hair_top = 2.6f; // Scene brightness. The brightest ordinary streaks are around 1.5
-   constexpr float hair_alpha_threshold = 0.65f;    // Alpha split cutoff so wispy hair strands don't write depth and punch sharp holes into DoF
+   constexpr float hair_alpha_threshold = 0.65f;      // Alpha split cutoff so wispy hair strands don't write depth and punch sharp holes into far DoF
+   constexpr float hair_near_alpha_threshold = 0.15f; // Lower cutoff in near-blurred foreground so foreground wispy hair writes depth and blurs cleanly
+   constexpr UINT hair_near_cb_slot = 9u;
    constexpr float outline_width = 0.90f;           // Thinnest line in pixels before widening/fading (keeps close/medium >=1 px lines 100% opaque ink)
    constexpr float outline_widening = 5.f;          // Lines thinner than 1/5 of that fade out gently with distance
 
@@ -129,7 +131,10 @@ namespace CharacterShading
       bool line_depth_has_stencil = false;
       com_ptr<ID3D11BlendState> line_blend;
       com_ptr<ID3D11DepthStencilState> line_depth_state;
+      com_ptr<ID3D11DepthStencilState> line_near_depth_state;
       com_ptr<ID3D11DepthStencilState> line_write_depth_state;
+      com_ptr<ID3D11Buffer> line_blend_cb, hair_near_cb;
+      float last_hair_near_z = -1.f;
       // Main scene depth & RT captured at ds-cll (0x130D9397) so DrawHairSplit skips pre-rlr reflection copies
       com_ptr<ID3D11Resource> main_depth_res, main_scene_res;
       // Where the waiting lines belong. Null: there are none
@@ -180,13 +185,13 @@ namespace CharacterShading
       {
          if (!patched.empty())
          {
-            const auto op_tok = CharacterPatches::AlphaSplit(patched.data(), patched.size(), hair_alpha_threshold, true);
-            const auto sh_tok = CharacterPatches::AlphaSplit(patched.data(), patched.size(), hair_alpha_threshold, false);
+            const auto op_tok = CharacterPatches::AlphaSplit(patched.data(), patched.size(), hair_alpha_threshold, true, hair_near_alpha_threshold, hair_near_cb_slot);
+            const auto sh_tok = CharacterPatches::AlphaSplit(patched.data(), patched.size(), hair_alpha_threshold, false, hair_near_alpha_threshold, hair_near_cb_slot);
             hair_split.opaque = build(op_tok);
             hair_split.sheer = build(sh_tok);
          }
-         hair_split.raw_opaque = build(CharacterPatches::AlphaSplit(tokens, count, hair_alpha_threshold, true));
-         hair_split.raw_sheer = build(CharacterPatches::AlphaSplit(tokens, count, hair_alpha_threshold, false));
+         hair_split.raw_opaque = build(CharacterPatches::AlphaSplit(tokens, count, hair_alpha_threshold, true, hair_near_alpha_threshold, hair_near_cb_slot));
+         hair_split.raw_sheer = build(CharacterPatches::AlphaSplit(tokens, count, hair_alpha_threshold, false, hair_near_alpha_threshold, hair_near_cb_slot));
          uint32_t vsmof = 0, scsmd = 0, scsm2d = 0;
          uint8_t fs = 2, cc = 4;
          if (Shadows::ReflectForwardShadow(shader_object, shader_object_size, vsmof, scsmd, scsm2d, fs, cc))
@@ -197,15 +202,15 @@ namespace CharacterShading
                if (!combined.empty())
                {
                   hair_with_shadows = build(combined);
-                  hair_split.opaque_shadow = build(CharacterPatches::AlphaSplit(combined.data(), combined.size(), hair_alpha_threshold, true));
-                  hair_split.sheer_shadow = build(CharacterPatches::AlphaSplit(combined.data(), combined.size(), hair_alpha_threshold, false));
+                  hair_split.opaque_shadow = build(CharacterPatches::AlphaSplit(combined.data(), combined.size(), hair_alpha_threshold, true, hair_near_alpha_threshold, hair_near_cb_slot));
+                  hair_split.sheer_shadow = build(CharacterPatches::AlphaSplit(combined.data(), combined.size(), hair_alpha_threshold, false, hair_near_alpha_threshold, hair_near_cb_slot));
                }
             }
             const auto raw_combined = CharacterPatches::RedirectForwardShadows(tokens, count, vsmof, scsmd, scsm2d, Shadows::forward_cb_slot);
             if (!raw_combined.empty())
             {
-               hair_split.raw_opaque_shadow = build(CharacterPatches::AlphaSplit(raw_combined.data(), raw_combined.size(), hair_alpha_threshold, true));
-               hair_split.raw_sheer_shadow = build(CharacterPatches::AlphaSplit(raw_combined.data(), raw_combined.size(), hair_alpha_threshold, false));
+               hair_split.raw_opaque_shadow = build(CharacterPatches::AlphaSplit(raw_combined.data(), raw_combined.size(), hair_alpha_threshold, true, hair_near_alpha_threshold, hair_near_cb_slot));
+               hair_split.raw_sheer_shadow = build(CharacterPatches::AlphaSplit(raw_combined.data(), raw_combined.size(), hair_alpha_threshold, false, hair_near_alpha_threshold, hair_near_cb_slot));
             }
          }
       }
@@ -389,6 +394,14 @@ namespace CharacterShading
          depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO; // Keep occlusion test without letting semi-transparent faded outlines overwrite scene_depth for DLAA/DoF
          if (FAILED(device->CreateDepthStencilState(&depth, &state.line_depth_state))) return false;
       }
+      if (!state.line_near_depth_state)
+      {
+         CD3D11_DEPTH_STENCIL_DESC depth{ CD3D11_DEFAULT() };
+         depth.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+         depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; // Foreground near-blurred faded outlines write depth so DoF blurs them cleanly
+         if (FAILED(device->CreateDepthStencilState(&depth, &state.line_near_depth_state))) return false;
+      }
+      if (!CreateBuffer(device, state.line_blend_cb, 16)) return false;
       if (!state.line_write_depth_state)
       {
          CD3D11_DEPTH_STENCIL_DESC depth{ CD3D11_DEFAULT() };
@@ -406,9 +419,9 @@ namespace CharacterShading
    }
 
    // Splits alpha-blended hair draws that write depth into:
-   //   1) Solid hair core (alpha >= 0.65) with normal depth write (stays sharp in DoF),
-   //   2) Wispy hair tips (alpha < 0.65) with read-only LESS depth (Early-Z rejects solid core; prevents wispy strands from punching sharp holes into DoF).
-   inline bool DrawHairSplit(ID3D11Device* device, ID3D11DeviceContext* context, DeviceState& state, uint32_t shader_hash, bool use_shadow_hair, std::function<void()>* original_draw)
+   //   1) Solid hair core (alpha >= 0.65, or alpha >= 0.15 in near-blurred foreground) with normal depth write,
+   //   2) Wispy hair tips with read-only LESS depth (Early-Z rejects solid core; prevents in-focus wispy strands from punching sharp holes into far DoF).
+   inline bool DrawHairSplit(ID3D11Device* device, ID3D11DeviceContext* context, DeviceState& state, uint32_t shader_hash, bool use_shadow_hair, std::function<void()>* original_draw, float near_blur_z = 0.f)
    {
       if (!IsHair(shader_hash) || !original_draw) return false;
       // Skip splitting pre-rlr reflection-copy hair draws (they render to a separate reflection RT/depth, not the main DoF scene)
@@ -462,8 +475,20 @@ namespace CharacterShading
       }
       if (!entry->second.second) return false;
 
+      if (!CreateBuffer(device, state.hair_near_cb, 16)) return false;
+      if (state.last_hair_near_z != near_blur_z)
+      {
+         const float cb_data[4] = { near_blur_z, 0.f, 0.f, 0.f };
+         context->UpdateSubresource(state.hair_near_cb.get(), 0, nullptr, cb_data, 0, 0);
+         state.last_hair_near_z = near_blur_z;
+      }
+
       com_ptr<ID3D11PixelShader> orig_ps;
       context->PSGetShader(&orig_ps, nullptr, nullptr);
+      com_ptr<ID3D11Buffer> orig_cb;
+      context->PSGetConstantBuffers(hair_near_cb_slot, 1, &orig_cb);
+      ID3D11Buffer* const near_cb = state.hair_near_cb.get();
+      context->PSSetConstantBuffers(hair_near_cb_slot, 1, &near_cb);
 
       context->PSSetShader(op_ps, nullptr, 0);
       (*original_draw)();
@@ -474,6 +499,8 @@ namespace CharacterShading
 
       context->OMSetDepthStencilState(dss.get(), stencil_ref);
       context->PSSetShader(orig_ps.get(), nullptr, 0);
+      ID3D11Buffer* const restore_cb = orig_cb.get();
+      context->PSSetConstantBuffers(hair_near_cb_slot, 1, &restore_cb);
       hair_splits++;
       return true;
    }
@@ -481,7 +508,7 @@ namespace CharacterShading
    // Call before every draw and dispatch, first of all. Puts the waiting lines into the scene as soon as the game is done with the characters
    // (either the target changes, or a non-character stage transparent pass like frosted glass 0xB796D725 is about to draw over them).
    // Everything that reads the finished scene or draws glass/effects over characters has to come after this.
-   inline void BlendLines(ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, uint32_t shader_hash, bool compute)
+   inline void BlendLines(ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, uint32_t shader_hash, bool compute, float near_blur_z = 0.f)
    {
       if (!state.scene) return;
       if (!compute && IsCharacterPostOutline(shader_hash))
@@ -497,7 +524,7 @@ namespace CharacterShading
       state.scene_depth = nullptr;
       const com_ptr<ID3D11PixelShader> blend = FindPixelShader(device_data, CompileTimeStringHash("BR Outline Blend"));
       const com_ptr<ID3D11VertexShader> vertex = FindVertexShader(device_data, CompileTimeStringHash("Copy VS"));
-      if (!blend || !vertex) return;
+      if (!blend || !vertex || !state.line_blend_cb) return;
 
       // All of it: the draw that comes next may read the scene, and that is unbound as soon as it's a target again
       DrawStateStack<DrawStateStackType::FullGraphics> original;
@@ -512,7 +539,6 @@ namespace CharacterShading
       ID3D11RenderTargetView* const rtv = scene.get();
       context->OMSetRenderTargets(1, &rtv, scene_depth.get());
       context->OMSetBlendState(state.line_blend.get(), nullptr, 0xFFFFFFFF);
-      context->OMSetDepthStencilState(state.line_depth_state.get(), 0);
       context->RSSetState(nullptr);
       const D3D11_VIEWPORT viewport = { 0.f, 0.f, state.outline_size[0], state.outline_size[1], 0.f, 1.f };
       context->RSSetViewports(1, &viewport);
@@ -520,8 +546,20 @@ namespace CharacterShading
       context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
       context->VSSetShader(vertex.get(), nullptr, 0);
       context->PSSetShader(blend.get(), nullptr, 0);
+      ID3D11Buffer* const cb = state.line_blend_cb.get();
+      context->PSSetConstantBuffers(0, 1, &cb);
       ID3D11ShaderResourceView* const srvs[3] = { state.lines.srv.get(), state.line_depth_srv.get(), state.line_stencil_srv.get() };
       context->PSSetShaderResources(0, 3, srvs);
+      if (near_blur_z > 0.f && state.line_near_depth_state)
+      {
+         const float near_cb[4] = { near_blur_z, 1.f, 0.f, 0.f };
+         context->UpdateSubresource(cb, 0, nullptr, near_cb, 0, 0);
+         context->OMSetDepthStencilState(state.line_near_depth_state.get(), 0);
+         context->Draw(4, 0);
+      }
+      const float main_cb[4] = { near_blur_z, 0.f, 0.f, 0.f };
+      context->UpdateSubresource(cb, 0, nullptr, main_cb, 0, 0);
+      context->OMSetDepthStencilState(state.line_depth_state.get(), 0);
       context->Draw(4, 0);
       context->PSSetShaderResources(0, 3, nothing);
       if (orig_gs) context->GSSetShader(orig_gs.get(), nullptr, 0);
@@ -588,6 +626,7 @@ namespace CharacterShading
       state.has_fog = false;
       state.fog_dirty = true; // Ensure outline_fog_cb is refreshed next frame even if heightfog does not run
       state.outline_cb_valid = false; // Never rely on cached outline CB contents across frames / discarded command lists
+      state.last_hair_near_z = -1.f;
       state.cached_fog_opaque = nullptr;
       state.cached_fog_faded = nullptr;
       state.cached_outline_checked = false;

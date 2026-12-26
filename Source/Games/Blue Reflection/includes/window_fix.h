@@ -30,6 +30,7 @@ namespace WindowFix
    inline DisplayMode mode = DisplayMode::Borderless;
    inline bool mode_from_config = false;
    inline bool initialized_from_ini = false;
+   inline bool activated_on_boot = false;
    inline bool logged_snap = false;
    inline int saved_client_w = 1920;
    inline int saved_client_h = 1080;
@@ -286,6 +287,33 @@ namespace WindowFix
       reshade::get_config_value(runtime, NAME, "AutoHideCursor", auto_hide_cursor);
    }
 
+   // Steam -> BLUE_REFLECTION_Launcher.exe -> BLUE_REFLECTION.exe can leave the game window behind Steam/desktop
+   // because both Core and EnsureBorderless pass SWP_NOACTIVATE. Raise and focus once on initial boot swapchain creation.
+   inline void ActivateOnBoot(HWND hwnd)
+   {
+      if (activated_on_boot || !IsGameWindow(hwnd) || IsIconic(hwnd)) return;
+      activated_on_boot = true;
+#if DEVELOPMENT
+      if (GetEnvironmentVariableW(L"LUMA_NO_BOOT_ACTIVATE", nullptr, 0) != 0) return;
+#endif
+      if (GetForegroundWindow() == hwnd) return;
+      const bool same_thread = (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId());
+      UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+      if (!same_thread) flags |= SWP_ASYNCWINDOWPOS;
+      SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+      BringWindowToTop(hwnd);
+      if (!SetForegroundWindow(hwnd))
+      {
+         const HWND fg = GetForegroundWindow();
+         const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+         const DWORD our_tid = GetCurrentThreadId();
+         const bool attached = (fg_tid != 0 && fg_tid != our_tid) && AttachThreadInput(fg_tid, our_tid, TRUE) != 0;
+         BringWindowToTop(hwnd);
+         SetForegroundWindow(hwnd);
+         if (attached) AttachThreadInput(fg_tid, our_tid, FALSE);
+      }
+   }
+
    inline void OnInitSwapchain(reshade::api::swapchain* swapchain)
    {
       if (!swapchain) return;
@@ -332,6 +360,8 @@ namespace WindowFix
       {
          EnsureWindowed(hwnd, false);
       }
+      ActivateOnBoot(hwnd);
+      was_focused.store(GetForegroundWindow() == hwnd, std::memory_order_relaxed);
    }
 
    inline void OnSetFullscreenState(reshade::api::swapchain* swapchain, bool fullscreen)
@@ -536,12 +566,12 @@ namespace WindowFix
       }
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
-         ImGui::SetTooltip("Switches between Borderless Fullscreen and standard centered Windowed mode live without restarting.\nDefaults to your BRsetting.ini FullScreen setting until changed here.");
+         ImGui::SetTooltip("Switches between Borderless Fullscreen and standard centered Windowed mode.");
       }
       if (ImGui::Checkbox("Auto-Hide Mouse Cursor", &auto_hide_cursor)) reshade::set_config_value(runtime, NAME, "AutoHideCursor", auto_hide_cursor);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
-         ImGui::SetTooltip("Hides the mouse cursor after 2.5 seconds without mouse input. Moving the mouse shows it again.");
+         ImGui::SetTooltip("Hides the mouse cursor after 2.5 seconds without mouse input.");
       }
    }
 }
