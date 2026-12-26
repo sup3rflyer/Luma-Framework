@@ -402,6 +402,11 @@
 
   <Target Name="LumaCopyNgxRuntime" AfterTargets="Build" Condition="'$(UseLumaNGX)'=='true' and Exists('$(LumaNGXRuntimePath)') and Exists('$(TargetDir)')">
     <Copy SourceFiles="$(LumaNGXRuntimePath)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+    <PropertyGroup>
+      <LumaNGXDlssgRuntimePath Condition="'$(Configuration)'=='Development-Debug' or '$(Configuration)'=='Development-Release'">$(LumaNGXRoot)\bin\dev\nvngx_dlssg.dll</LumaNGXDlssgRuntimePath>
+      <LumaNGXDlssgRuntimePath Condition="'$(Configuration)'!='Development-Debug' and '$(Configuration)'!='Development-Release'">$(LumaNGXRoot)\bin\rel\nvngx_dlssg.dll</LumaNGXDlssgRuntimePath>
+    </PropertyGroup>
+    <Copy SourceFiles="$(LumaNGXDlssgRuntimePath)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" Condition="Exists('$(LumaNGXDlssgRuntimePath)')" />
   </Target>
 
   <Target Name="LumaCopyFfxRuntime" AfterTargets="Build" Condition="'$(UseLumaFSR)'=='true' and '$(UseLumaFSR4)'=='true' and '$(Platform)'!='Win32' and Exists('$(TargetDir)')">
@@ -412,7 +417,13 @@
   </Target>
 
   <Target Name="LumaCopyXeSSRuntime" AfterTargets="Build" Condition="'$(UseLumaXeSS)'=='true' and '$(Platform)'!='Win32' and Exists('$(TargetDir)')">
-    <Copy SourceFiles="$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess.dll;$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess_dx11.dll" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+    <ItemGroup>
+      <_LumaXeSSRuntimeFiles Include="$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess.dll" Condition="Exists('$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess.dll')" />
+      <_LumaXeSSRuntimeFiles Include="$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess_dx11.dll" Condition="Exists('$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess_dx11.dll')" />
+      <_LumaXeSSRuntimeFiles Include="$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess_fg.dll" Condition="Exists('$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess_fg.dll')" />
+      <_LumaXeSSRuntimeFiles Include="$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxell.dll" Condition="Exists('$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxell.dll')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_LumaXeSSRuntimeFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
   </Target>
 
   <Target Name="LumaCopyDxpRuntime" AfterTargets="Build" Condition="false" />

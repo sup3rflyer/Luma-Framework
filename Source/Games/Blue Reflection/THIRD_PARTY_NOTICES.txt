@@ -1,16 +1,19 @@
 Luma for "Blue Reflection": files by others in this download
 
-A free mod by fans. Not made, supported or endorsed by KOEI TECMO GAMES, Gust, NVIDIA, AMD, Microsoft or the authors of ReShade.
+A free mod by fans. Not made, supported or endorsed by KOEI TECMO GAMES, Gust, NVIDIA, AMD, Intel, Microsoft or the authors of ReShade.
 The license of Luma ("Luma_LICENSE.md") covers none of the files below. Each one keeps the terms of its owner.
 
-nvngx_dlss.dll
-   NVIDIA DLSS, (c) NVIDIA Corporation. Unchanged and signed by NVIDIA. "NVIDIA_DLSS_LICENSE.txt" applies to it: use it only as a part of this mod and on systems with an NVIDIA GPU,
-   don't take it apart or change it, and don't pass it on by itself.
+nvngx_dlss.dll, nvngx_dlssg.dll
+   NVIDIA DLSS and DLSS Frame Generation, (c) NVIDIA Corporation. Unchanged and signed by NVIDIA. "NVIDIA_DLSS_LICENSE.txt" applies to them: use them only as a part of this mod and on systems with an NVIDIA GPU,
+   don't take them apart or change them, and don't pass them on by themselves.
    This software contains NVIDIA DLSS. NVIDIA, NVIDIA RTX and GeForce RTX are trademarks of NVIDIA Corporation.
 
-amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll
-   AMD FidelityFX SDK (FSR 4), (c) Advanced Micro Devices, Inc. Unchanged and signed by AMD. See "FidelityFX_LICENSE.md".
+amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll
+   AMD FidelityFX SDK (FSR 4 / FSR Frame Generation), (c) Advanced Micro Devices, Inc. Unchanged and signed by AMD. See "FidelityFX_LICENSE.md".
    FSR 3 is a part of the addon. See "FidelityFX_FSR3_LICENSE.txt".
+
+libxess.dll, libxess_dx11.dll, libxess_fg.dll, libxell.dll
+   Intel XeSS Super Resolution, XeSS Frame Generation and Xe Low Latency (XeLL), (c) Intel Corporation. Unchanged and signed by Intel. See "XeSS_LICENSE.txt" and "XeSS_third-party-programs.txt".
 
 dxgi.dll
    ReShade with addon support, (c) Patrick Mours. See "ReShade_LICENSE.md". It contains Dear ImGui and MinHook, among others.

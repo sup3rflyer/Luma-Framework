@@ -213,11 +213,13 @@ try {
         Copy-Item $helperSrc -Destination $tempDir -Force
     }
     if ($useLumaNGX -or $useLumaSRBridge) {
-        $ngxSrc = Join-Path $repoRoot "Source\External\NGX\bin\dev\nvngx_dlss.dll"
-        if ($Config -notlike "Development*") { $ngxSrc = Join-Path $repoRoot "Source\External\NGX\bin\rel\nvngx_dlss.dll" }
+        $ngxBinDir = Join-Path $repoRoot ("Source\External\NGX\bin\" + $(if ($Config -notlike "Development*") { "rel" } else { "dev" }))
+        $ngxSrc = Join-Path $ngxBinDir "nvngx_dlss.dll"
         if (Test-Path $ngxSrc) {
             Copy-Item $ngxSrc -Destination $tempDir -Force
-            # The license of the DLSS SDK only allows the dll as a part of an application, together with these terms
+            $ngxDlssgSrc = Join-Path $ngxBinDir "nvngx_dlssg.dll"
+            if (Test-Path $ngxDlssgSrc) { Copy-Item $ngxDlssgSrc -Destination $tempDir -Force }
+            # The license of the DLSS SDK only allows the dlls as a part of an application, together with these terms
             New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
             Copy-Item (Join-Path $repoRoot "Source\External\NGX\LICENSE.txt") -Destination "$tempDir\Licenses\NVIDIA_DLSS_LICENSE.txt" -Force -ErrorAction Stop
         }
@@ -232,7 +234,10 @@ try {
     # XeSS loads them from next to the addon (x64 only), and so does the SR bridge's helper
     if (($useLumaXeSS -and $Platform -ne "Win32") -or $useLumaSRBridge) {
         $xessDir = Join-Path $repoRoot "Source\External\XeSS"
-        Copy-Item (Join-Path $xessDir "bin\libxess.dll"), (Join-Path $xessDir "bin\libxess_dx11.dll") -Destination $tempDir -Force
+        foreach ($dll in @("libxess.dll", "libxess_dx11.dll", "libxess_fg.dll", "libxell.dll")) {
+            $dllPath = Join-Path $xessDir "bin\$dll"
+            if (Test-Path -LiteralPath $dllPath -PathType Leaf) { Copy-Item -LiteralPath $dllPath -Destination $tempDir -Force }
+        }
         New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
         Copy-Item (Join-Path $xessDir "LICENSE.txt") -Destination "$tempDir\Licenses\XeSS_LICENSE.txt" -Force
         Copy-Item (Join-Path $xessDir "third-party-programs.txt") -Destination "$tempDir\Licenses\XeSS_third-party-programs.txt" -Force
