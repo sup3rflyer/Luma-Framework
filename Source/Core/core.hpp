@@ -313,6 +313,8 @@ namespace
 
    // DLSS render preset selection (maps to NVSDK_NGX_DLSS_Hint_Render_Preset values)
    unsigned int dlss_render_preset = 0; // NVSDK_NGX_DLSS_Hint_Render_Preset_Default
+   unsigned int recommended_dlss_render_preset = 0; // Optional game-specific recommended preset (0 = none)
+   const char* recommended_dlss_preset_tooltip = nullptr;
 
    const char* sr_game_tooltip = "";
 #endif // ENABLE_SR
@@ -10768,7 +10770,7 @@ namespace
                case 10: // NVSDK_NGX_DLSS_Hint_Render_Preset_J
                   selected_dlss_preset = "J"; break;
                case 11: // NVSDK_NGX_DLSS_Hint_Render_Preset_K
-                  selected_dlss_preset = "K"; break;
+                  selected_dlss_preset = (recommended_dlss_render_preset == 11) ? "K (Recommended)" : "K"; break;
                case 12: // NVSDK_NGX_DLSS_Hint_Render_Preset_L
                   selected_dlss_preset = "L"; break;
                case 13: // NVSDK_NGX_DLSS_Hint_Render_Preset_M
@@ -10782,14 +10784,17 @@ namespace
                   auto AddPresetItem = [&](const char* name, unsigned int value, const char* tooltip = "")
                   {
                      const bool is_selected = (dlss_render_preset == value);
-                     if (ImGui::Selectable(name, is_selected))
+                     const bool is_recommended = (recommended_dlss_render_preset != 0 && recommended_dlss_render_preset == value);
+                     const std::string label = is_recommended ? (std::string(name) + " (Recommended)") : std::string(name);
+                     const char* effective_tooltip = (is_recommended && recommended_dlss_preset_tooltip) ? recommended_dlss_preset_tooltip : tooltip;
+                     if (ImGui::Selectable(label.c_str(), is_selected))
                      {
                         dlss_render_preset = value;
                         reshade::set_config_value(runtime, NAME, "DLSSRenderPreset", static_cast<int>(dlss_render_preset));
                      }
                      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                      {
-                        ImGui::SetTooltip(tooltip);
+                        ImGui::SetTooltip("%s", effective_tooltip);
                      }
 
                      if (is_selected)

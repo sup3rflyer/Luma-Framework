@@ -392,7 +392,7 @@ namespace
             return;
          }
          RefreshDefaultPaperWhiteFromOS();
-         if (!reshade::get_config_value(nullptr, NAME, "ScenePeakWhite", settings.ScenePeakWhite) || settings.ScenePeakWhite <= 0.f) settings.ScenePeakWhite = device_data.default_user_peak_white;
+         if (!reshade::get_config_value(nullptr, NAME, "ScenePeakWhite", settings.ScenePeakWhite) || settings.ScenePeakWhite <= 0.f) settings.ScenePeakWhite = default_peak_white;
          if (!reshade::get_config_value(nullptr, NAME, "ScenePaperWhite", settings.ScenePaperWhite) || settings.ScenePaperWhite <= 0.f) settings.ScenePaperWhite = default_paper_white;
          if (!reshade::get_config_value(nullptr, NAME, "UIPaperWhite", settings.UIPaperWhite) || settings.UIPaperWhite <= 0.f) settings.UIPaperWhite = default_paper_white;
       };
@@ -834,9 +834,9 @@ public:
          if (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR)
          {
             bool updated = false;
-            if (!has_saved_peak_white && device_data.default_user_peak_white > srgb_white_level)
+            if (!has_saved_peak_white)
             {
-               cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;
+               cb_luma_global_settings.ScenePeakWhite = default_peak_white;
                updated = true;
             }
             if (!has_saved_paper_white)
@@ -851,7 +851,7 @@ public:
             }
             if (updated) device_data.cb_luma_global_settings_dirty = true;
             reshade::log::message(reshade::log::level::info, std::format("Blue Reflection HDR: peak {:.0f} nits{}, paper white {:.0f} nits{}",
-               cb_luma_global_settings.ScenePeakWhite, has_saved_peak_white ? " (saved)" : " (auto)",
+               cb_luma_global_settings.ScenePeakWhite, has_saved_peak_white ? " (saved)" : " (default)",
                cb_luma_global_settings.ScenePaperWhite, has_saved_paper_white ? " (saved)" : (from_os ? " (Windows SDR slider)" : " (default)")).c_str());
          }
       }
@@ -956,6 +956,7 @@ public:
       has_saved_ui_paper_white = reshade::get_config_value(runtime, NAME, "UIPaperWhite", saved_white) && saved_white > 0.f;
       if (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR)
       {
+         if (!has_saved_peak_white) cb_luma_global_settings.ScenePeakWhite = default_peak_white;
          if (!has_saved_paper_white) cb_luma_global_settings.ScenePaperWhite = default_paper_white;
          if (!has_saved_ui_paper_white) cb_luma_global_settings.UIPaperWhite = default_paper_white;
       }
@@ -1601,6 +1602,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       default_luma_global_game_settings.HDREffects = 1.f;
       cb_luma_global_settings.GameSettings = default_luma_global_game_settings;
       dlss_render_preset = 11u; // Preset K (Transformer v2): 3.2x faster & -63W vs M at native 4K DLAA with equal clarity; avoids DLSS 310.9.16 Default(0) picking heavy 4.6ms model
+      recommended_dlss_render_preset = 11u;
+      recommended_dlss_preset_tooltip = "Recommended for Blue Reflection: cleanest anti-aliasing on cel-shaded characters and outlines, with significantly lower GPU cost than Preset L/M.";
 
 #if DEVELOPMENT
       RegisterShaderNames();

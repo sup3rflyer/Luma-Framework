@@ -725,7 +725,7 @@ namespace NativeSettingsUI
             Setting s;
             s.kind = Kind::Choice;
             s.label = "Display Mode";
-            s.text = "HDR also turns on HDR in Windows. Brightness is read from Windows automatically.";
+            s.text = "HDR also turns on HDR in Windows. Reference White defaults to your Windows SDR brightness slider.";
             s.options = { "SDR", "HDR" };
             s.option_count = 2;
             s.present = [] { return callbacks.set_display_mode != nullptr; };
@@ -790,10 +790,10 @@ namespace NativeSettingsUI
          c.settings.back().changed = &PacingChanged;
          c.settings.back().zero_text = "No Limit";
          c.settings.back().without_upgrades = true;
-         c.settings.push_back(MakeSlider("ScenePeakWhite", "HDR Peak Brightness", "The brightest nits value your display can emit.", &cb_luma_global_settings.ScenePeakWhite, 1000.f, 400.f, 10000.f, 10.f, "%.0f", &NeedsHDR));
+         c.settings.push_back(MakeSlider("ScenePeakWhite", "HDR Peak Brightness", "The brightest nits value your display can emit (default 1000 nits).", &cb_luma_global_settings.ScenePeakWhite, 1000.f, 400.f, 10000.f, 10.f, "%.0f", &NeedsHDR));
          c.settings.back().fast_step = 100.f;
-         c.settings.back().get_default = [](const DeviceData& d) { return float(d.default_user_peak_white); };
-         c.settings.back().to_config = [](const DeviceData& d, float value) { return value == d.default_user_peak_white ? 0.f : value; };
+         c.settings.back().get_default = [](const DeviceData&) { return float(default_peak_white); };
+         c.settings.back().to_config = [](const DeviceData&, float value) { return value == default_peak_white ? 0.f : value; };
          c.settings.back().changed = &GlobalSettingsChanged;
          c.settings.back().without_upgrades = true;
          c.settings.back().only_reset_if_available = true;
