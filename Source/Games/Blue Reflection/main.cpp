@@ -76,6 +76,20 @@ namespace
    // On, unless there is a "luma-upgrades.off" next to the addon. Development builds are the other way around: off, unless there is a "luma-upgrades.on".
    bool buffer_upgrades = false;
    bool ramp_upgrades = false;
+   bool has_saved_peak_white = false;
+   bool has_saved_paper_white = false;
+   bool has_saved_ui_paper_white = false;
+   bool hdr_defaults_synced = false;
+
+   // Read Windows' SDR content brightness slider (read-only; never writes to Windows).
+   inline bool RefreshDefaultPaperWhiteFromOS()
+   {
+      float os_white = 0.f;
+      if (!game_window || !Display::GetSDRWhiteLevel(game_window, os_white) || !std::isfinite(os_white) || os_white <= 0.f)
+         return false;
+      default_paper_white = std::round(std::clamp(os_white, srgb_white_level, 500.f));
+      return true;
+   }
 
    struct Switch
    {
@@ -377,9 +391,10 @@ namespace
             settings.ScenePeakWhite = settings.ScenePaperWhite = settings.UIPaperWhite = srgb_white_level;
             return;
          }
+         RefreshDefaultPaperWhiteFromOS();
          if (!reshade::get_config_value(nullptr, NAME, "ScenePeakWhite", settings.ScenePeakWhite) || settings.ScenePeakWhite <= 0.f) settings.ScenePeakWhite = device_data.default_user_peak_white;
-         if (!reshade::get_config_value(nullptr, NAME, "ScenePaperWhite", settings.ScenePaperWhite)) settings.ScenePaperWhite = default_paper_white;
-         if (!reshade::get_config_value(nullptr, NAME, "UIPaperWhite", settings.UIPaperWhite)) settings.UIPaperWhite = default_paper_white;
+         if (!reshade::get_config_value(nullptr, NAME, "ScenePaperWhite", settings.ScenePaperWhite) || settings.ScenePaperWhite <= 0.f) settings.ScenePaperWhite = default_paper_white;
+         if (!reshade::get_config_value(nullptr, NAME, "UIPaperWhite", settings.UIPaperWhite) || settings.UIPaperWhite <= 0.f) settings.UIPaperWhite = default_paper_white;
       };
       return callbacks;
    }
@@ -812,6 +827,34 @@ public:
       if (immediate) CutsceneFocus::PollGpuResults(immediate.get(), game_device_data.cutscene_focus_state);
       CutsceneFocus::OnPresent(CameraTools::free_cam);
       DepthPrecision::OnPresent(native_device, immediate.get(), CameraTools::extended_far_clip);
+      if (!hdr_defaults_synced && game_window)
+      {
+         hdr_defaults_synced = true;
+         const bool from_os = RefreshDefaultPaperWhiteFromOS();
+         if (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR)
+         {
+            bool updated = false;
+            if (!has_saved_peak_white && device_data.default_user_peak_white > srgb_white_level)
+            {
+               cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;
+               updated = true;
+            }
+            if (!has_saved_paper_white)
+            {
+               cb_luma_global_settings.ScenePaperWhite = default_paper_white;
+               updated = true;
+            }
+            if (!has_saved_ui_paper_white)
+            {
+               cb_luma_global_settings.UIPaperWhite = default_paper_white;
+               updated = true;
+            }
+            if (updated) device_data.cb_luma_global_settings_dirty = true;
+            reshade::log::message(reshade::log::level::info, std::format("Blue Reflection HDR: peak {:.0f} nits{}, paper white {:.0f} nits{}",
+               cb_luma_global_settings.ScenePeakWhite, has_saved_peak_white ? " (saved)" : " (auto)",
+               cb_luma_global_settings.ScenePaperWhite, has_saved_paper_white ? " (saved)" : (from_os ? " (Windows SDR slider)" : " (default)")).c_str());
+         }
+      }
       QoLTools::suppress_hotkeys = NativeSettingsUI::IsSettingsOpen();
       QoLTools::OnPresent();
       FastLoad::OnPresent();
@@ -907,6 +950,15 @@ public:
    void LoadConfigs() override
    {
       reshade::api::effect_runtime* runtime = nullptr;
+      float saved_white = 0.f;
+      has_saved_peak_white = reshade::get_config_value(runtime, NAME, "ScenePeakWhite", saved_white) && saved_white > 0.f;
+      has_saved_paper_white = reshade::get_config_value(runtime, NAME, "ScenePaperWhite", saved_white) && saved_white > 0.f;
+      has_saved_ui_paper_white = reshade::get_config_value(runtime, NAME, "UIPaperWhite", saved_white) && saved_white > 0.f;
+      if (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR)
+      {
+         if (!has_saved_paper_white) cb_luma_global_settings.ScenePaperWhite = default_paper_white;
+         if (!has_saved_ui_paper_white) cb_luma_global_settings.UIPaperWhite = default_paper_white;
+      }
       reshade::get_config_value(runtime, NAME, "HDRHighlights", cb_luma_global_settings.GameSettings.HDRHighlights);
       reshade::get_config_value(runtime, NAME, "HDREffects", cb_luma_global_settings.GameSettings.HDREffects);
       for (const Switch& item : switches) reshade::get_config_value(runtime, NAME, item.key, *item.value);
@@ -1222,7 +1274,7 @@ public:
          // 4. Reflections, Water & Post-Processing
          if (ImGui::CollapsingHeader("Reflections, Water & Post-Processing"))
          {
-            draw_switch(&PostUpgrades::upgrade_reflections, true, dxr_refl_on ? "(DXR Reflections active)" : nullptr);
+            draw_switch(&PostUpgrades::upgrade_reflections, !dxr_refl_on, dxr_refl_on ? "(replaced by DXR Reflections)" : nullptr);
             draw_switch(&PostUpgrades::upgrade_water);
             draw_switch(&PostUpgrades::always_animate_water);
             ImGui::Spacing();

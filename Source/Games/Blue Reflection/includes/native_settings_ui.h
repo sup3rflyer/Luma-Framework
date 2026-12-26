@@ -797,8 +797,9 @@ namespace NativeSettingsUI
          c.settings.back().changed = &GlobalSettingsChanged;
          c.settings.back().without_upgrades = true;
          c.settings.back().only_reset_if_available = true;
-         c.settings.push_back(MakeSlider("ScenePaperWhite", "HDR Reference White", "Overall scene brightness in nits. Keep comfortably below peak brightness to preserve HDR dynamic range.", &cb_luma_global_settings.ScenePaperWhite, 203.f, srgb_white_level, 500.f, 1.f, "%.0f", &NeedsHDR));
+         c.settings.push_back(MakeSlider("ScenePaperWhite", "HDR Reference White", "Overall scene brightness in nits. Defaults to your Windows SDR brightness slider without modifying Windows.", &cb_luma_global_settings.ScenePaperWhite, 203.f, srgb_white_level, 500.f, 1.f, "%.0f", &NeedsHDR));
          c.settings.back().get_default = [](const DeviceData&) { return float(default_paper_white); };
+         c.settings.back().to_config = [](const DeviceData&, float value) { return value == default_paper_white ? 0.f : value; };
          c.settings.back().note = [](const DeviceData&) -> const char* { return IsHDR() && cb_luma_global_settings.ScenePaperWhite > cb_luma_global_settings.ScenePeakWhite ? "This is above the peak brightness, the image will look bad." : nullptr; };
          c.settings.back().changed = &GlobalSettingsChanged;
          c.settings.back().without_upgrades = true;
