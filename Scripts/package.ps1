@@ -266,6 +266,10 @@ try {
 
     # Addon at the zip root, under the canonical Luma-<Project>.addon name
     Copy-Item $addonFile.FullName -Destination (Join-Path $tempDir "Luma-$Project.addon") -Force
+    $projectReadme = Join-Path $projectDir "README.md"
+    if (Test-Path -LiteralPath $projectReadme -PathType Leaf) {
+        Copy-Item -LiteralPath $projectReadme -Destination (Join-Path $tempDir "README.md") -Force
+    }
 
     # Zip — next to the addon by default
     if ([string]::IsNullOrEmpty($OutDir)) { $OutDir = $addonFile.DirectoryName }
