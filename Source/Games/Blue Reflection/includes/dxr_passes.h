@@ -283,6 +283,7 @@ namespace DXRPasses
       uint32_t hair_verts = 0;
       uint64_t hair_topo_hash = 0;
       uint64_t frame_index = 0;
+      float water_fog_ext_rate = 0.f;
    };
 
    enum class DeferredJobKind : uint8_t
@@ -497,6 +498,7 @@ namespace DXRPasses
       bool prelight_scheduled = false;
       bool seen_water_gb_this_frame = false;
       bool water_gbuf_copied_this_frame = false;
+      float water_fog_ext_rate = 0.f;
       bool refl_done_this_frame = false;
       bool post_vfx_copied_this_frame = false;
       bool post_vfx_copied_prev_frame = false;
@@ -1911,37 +1913,53 @@ namespace DXRPasses
          dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 48));
          dev.cmd12->Dispatch(gx, gy, 1);
 
-         // Step 1: A-Trous step 1 (curr_hist -> tmp, guided by cur_meta in t8)
+         // Step 1: A-Trous step 1 (curr_hist -> raw, guided by cur_meta in t8)
          c.jitterAndMisc[3] = 1.f;
          std::memcpy(cb_slots[1].mapped, &c, sizeof(c));
          {
             DXR::BarrierBatch bb(dev.cmd12.Get());
             bb.Transition(curr_hist.tex12.Get(), curr_hist.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (cur_meta) bb.Transition(cur_meta->tex12.Get(), cur_meta->state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
          }
          fillSRVs(desc_base + 12, curr_hist.tex12.Get(), curr_hist.tex12.Get(), cur_meta ? cur_meta->tex12.Get() : nullptr, nullptr);
-         makeTexUAV(desc_base + 50, tmp.tex12.Get(), fmt);
+         makeTexUAV(desc_base + 50, raw.tex12.Get(), fmt);
          makeTexUAV(desc_base + 51, nullptr, meta_fmt);
          dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[1].gpu_va);
          dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 12));
          dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 50));
          dev.cmd12->Dispatch(gx, gy, 1);
 
-         // Step 2: A-Trous step 3 (tmp -> raw, tiles 3x3 blocks edge-to-edge over 9x9 half-res = 18x18 4K px, final output lives in raw!)
-         c.jitterAndMisc[3] = 3.f;
+         // Step 2: A-Trous step 2 (raw -> tmp, guided by cur_meta in t8)
+         c.jitterAndMisc[3] = 2.f;
          std::memcpy(cb_slots[2].mapped, &c, sizeof(c));
+         {
+            DXR::BarrierBatch bb(dev.cmd12.Get());
+            bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         }
+         fillSRVs(desc_base + 24, raw.tex12.Get(), raw.tex12.Get(), cur_meta ? cur_meta->tex12.Get() : nullptr, nullptr);
+         makeTexUAV(desc_base + 52, tmp.tex12.Get(), fmt);
+         makeTexUAV(desc_base + 53, nullptr, meta_fmt);
+         dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[2].gpu_va);
+         dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 24));
+         dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 52));
+         dev.cmd12->Dispatch(gx, gy, 1);
+
+         // Step 4: Wide A-Trous step 4 (tmp -> raw, monotonic 15x15 half-res = 30x30 4K px bell, final output lives in raw!)
+         c.jitterAndMisc[3] = 4.f;
+         std::memcpy(cb_slots[3].mapped, &c, sizeof(c));
          {
             DXR::BarrierBatch bb(dev.cmd12.Get());
             bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
          }
-         fillSRVs(desc_base + 24, tmp.tex12.Get(), tmp.tex12.Get(), cur_meta ? cur_meta->tex12.Get() : nullptr, nullptr);
-         makeTexUAV(desc_base + 52, raw.tex12.Get(), fmt);
-         makeTexUAV(desc_base + 53, nullptr, meta_fmt);
-         dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[2].gpu_va);
-         dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 24));
-         dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 52));
+         fillSRVs(desc_base + 36, tmp.tex12.Get(), tmp.tex12.Get(), cur_meta ? cur_meta->tex12.Get() : nullptr, nullptr);
+         makeTexUAV(desc_base + 54, raw.tex12.Get(), fmt);
+         makeTexUAV(desc_base + 55, nullptr, meta_fmt);
+         dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[3].gpu_va);
+         dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 36));
+         dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 54));
          dev.cmd12->Dispatch(gx, gy, 1);
          return;
       }
@@ -2073,21 +2091,21 @@ namespace DXRPasses
       dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 48));
       dev.cmd12->Dispatch(gx, gy, 1);
 
-      // Step 1: Joint A-Trous step 1 (3x3 LDS-cached, curr_hist/curr_hist2 -> tmp/tmp2, guided by curr_meta + curr_dyn)
+      // Step 1: Joint A-Trous step 1 (3x3 LDS-cached, curr_hist/curr_hist2 -> raw/raw2, guided by curr_meta + curr_dyn)
       c.jitterAndMisc[3] = 1.f;
       std::memcpy(cb_slots[1].mapped, &c, sizeof(c));
       {
          DXR::BarrierBatch bb(dev.cmd12.Get());
          bb.Transition(curr_hist.tex12.Get(), curr_hist.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-         bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
          bb.Transition(curr_hist2.tex12.Get(), curr_hist2.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-         bb.Transition(tmp2.tex12.Get(), tmp2.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         bb.Transition(raw2.tex12.Get(), raw2.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
          bb.Transition(curr_meta.tex12.Get(), curr_meta.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
          bb.Transition(curr_dyn.tex12.Get(), curr_dyn.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       }
       fillDualSRVs(desc_base + 12, curr_hist.tex12.Get(), curr_hist.tex12.Get(), curr_hist2.tex12.Get(), curr_hist2.tex12.Get(), curr_meta.tex12.Get(), curr_dyn.tex12.Get(), nullptr);
-      makeTexUAV(desc_base + 52, tmp.tex12.Get(), fmt);
-      makeTexUAV(desc_base + 53, tmp2.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 52, raw.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 53, raw2.tex12.Get(), fmt);
       makeTexUAV(desc_base + 54, nullptr, fmt);
       makeTexUAV(desc_base + 55, nullptr, DXGI_FORMAT_R8G8_UNORM);
       dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[1].gpu_va);
@@ -2095,9 +2113,29 @@ namespace DXRPasses
       dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 52));
       dev.cmd12->Dispatch(gx, gy, 1);
 
-      // Step 3: Wide A-Trous step 3 (tiles Step 1's 3x3 blocks edge-to-edge over 9x9 half-res = 18x18 4K px with zero gaps, tmp/tmp2 -> raw/raw2)
-      c.jitterAndMisc[3] = 3.f;
+      // Step 2: Joint A-Trous step 2 (raw/raw2 -> tmp/tmp2)
+      c.jitterAndMisc[3] = 2.f;
       std::memcpy(cb_slots[2].mapped, &c, sizeof(c));
+      {
+         DXR::BarrierBatch bb(dev.cmd12.Get());
+         bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+         bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         bb.Transition(raw2.tex12.Get(), raw2.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+         bb.Transition(tmp2.tex12.Get(), tmp2.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
+      fillDualSRVs(desc_base + 24, raw.tex12.Get(), raw.tex12.Get(), raw2.tex12.Get(), raw2.tex12.Get(), curr_meta.tex12.Get(), curr_dyn.tex12.Get(), nullptr);
+      makeTexUAV(desc_base + 56, tmp.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 57, tmp2.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 58, nullptr, fmt);
+      makeTexUAV(desc_base + 59, nullptr, DXGI_FORMAT_R8G8_UNORM);
+      dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[2].gpu_va);
+      dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 24));
+      dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 56));
+      dev.cmd12->Dispatch(gx, gy, 1);
+
+      // Step 4: Wide A-Trous step 4 (monotonic 15x15 half-res = 30x30 4K px bell with zero grid ripple, tmp/tmp2 -> raw/raw2)
+      c.jitterAndMisc[3] = 4.f;
+      std::memcpy(cb_slots[3].mapped, &c, sizeof(c));
       {
          DXR::BarrierBatch bb(dev.cmd12.Get());
          bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2105,14 +2143,14 @@ namespace DXRPasses
          bb.Transition(tmp2.tex12.Get(), tmp2.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
          bb.Transition(raw2.tex12.Get(), raw2.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
-      fillDualSRVs(desc_base + 24, tmp.tex12.Get(), tmp.tex12.Get(), tmp2.tex12.Get(), tmp2.tex12.Get(), curr_meta.tex12.Get(), curr_dyn.tex12.Get(), nullptr);
-      makeTexUAV(desc_base + 56, raw.tex12.Get(), fmt);
-      makeTexUAV(desc_base + 57, raw2.tex12.Get(), fmt);
-      makeTexUAV(desc_base + 58, nullptr, fmt);
-      makeTexUAV(desc_base + 59, nullptr, DXGI_FORMAT_R8G8_UNORM);
-      dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[2].gpu_va);
-      dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 24));
-      dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 56));
+      fillDualSRVs(desc_base + 36, tmp.tex12.Get(), tmp.tex12.Get(), tmp2.tex12.Get(), tmp2.tex12.Get(), curr_meta.tex12.Get(), curr_dyn.tex12.Get(), nullptr);
+      makeTexUAV(desc_base + 60, raw.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 61, raw2.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 62, nullptr, fmt);
+      makeTexUAV(desc_base + 63, nullptr, DXGI_FORMAT_R8G8_UNORM);
+      dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[3].gpu_va);
+      dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 36));
+      dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 60));
       dev.cmd12->Dispatch(gx, gy, 1);
 
       // Publish temporally accumulated dyn mask into non-ping-pong raw_dyn so D3D11 Apply & DLAA read the current frame race-free!
@@ -2732,6 +2770,7 @@ namespace DXRPasses
       cb.jitterAndMisc[3] = 2.f;
       cb.prevJitterMisc[0] = state.exec_prev_jx;
       cb.prevJitterMisc[1] = state.exec_prev_jy;
+      cb.prevJitterMisc[2] = job.water_fog_ext_rate;
       std::memcpy(state.cb_ring[fslot][0].mapped, &cb, sizeof(cb));
 
       {
@@ -3424,6 +3463,22 @@ namespace DXRPasses
       PackHalfResInputs(ctx, state, cs_pack_ds.get(), *tex, wsrvs[0].get(), ao_state.depth.stencil.get(), wsrvs[3].get(), wsrvs[2].get(), wsrvs[1].get());
       cstack.Restore(ctx);
       state.water_gbuf_copied_this_frame = true;
+
+      // Capture live atmospheric extinction rate (fog.x * lum(Scat[0])) from ds-cllrr cb0 (c14=fog, c15=Scat[0])
+      // so off-screen water reflection rays attenuate distant horizon terrain cleanly instead of stamping dark un-fogged blobs.
+      com_ptr<ID3D11Buffer> wcb0;
+      ctx->PSGetConstantBuffers(0, 1, &wcb0);
+      if (wcb0)
+      {
+         float wcb[64] = {};
+         if (ConstantWatch::Get(wcb0.get(), sizeof(wcb), wcb))
+         {
+            const float fog_x = wcb[56];
+            const float scat_lum = wcb[60] * 0.2126f + wcb[61] * 0.7152f + wcb[62] * 0.0722f;
+            if (std::isfinite(fog_x) && std::isfinite(scat_lum) && fog_x > 0.f && scat_lum < 0.f)
+               state.water_fog_ext_rate = std::clamp(fog_x * scat_lum, -0.02f, 0.f);
+         }
+      }
    }
 
    // Whether OnReflections() is going to replace the game's trace pass in this frame. For passes that only prepare that
@@ -3543,6 +3598,7 @@ namespace DXRPasses
       job.hair_verts = packed_hair_verts;
       job.hair_topo_hash = state.hair_topo_hash;
       job.frame_index = state.frame_index;
+      job.water_fog_ext_rate = state.water_fog_ext_rate;
 
       bool scheduled = false;
       if (ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
@@ -3891,6 +3947,7 @@ namespace DXRPasses
       state.prelight_scheduled = false;
       state.seen_water_gb_this_frame = false;
       state.water_gbuf_copied_this_frame = false;
+      state.water_fog_ext_rate = 0.f;
       state.refl_done_this_frame = false;
       state.chara_gi_valid = false;
       if (had_scene)

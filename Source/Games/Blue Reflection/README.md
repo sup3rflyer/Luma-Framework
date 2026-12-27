@@ -19,7 +19,7 @@ A free fan-made graphics, HDR, performance, and quality-of-life mod for **BLUE R
 ### Uninstallation
 
 Delete the extracted files from the game folder:
-- `dxgi.dll`, `Luma-Blue Reflection.addon`, `README.md`
+- `dxgi.dll`, `Luma-Blue Reflection.addon`, `Luma-BlueReflection-CutsceneDoF.txt`, `README.md`
 - Folders: `Luma\`, `DXR\`, `ControllerPrompts\`, `Licenses\`
 - Upscaler DLLs: `nvngx_dlss.dll`, `nvngx_dlssg.dll`, `amd_fidelityfx_*.dll`, `libxess*.dll`, `libxell.dll`
 - *(Optional)* `ReShade.ini` and `ReShade.log`
@@ -31,7 +31,7 @@ Delete the extracted files from the game folder:
 ### Display, HDR & Precision
 - **Native scRGB HDR:** Extends the game's original analytic tone curve directly from linear scene lighting (no fake inverse tonemapping on 3D scenes), preserving Mel Kishida's pastel palette while adding bright sunlit highlights, glowing effects, and optional **Video HDR** for pre-rendered movies.
 - **16-Bit Precision Pipeline:** Upgrades `R11G11B10F` and 8-bit post-processing targets to `RGBA16F` and rebuilds character shading ramps at 16-bit precision to eliminate banding.
-- **Display & Pacing:** Clean Borderless Fullscreen / Windowed switching, no auto-minimize on Alt+Tab, Low-Latency VSync and VRR / Unlocked pacing modes with FPS limiter, and hair/cloth simulation speed fix below 60 FPS.
+- **Display & Pacing:** Clean Borderless Fullscreen / Windowed switching, no auto-minimize on Alt+Tab, Low-Latency VSync and VRR / Unlocked pacing modes with FPS limiter, and hair, cloth and swing physics that run at the right speed at any frame rate.
 
 ### Super Resolution & Frame Generation
 - **Native DLAA & Upscaling:** Supports **NVIDIA DLSS** (Transformer Preset K), **AMD FSR 3**, **AMD FSR 4**, and **Intel XeSS** with full motion vectors (characters, hair, cloth, and outlines).
@@ -40,7 +40,7 @@ Delete the extracted files from the game folder:
 ### Visual Upgrades & Hardware Ray Tracing
 - **Hardware Ray Tracing (DXR 1.1):** **Ray Traced Reflections** and **Ray Traced GI & AO** are enabled by default on DXR 1.1 GPUs (and fall back automatically on non-RT hardware). Toggle either option or adjust Upscale Mode in the **LUMA** Settings tab.
 - **Shadows & Lighting:** World-locked high-resolution shadows with distance blur and close-up cascade, improved ambient occlusion with pastel bounce light and contact shadows, volumetric fog & sunbeams, dynamic VFX & world lights, and smoother light shafts.
-- **Characters, Water & Post-Processing:** Smooth skin subsurface scattering and soft skin/toon shadow edges, tapered & steady cel outlines with fog blending, upgraded animated water and screen-space reflections, smoother clouds and bloom, full-resolution optical Depth of Field (plus cutscene DoF for ungraded shots), 16x anisotropic filtering, full-res freeze frames, extended view distance, crisp 4K vector fonts, and 4K UI layout polish.
+- **Characters, Water & Post-Processing:** Smooth skin subsurface scattering and soft skin/toon shadow edges, tapered & steady cel outlines with fog blending, upgraded animated water and screen-space reflections, smoother clouds and bloom, full-resolution optical Depth of Field (plus hand-tuned focus for over 1,100 cutscene shots, and automatic focus for the rest), 16x anisotropic filtering, full-res freeze frames, extended view distance, crisp 4K vector fonts, and 4K UI layout polish.
 
 ### Quality of Life, Controls & Camera
 - **Native `LUMA` Settings Tab:** Integrated directly into the game's own Settings menu.
@@ -75,7 +75,7 @@ Delete the extracted files from the game folder:
 - **First run with FSR 4:** The graphics driver compiles FSR 4 shaders on first activation, which can pause the game for ~30 seconds once; subsequent launches load from cache.
 - **Frame Generation unavailable:** Requires **Super Resolution** enabled and a display running at **100 Hz or higher**. NVIDIA DLSS-G requires an RTX 40/50 GPU with Windows *Hardware-Accelerated GPU Scheduling (HAGS)* enabled.
 - **Ray Tracing performance:** DXR Reflections and DXR GI are enabled by default on DXR 1.1 GPUs and have a high GPU cost at native 4K. On mid-range GPUs, switch **Upscale Mode** to **Quality** / **Balanced** or toggle either RT option off in **Settings → LUMA → Graphics**.
-- **Using a TexturePack / TranslationPack:** Fully compatible — this mod uses zero `.PAK` edits and includes 4K layout/UI support designed to pair seamlessly with high-resolution texture packs.
+- **Using `.PAK` mods (such as the companion SoundPack):** Fully compatible — this mod uses zero `.PAK` edits.
 - **Safe-mode / disabling graphics upgrades:** Create an empty file named `luma-upgrades.off` next to `Luma-Blue Reflection.addon` to disable buffer/shader upgrades while keeping window, controller, and QoL fixes active.
 
 ---

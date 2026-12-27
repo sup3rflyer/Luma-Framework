@@ -73,13 +73,13 @@ float VolIGN(float2 p)
 }
 
 // =============================================================================
-// PASS 1: Half-res 13-tap +-2 isotropic diamond depth-aware bilateral blur of volumetric buffer
+// PASS 1: Half-res separable 7-tap (H then V -> 7x7) depth-aware bilateral blur of volumetric buffer
 // =============================================================================
 #if VOL_PASS == 1
 
 cbuffer VolBlurCB : register(b0)
 {
-  float4 blurInfo; // xy = halfSize, zw = 1 / halfSize
+  float4 blurInfo; // xy = halfSize, zw = axis direction (1,0) for H pass or (0,1) for V pass
 };
 
 Texture2D<float4> sVolRaw : register(t0);
@@ -88,6 +88,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 {
   const int2 center = int2(pos.xy);
   const int2 maxP = int2(blurInfo.xy) - 1;
+  const int2 axis = int2(round(blurInfo.zw));
   const float4 c = sVolRaw.Load(int3(clamp(center, int2(0, 0), maxP), 0));
   const float z0 = c.z;
   const bool sky0 = (z0 > 40000.0);
@@ -96,22 +97,19 @@ float4 main(float4 pos : SV_Position) : SV_Target0
   float2 sum = c.xy;
   float wSum = 1.0;
 
-  [unroll] for (int dy = -1; dy <= 1; dy++)
+  [unroll] for (int k = -3; k <= 3; k++)
   {
-    [unroll] for (int dx = -1; dx <= 1; dx++)
-    {
-      if (dx == 0 && dy == 0) continue;
-      const int2 sp = clamp(center + int2(dx, dy), int2(0, 0), maxP);
-      const float4 s = sVolRaw.Load(int3(sp, 0));
-      const bool skyS = (s.z > 40000.0);
-      if (skyS != sky0) continue;
-      const float d2 = float(dx * dx + dy * dy);
-      const float wSpatial = exp2(d2 * (-0.32 * 1.44269504));
-      const float wDepth = sky0 ? 1.0 : exp2(abs(s.z - z0) * invZSigmaLog2);
-      const float w = wSpatial * wDepth;
-      sum += s.xy * w;
-      wSum += w;
-    }
+    if (k == 0) continue;
+    const int2 sp = clamp(center + axis * k, int2(0, 0), maxP);
+    const float4 s = sVolRaw.Load(int3(sp, 0));
+    const bool skyS = (s.z > 40000.0);
+    if (skyS != sky0) continue;
+    const float d2 = float(k * k);
+    const float wSpatial = exp2(d2 * (-0.16 * 1.44269504)); // sigma ~ 1.77 px at half-res (silky 7x7 support)
+    const float wDepth = sky0 ? 1.0 : exp2(abs(s.z - z0) * invZSigmaLog2);
+    const float w = wSpatial * wDepth;
+    sum += s.xy * w;
+    wSum += w;
   }
 
   return float4(sum / max(wSum, 1e-5), z0, 1.0);
@@ -244,9 +242,10 @@ float4 main(float4 pos : SV_Position, float4 tc0 : TEXCOORD0) : SV_Target0
   GetSmoothRampBounds(fog.x, fog.y, startDist, t0, t1);
   const bool hasSmoothRamp = (t1 > t0 + 1e-3);
 
-  // March up to 48 m (covers entire school corridors, classrooms, courtyards, and near rooftop structures)
+  // March up to 48 m on a FIXED camera-space slice grid (independent of per-pixel viewDist!) with early exit at marchEnd:
+  // eliminates depth-coupled banding/striations when wall depth varies smoothly behind window light shafts.
   static const float kMaxMarchDist = 4800.0;
-  static const int kSteps = 14;
+  static const int kSteps = 32;
   const float marchEnd = min(viewDist, kMaxMarchDist);
 
   if (marchEnd < 20.0)
@@ -270,7 +269,8 @@ float4 main(float4 pos : SV_Position, float4 tc0 : TEXCOORD0) : SV_Target0
   [loop] for (int i = 0; i < kSteps; i++)
   {
     const float f1 = float(i + 1) * invSteps;
-    const float nextD = marchEnd * (0.35 * f1 + 0.65 * f1 * f1);
+    const float sliceEnd = kMaxMarchDist * (0.28 * f1 + 0.72 * f1 * f1);
+    const float nextD = min(sliceEnd, marchEnd);
     const float dt = nextD - prevD;
     const float d = prevD + dt * jitter;
     prevD = nextD;
@@ -285,13 +285,15 @@ float4 main(float4 pos : SV_Position, float4 tc0 : TEXCOORD0) : SV_Target0
     const float wBeam = beamNear * beamTrans * dt * rayLenPerZ;
 
     // Steps close to the camera count for neither of the two
-    [branch] if (wFog <= 0.0 && wBeam <= 0.0) continue;
-
-    const float lit = SampleShadowVisibility(rays, d);
-    litFogSum += lit * wFog;
-    totFogSum += wFog;
-    beamLitSum += lit * wBeam;
-    beamTotSum += wBeam;
+    [branch] if (wFog > 0.0 || wBeam > 0.0)
+    {
+      const float lit = SampleShadowVisibility(rays, d);
+      litFogSum += lit * wFog;
+      totFogSum += wFog;
+      beamLitSum += lit * wBeam;
+      beamTotSum += wBeam;
+    }
+    if (nextD >= marchEnd - 1e-3) break;
   }
 
   // Analytically fold remaining path beyond kMaxMarchDist (open distant sky/mountains -> sunlit)

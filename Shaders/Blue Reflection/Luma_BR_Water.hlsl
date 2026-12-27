@@ -93,8 +93,8 @@ WaterGBufferOut main(
 	const float uvRate = length(fwidth(uv));
 	const float detailFade = 1.0 - smoothstep(0.012, 0.075, uvRate);
 
-	// Crisp, fluid wave slope so ripples read cleanly while DXR reflections of ruins, moons & sky stay sharp
-	const float2 combinedXZ = (nBase * 0.62 + nSwell * (0.24 * detailFade) + nFlow * (0.14 * detailFade) + analyticGrad * (0.50 + 0.50 * detailFade)) * 0.72;
+	// Crisp, fluid wave slope so ripples read cleanly while DXR reflections of pools, resorts, ruins & sky stay smooth
+	const float2 combinedXZ = (nBase * 0.62 + nSwell * (0.24 * detailFade) + nFlow * (0.14 * detailFade) + analyticGrad * (0.50 + 0.50 * detailFade)) * 0.56;
 	const float3 worldNormal = normalize(float3(worldNormIn.x + combinedXZ.x, worldNormIn.y, worldNormIn.z + combinedXZ.y));
 
 	// Transform to view space matching exact game mWV[3] dot products (note component order: x=mWV[0], y=mWV[1], z=mWV[2])
@@ -105,11 +105,11 @@ WaterGBufferOut main(
 
 	// Vanilla Common water authors vReflectance.w ~ 0.484 (soft satin sheen). Weight 0.86 lifts it to ~0.902 (230/255),
 	// crossing DXR RTReflections' isWater threshold (>= 0.85) AND Denoise's crisp-mirror threshold (reflRough < 0.08).
-	// Physical-range F0 floor (~0.036 vs old 0.110) keeps steep downward views clear sapphire while grazing angles ramp to 0.90 via Fresnel.
+	// Physical dielectric water F0 (0.020) keeps steep downward views of pool tiles & tropical reefs crystal clear while grazing angles reflect strongly.
 	const float refinedGloss = saturate(lerp(vReflectance.w, 0.97, 0.86));
 	const uint glossByte = uint(refinedGloss * 255.0);
 	const float packedGloss = float(glossByte << 8) * (1.0 / 65536.0);
-	const float3 waterF0 = max(vReflectance.rgb, float3(0.030, 0.036, 0.044));
+	const float3 waterF0 = max(vReflectance.rgb, float3(0.020, 0.022, 0.025));
 
 	WaterGBufferOut o;
 	o.o0 = float4(vAlbedoColor.rgb, 1.0);
@@ -377,13 +377,14 @@ float4 main(
 		waterBody = lerp(waterBody, shallowTint, trans);
 	}
 
-	// Energy-conserving Fresnel transmission: grazing water reflects the world (added in mrlr) rather than staying
-	// 100% opaque bright blue, allowing distant buildings, arches, and sky reflections to read cleanly across the lake.
+	// Physical Schlick 5th-power Fresnel transmission: keeps steep views of pool tiles & tropical water crystal-clear
+	// and preserves Gust's rich sapphire/aqua color while letting grazing reflections read cleanly across lakes & pools.
 	const float wOm = 1.0 - ndotv;
 	const float wOm2 = wOm * wOm;
+	const float wOm5 = wOm2 * wOm2 * wOm;
 	const float3 wFMax = max(gloss.xxx, f0);
-	const float3 waterF = saturate(lerp(max(f0, float3(0.055, 0.06, 0.065)), wFMax, wOm2 * wOm));
-	waterBody *= (1.0 - waterF * (0.95 * shoreEdgeBlend));
+	const float3 waterF = saturate(lerp(max(f0, float3(0.020, 0.022, 0.025)), wFMax, wOm5));
+	waterBody *= (1.0 - waterF * (0.48 * shoreEdgeBlend));
 
 	// Feather water specular & body seamlessly into the wet bank at the exact waterline (0..4 world units)
 	float3 outRgb = waterBody + specAccum * (0.25 + 0.75 * shoreEdgeBlend);

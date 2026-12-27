@@ -51,7 +51,7 @@ cbuffer DXRConstants : register(b0)
    float4 jitterAndMisc;  // xy = full-res DLAA jitter px, z = hasHistory (0/1), w = spp (1..4)
    row_major float4x4 mPrevP2W;
    row_major float4x4 mPrevV2W;
-   float4 prevJitterMisc; // xy = previous frame full-res DLAA jitter px, z = RT Shadows only: t3..t5 are bound (0/1), w = misc
+   float4 prevJitterMisc; // xy = previous frame full-res DLAA jitter px, z = pass-specific (RT Shadows: cutouts_bound; RTGI: prevRamp; RTRefl: waterFogExtRate), w = misc
 };
 
 SamplerState sPoint      : register(s0);

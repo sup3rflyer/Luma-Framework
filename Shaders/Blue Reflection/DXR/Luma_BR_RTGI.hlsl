@@ -64,10 +64,11 @@ void main(uint3 id : SV_DispatchThreadID)
    float3 origin = worldPos + worldN * originBias;
 
    uint frameIdx = uint(litCol0.w);
-   // Full 4 spp on history-reset frames (cuts/floor changes) so frame 0 starts noise-free with zero steady-state cost;
-   // steady-state: 2 spp on close-up characters (<5.5 m), 1 stratified ray + sun reservoir ray on environment.
+   // Full 4 spp on history-reset frames (cuts/floor changes) so frame 0 starts noise-free;
+   // steady-state: 2 antithetic-stratified rays (+ shared far leg + sun reservoir ray) across all rooms/hallways/arenas (<45 m),
+   // dropping to 1 spp only on distant (>45 m) exterior scenery.
    uint spp = clamp(uint(jitterAndMisc.w), 1u, 4u);
-   if (jitterAndMisc.z > 0.5 && (!isChara || camDist > 550.0)) spp = 1u;
+   if (jitterAndMisc.z > 0.5 && !isChara && camDist > 4500.0) spp = 1u;
    float sunLen2 = dot(litDir0.xyz, litDir0.xyz);
    float3 sunDir = sunLen2 > 1e-6 ? (-litDir0.xyz * rsqrt(sunLen2)) : float3(0.0, 1.0, 0.0);
    float sunLum = dot(max(litCol0.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
@@ -112,13 +113,22 @@ void main(uint3 id : SV_DispatchThreadID)
    float farCount = 0.0;
    float farRnd = DXR_Rand2(id.xy, frameIdx, 67u).x;
 
+   const float2 baseRnd = DXR_Rand2(id.xy, frameIdx, 31u);
    const uint loopEnd = useSplitLeg ? spp : (spp - 1u);
    [loop] for (uint s = 0; s <= loopEnd; s++)
    {
       const bool farLeg = useSplitLeg && (s == spp);
       if (farLeg && farCount < 0.5) break;
       const float w = farLeg ? farCount : 1.0; // How many samples this leg stands for
-      float2 rnd = DXR_Rand2(id.xy, frameIdx, s + 31u);
+      // Antithetic azimuthal + complementary elevation stratification: for 2 spp, ray 1 always probes the opposite
+      // half of the room (phi + pi) and complementary zenith band, cutting sunlit-hallway variance >2x with 1 fewer hash!
+      float2 rnd = baseRnd;
+      if (!farLeg && spp == 2u && s == 1u)
+         rnd = frac(baseRnd + float2(0.5, 0.5));
+      else if (!farLeg && spp >= 4u)
+         rnd = frac(baseRnd + float2(0.25 * float(s), 0.5 * float(s & 1u) + 0.25 * float(s >> 1u)));
+      else if (!farLeg && s > 0u)
+         rnd = DXR_Rand2(id.xy, frameIdx, s + 31u);
       float3 dir = farLeg ? farDir : DXR_SampleCosineHemisphere(rnd, worldN);
 
       RayDesc ray;

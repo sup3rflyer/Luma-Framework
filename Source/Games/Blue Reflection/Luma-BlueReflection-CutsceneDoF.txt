@@ -2,7 +2,7 @@
 # Syntax: event * shot[:line|line+|l0-l1] focus aperture [racks=N] [rack_ms=M]
 # Policy: Exact 0px focus on framed subjects, motivated racks only, no OTS back-of-head racks,
 #         deep split-focus for balanced 2/3-shots, shallow painterly bokeh on solo close-ups.
-# Total rules: 1004 across 391 events (18 sweep waves + pilot)
+# Total rules: 1104 across 447 events (23 sweep waves + pilot)
 
 # --- ce01_020 (Auto) ---
 ce01_020 * 2 char:0 0.65                       # enhance_bokeh: Tight solo close-up of Hinako (c0@143cm); invisible outside character c31@1059cm crushed auto-aperture to f=0.15, leaving the shoe
@@ -780,6 +780,23 @@ em05_080 * 4 129 0.62                          # fix_oof: Static close-up where 
 # --- fe01_230 (Auto) ---
 fe01_230 * 2 char:497 0.45 racks=0             # fix_oof: center_char locked focus onto Yuzu's foreground back-of-head/back (c507, 298cm, 0.0px) while Lime (c512) also has her back turned,
 
+# --- fe01_240 (Auto) ---
+fe01_240 * 7 char:704 0.45 racks=0             # fix_oof: OTS over Hinako's center foreground back-of-head (c700@320cm) onto facing Lime (c704@460cm, 1.4px) and Yuzu (c702@471cm, 1.5px); auto center_char locked on Hinako's back at f=0.28.
+
+# --- fe01_250 (Auto) ---
+fe01_250 * 0 char:763 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c759@392cm) onto facing Yuzu (c761@586cm, 1.4px) and Lime (c763@598cm, 1.5px); auto center_char locked on Hinako's back.
+fe01_250 * 8 char:760 0.45 racks=0             # fix_oof: OTS over Yuzu (c762@260cm) and Lime (c764@286cm) foreground backs-of-head onto facing Hinako (c760@369cm, 1.5px); auto locked on Yuzu's back.
+
+# --- fe01_260 (Auto) ---
+fe01_260 * 2 471 0.45                          # fix_oof: Sitting OTS past Yuzu (c732@288cm) and Lime (c734@281cm) foreground backs-of-head onto centered facing Hinako (c730@471cm); gpu_fallback locked at 290cm on foreground backs.
+
+# --- fe01_270 (Auto) ---
+fe01_270 * 5 365 0.42                          # enhance_bokeh: OTS over Hinako's foreground back-of-head (c789@192cm) onto facing Yuzu (c791@383cm) and Lime (c793@349cm); ProtectOthers + invisible distant wet models crushed aperture to f=0.16.
+fe01_270 * 7 char:790 0.45 racks=0             # fix_oof: OTS past Lime (c794@326cm) and Yuzu (c792@346cm) headless foreground backs onto facing Hinako (c790@495cm, 1.7px, oof_speaker); auto locked on Lime's back.
+
+# --- fe01_290 (Auto) ---
+fe01_290 * 1 char:665 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c659@259cm) onto facing Yuzu (c663@396cm, 1.3px) and Lime (c665@425cm, 1.5px); auto look_char locked onto Hinako's back and crushed aperture to f=0.24.
+
 # --- fe02_010 (Auto) ---
 fe02_010 * 0 char:16 0.45 racks=0              # fix_oof: Auto center_char locked onto c0's back-of-head OTS foreground (248cm, 0.0px) leaving facing subject c16 soft (313cm, 1.1px). Lock 
 fe02_010 * 1 char:0 0.45 racks=0               # fix_oof: Auto center_char locked onto c16's foreground OTS back-of-head (113cm, 0.0px) and crushed aperture to f=0.23, leaving facing subje
@@ -863,9 +880,25 @@ fe03_100 * 1 char:0 0.45 racks=0               # fix_oof: Classroom reverse-OTS 
 fe03_110 * 0 char:21 0.45 racks=0              # fix_oof: Classroom OTS shot where center_char locked onto foreground back-of-head Hinako (c0@257cm, 0.0px), leaving facing subject Sarasa (
 fe03_110 * 1 char:0 0.45 racks=0               # fix_oof: Classroom reverse-OTS shot (fov=30.0) where center_char locked onto foreground back-of-head Sarasa (c21@128cm, 0.0px), leaving the
 
+# --- fe03_220 (Auto, static 3D) ---
+fe03_220 * 1 char:669 0.45 racks=0             # fix_oof: Static-3D OTS back-of-head lock (models absent from game): foreground c675@323cm (bk=+0.95) stole focus from facing c669@502cm (bk=-0.97, 1.5px) at f=0.34.
+
 # --- fe03_230 (Auto) ---
 fe03_230 * 1 char:8 0.45 racks=0               # fix_oof: OTS 2-shot where auto-DoF locked onto foreground back-turned Sarasa (c24@216cm, head cropped out of frame) and crushed aperture to
 fe03_230 * 3 char:497 0.50 racks=0             # fix_oof: OTS 2-shot (fading in from black) where auto-DoF focused on foreground back-turned Sarasa stretching away from camera (c517@280cm)
+
+# --- fe03_240 (Auto) ---
+fe03_240 * 4 char:705 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c699@158cm) onto facing Sarasa (c705@294cm, 1.5px); auto center_char locked on Hinako's back and crushed aperture to f=0.17.
+fe03_240 * 7 char:700 0.45 racks=0             # fix_oof: OTS over Sarasa's foreground back-of-head (c706@244cm) onto facing Hinako (c700@380cm, 1.5px); auto center_char locked on Sarasa's back at f=0.30.
+
+# --- fe03_250 (Auto) ---
+fe03_250 * 0 char:765 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c759@211cm) onto facing Sarasa (c765@439cm, 1.7px, oof_speaker); auto locked on Hinako's back and crushed aperture to f=0.15.
+
+# --- fe03_270 (Auto) ---
+fe03_270 * 1 char:795 0.58                     # enhance_bokeh: Solo portrait of Sarasa (c795@212cm); invisible distant wet models (c790@1774cm, c796@1816cm) crushed start aperture down to f=0.15 (oof_char).
+fe03_270 * 2 char:795 0.45                     # enhance_bokeh: Solo medium shot of Sarasa (c795@447cm); invisible distant wet models (c790@1970cm, c796@2033cm) crushed aperture to f=0.20.
+fe03_270 * 4 char:789 0.45 racks=0             # fix_oof: OTS past Sarasa's headless foreground back (c795@189cm) onto facing Hinako (c789@353cm, 1.5px); auto locked on Sarasa's back and crushed aperture to f=0.15.
+fe03_270 * 8 char:796 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c790@233cm) onto facing Sarasa (c796@419cm, 1.5px); auto locked on Hinako's back and crushed aperture to f=0.20.
 
 # --- fe04_010 (Auto) ---
 fe04_010 * 1 char:0 0.40 racks=0               # fix_oof: center_char locked onto foreground OTS back-of-head c26 (125cm, 0.0px) and crushed aperture to f=0.24, leaving the facing subject 
@@ -934,6 +967,21 @@ fe04_140 * 3 char:26 0.45 racks=0              # enhance_bokeh: Reverse OTS inti
 # --- fe04_150 (Auto) ---
 fe04_150 * 1 char:0 0.45 racks=0               # fix_oof: OTS back-of-head misfocus: center_char locked onto Yuri's foreground back-of-head (c26@125cm) and crushed aperture to 0.24, leavin
 
+# --- fe04_220 (Auto, static 3D) ---
+fe04_220 * 3 deep auto                         # fix_oof: Static-3D facing conversational 2-shot (models absent): c669@256cm vs c678@351cm (both bk<-0.75) with secondary face at 1.5px; deep split-focus balances both.
+fe04_220 * 4 deep auto                         # fix_oof: Static-3D facing conversational 2-shot (models absent): c669@171cm vs c678@281cm (both bk<-0.75) with secondary face at 1.5px; deep split-focus balances both.
+
+# --- fe04_250 (Auto) ---
+fe04_250 * 0 deep auto                         # fix_oof: Facing conversational 2-shot of Yuri (c767@207cm, 1.5px) and Hinako (c759@310cm, 0.0px) across 3 speaker switches; deep split-focus balances both faces.
+fe04_250 * 1 char:760 0.45 racks=0             # enhance_bokeh: OTS past Yuri's headless foreground torso/shorts (c768@182cm) onto facing Hinako (c760@292cm); ProtectOthers crushed aperture to f=0.21 for Yuri's shorts.
+
+# --- fe04_260 (Auto) ---
+fe04_260 * 2 char:738 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c730@181cm) onto facing Yuri (c738@236cm, 1.5px); auto speaker locked on Hinako's back.
+
+# --- fe04_270 (Auto) ---
+fe04_270 * 6 deep auto                         # fix_oof: Facing conversational 2-shot of Yuri (c797@255cm, 0.0px) and Hinako (c789@360cm, 1.5px soft); deep split-focus balances both faces.
+fe04_270 * 8 char:789 0.45 racks=0             # fix_oof: OTS past Yuri's headless foreground back (c797@260cm) onto facing Hinako (c789@366cm, 1.5px); auto look_char locked on Yuri's back.
+
 # --- fe05_010 (Auto) ---
 fe05_010 * 0 char:31 0.45 racks=0              # fix_oof: Classic OTS framing where center_char locked onto Hinako's foreground back-of-head (c0@197cm, 0.0px) while leaving the sole facing
 
@@ -970,11 +1018,27 @@ fe05_110 * 1 char:0 0.45 racks=0               # fix_oof: Over-the-shoulder fram
 fe05_110 * 3 char:0 0.40 racks=0               # fix_oof: OTS back-of-head focus bug: speaker locked onto Sanae's huge foreground OTS back-of-head (c31@114cm, 0.0px) and crushed aperture t
 fe05_110 * 4 char:31 0.40 racks=0              # fix_oof: OTS back-of-head focus bug with crushed aperture (f=0.18): center_char locked onto Hinako's foreground back-of-head (c0@150cm, 0.0
 
+# --- fe05_220 (Auto, static 3D) ---
+fe05_220 * 1 deep auto                         # fix_oof: Static-3D facing conversational 2-shot (models absent): c679@263cm vs c669@360cm (both bk<-0.75) with secondary face at 1.5px; deep split-focus balances both.
+fe05_220 * 2 deep auto                         # fix_oof: Static-3D facing conversational 2-shot (models absent): c670@201cm vs c680@300cm (both bk<-0.75) with secondary face at 1.5px; deep split-focus balances both.
+fe05_220 * 3 char:680 0.45 racks=0             # fix_oof: Static-3D OTS back-of-head lock (models absent): foreground c670@223cm (bk=+0.83) stole focus from facing c680@677cm (bk=-0.99, 1.5px) at f=0.15.
+fe05_220 * 4 char:670 0.45 racks=0             # fix_oof: Static-3D OTS back-of-head lock (models absent): foreground c680@280cm (bk=+0.98) stole focus from facing c670@732cm (bk=-0.96, 1.5px) at f=0.20.
+
 # --- fe05_230 (Auto) ---
 fe05_230 * 1 char:34 auto                      # fix_rack: Textbook motivated mid-shot rack: at shot start / L0 foreground Sanae (c34@263cm) faces camera and speaks, then by L1 Sanae turns 
 fe05_230 * 1:1+ char:8 auto rack_ms=320        # fix_rack: Textbook motivated mid-shot rack: at shot start / L0 foreground Sanae (c34@263cm) faces camera and speaks, then by L1 Sanae turns 
 fe05_230 * 2 char:34 0.45 racks=0              # enhance_bokeh: Intimate OTS close-up of c34 (269cm) over Hinako's foreground back-of-head (c8@167cm). Focus correctly stays on c34 with zero rack
 fe05_230 * 3 char:8 auto racks=0               # fix_oof: Wide over-the-back 2-shot where c34 (619cm) has her back completely turned to camera and Hinako (c8@973cm) is the sole facing subj
+
+# --- fe05_240 (Auto) ---
+fe05_240 * 2 char:699 0.45 racks=0             # fix_oof: OTS over Sanae's foreground back-of-head (c709@263cm) onto facing Hinako (c699@360cm, 1.5px); auto speaker locked onto Sanae's back.
+
+# --- fe05_250 (Auto) ---
+fe05_250 * 5 char:760 0.45 racks=0             # fix_oof: OTS over Sanae's foreground back-of-head (c770@148cm) onto facing Hinako (c760@235cm, 1.5px); auto center_char locked on Sanae's back and crushed aperture to f=0.18.
+fe05_250 * 6 char:770 0.45 racks=0             # enhance_bokeh: OTS over Hinako's foreground back-of-head (c760@151cm) onto facing Sanae (c770@246cm); ProtectOthers crushed aperture to f=0.17 for Hinako's back.
+
+# --- fe05_270 (Auto) ---
+fe05_270 * 3 deep auto                         # fix_oof: Camera pans up onto facing 2-shot of Sanae (c799@253cm, 1.5px soft) and Hinako (c789@338cm, 0.0px); deep split-focus balances both faces.
 
 # --- fe06_010 (Auto) ---
 fe06_010 * 1 char:36 auto racks=0              # fix_oof: Classic OTS shot where Hinako (c0@267cm) is purely foreground back-of-head and Kei (c36@339cm) is the sole facing subject speaking
@@ -1008,8 +1072,28 @@ fe06_090 * 2 char:0 0.45 racks=0               # fix_oof: Reverse OTS shot erron
 fe06_100 * 1 char:7 0.45 racks=0               # fix_oof: Gym OTS shot erroneously locked onto Rika's cropped foreground back/hair (c43@292cm, 0.0px) with flattened f=0.30, leaving the sol
 fe06_100 * 11 char:7 0.45 racks=0              # fix_oof: Focus stayed glued on Kei (c38) as she walked forward into a cropped headless foreground back-of-torso (328-370cm, x=-0.88..-0.61)
 
+# --- fe06_220 (Auto, static 3D) ---
+fe06_220 * 1 deep auto                         # fix_oof: Static-3D facing conversational 2-shot (models absent): c681@121cm vs c669@227cm (both bk<-0.75) with secondary face at 2.0px; deep split-focus balances both.
+fe06_220 * 3 char:682 0.45 racks=0             # fix_oof: Static-3D OTS back-of-head lock (models absent): foreground c670@282cm (bk=+0.81) stole focus from facing c682@390cm (bk=-0.99, 1.4px) at f=0.42.
+
 # --- fe06_230 (Auto) ---
 fe06_230 * 0 char:39 0.50 racks=0              # fix_oof: Focus locked onto Hinako's foreground OTS back-of-head (c8@254cm, 0.0px) while the only facing subject Kei (c39@359cm) is visibly 
+
+# --- fe06_240 (Auto) ---
+fe06_240 * 4 268 0.45                          # enhance_bokeh: Co-planar close 2-shot of Hinako (c700@251cm) and Kei (c712@287cm); invisible dry model c699@536cm crushed auto-aperture to f=0.27. Harmonic midpoint 268cm at f=0.45 keeps both sharp with lush palm bokeh.
+
+# --- fe06_250 (Auto) ---
+fe06_250 * 0 deep auto                         # fix_oof: Facing conversational 2-shot of Kei (c771@274cm, 0.0px) and Hinako (c759@389cm, 1.5px) across 3 speaker switches; deep split-focus balances both faces.
+fe06_250 * 2 char:772 0.45 racks=0             # fix_oof: OTS past Hinako's headless foreground back/shorts (c760@206cm) onto facing Kei (c772@530cm, 1.5px, oof_speaker); auto locked on Hinako's shorts and crushed aperture to f=0.15.
+
+# --- fe06_260 (Auto) ---
+fe06_260 * 0 char:742 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c730@313cm) onto facing Kei (c742@416cm, 1.2px); auto look_char locked on Hinako's back.
+fe06_260 * 1 char:730 0.45 racks=0             # fix_oof: OTS over Kei's foreground back-of-head (c742@257cm) onto facing Hinako (c730@360cm, 1.5px); auto look_char locked on Kei's back.
+
+# --- fe06_270 (Auto) ---
+fe06_270 * 3 deep auto                         # fix_oof: Camera pans up onto facing 2-shot of Kei (c801@276cm, 0.0px) and Hinako (c789@380cm, 1.5px soft); deep split-focus balances both faces.
+fe06_270 * 4 char:801 0.45 racks=0             # enhance_bokeh: OTS past Hinako's headless foreground back (c789@225cm) onto facing Kei (c801@338cm); ProtectOthers crushed aperture to f=0.26 for Hinako's back.
+fe06_270 * 5 deep auto                         # fix_oof: Facing conversational 2-shot of Hinako (c790@256cm, 0.0px) and Kei (c802@351cm, 1.5px soft) across 2 speaker switches; deep split-focus balances both faces.
 
 # --- fe07_010 (Auto) ---
 fe07_010 * 2 char:539 0.50 racks=0             # fix_oof: Inverted close OTS focus: center_char locked on Hinako's foreground back of head (c0@231cm, 0.0px) while the sole facing subject a
@@ -1070,9 +1154,24 @@ fe07_130 * 2 303 0.45 racks=0                  # fix_rack: Textbook OTS rack bug
 fe07_130 * 5 char:0 0.50 racks=0               # enhance_bokeh: Classic OTS close-up of facing Hinako (c0@324cm, 0.0px) over Rika's foreground back-of-head (c539@210cm). Auto-aperture got crushe
 fe07_130 * 6 deep auto                         # fix_oof: Tight facing 2-shot of Rika (c539@222cm) and Marin (c247@287cm). Auto focus picked the further secondary listener Marin (foc=247, 
 
+# --- fe07_220 (Auto, static 3D) ---
+fe07_220 * 0 char:683 0.45 racks=0             # fix_oof: Static-3D OTS back-of-head lock (models absent): foreground c669@227cm (bk=+0.97) stole focus from facing c683@375cm (bk=-0.97, 1.5px) at f=0.22.
+fe07_220 * 5 char:684 0.45 racks=0             # enhance_bokeh: Static-3D OTS aperture crush (models absent): foreground back-of-head c670@192cm (bk=+0.93) crushed ProtectOthers aperture to f=0.21 on facing c684@302cm.
+fe07_220 * 6 char:670 0.45 racks=0             # fix_oof: Static-3D OTS back-of-head lock (models absent): foreground c684@246cm (bk=+0.95) stole focus from facing c670@350cm (bk=-0.89, 1.5px) at f=0.32.
+
 # --- fe07_230 (Auto) ---
 fe07_230 * 1 char:44 auto                      # fix_rack: Genuine depth-separated staging with a mid-shot blocking turn: on L0 (start), foreground Rika (c44@217cm) faces 3/4 toward camera 
 fe07_230 * 1:1+ char:8 auto rack_ms=320        # fix_rack: Genuine depth-separated staging with a mid-shot blocking turn: on L0 (start), foreground Rika (c44@217cm) faces 3/4 toward camera 
+
+# --- fe07_240 (Auto) ---
+fe07_240 * 6 250 0.42                          # fix_oof: Invisible dry models (c713@637cm, c699@640cm) stole focus from foreground wet Hinako (c700@228cm, 1.5px) and Rika (c714@277cm, 1.1px), crushing aperture to f=0.16.
+
+# --- fe07_250 (Auto) ---
+fe07_250 * 3 deep auto                         # fix_oof: Close profile 2-shot of Hinako (c760@216cm, 1.4px) and Rika (c774@276cm, 0.0px); deep split-focus keeps both faces sharp.
+
+# --- fe07_270 (Auto) ---
+fe07_270 * 1 deep auto                         # fix_oof: Camera pans up onto facing 2-shot of Rika (c803@234cm, 0.0px) and Hinako (c789@365cm, 1.5px soft); deep split-focus balances both faces.
+fe07_270 * 5 char:789 0.45 racks=0             # enhance_bokeh: OTS past Rika's headless foreground back (c803@170cm) onto facing Hinako (c789@306cm); ProtectOthers crushed aperture to f=0.15 for Rika's foreground back.
 
 # --- fe08_010 (Auto) ---
 fe08_010 * 4 char:0 0.45 racks=0               # fix_oof: Tight OTS close-up of Hinako (c0@206cm) over Kaori's back-of-head (c46@131cm); center_char wrongly locked onto Kaori's foreground 
@@ -1130,6 +1229,19 @@ fe08_170 * 1 155 0.28                          # fix_oof: Graded 2-shot conversa
 fe08_230 * 0 char:8 0.50 racks=0               # enhance_bokeh: Beach OTS portrait of Hinako (c8, facing camera) over Kaori's foreground back-of-head/shoulder (c49). Focus rightly stays locked o
 fe08_230 * 1 char:49 0.50 racks=0              # fix_oof: Backwards OTS focus: center_char locked onto Hinako's foreground OTS back-of-head (c8@251cm) while Kaori's face (c49@353cm, the on
 
+# --- fe08_240 (Auto) ---
+fe08_240 * 1 deep auto                         # fix_oof: Facing conversational 2-shot of Kaori (c715@223cm, 1.5px) and Hinako (c699@301cm, 0.0px) across 3 speaker switches; split-focus keeps both faces crisp.
+
+# --- fe08_250 (Auto) ---
+fe08_250 * 0 char:759 0.45 racks=0             # enhance_bokeh: Camera moves into OTS over Kaori's foreground back-of-head (c775@226cm) onto facing Hinako (c759@349cm); ProtectOthers crushed aperture to f=0.25.
+fe08_250 * 1 char:775 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c759@284cm) onto facing Kaori (c775@409cm, 1.5px); auto look_char locked on Hinako's back.
+
+# --- fe08_260 (Auto) ---
+fe08_260 * 0 char:746 0.45 racks=0             # enhance_bokeh: OTS over Hinako's foreground back-of-head (c730@229cm) onto facing Kaori (c746@331cm); ProtectOthers crushed aperture to f=0.29 for Hinako's back.
+
+# --- fe08_270 (Auto) ---
+fe08_270 * 4 deep auto                         # fix_oof: Facing conversational 2-shot of Kaori (c805@225cm, 1.5px soft) and Hinako (c789@329cm, 0.0px) across 4 speaker switches; deep split-focus balances both faces.
+
 # --- fe09_010 (Auto) ---
 fe09_010 * 4 char:51 0.45 racks=0              # fix_oof: Backwards OTS focus: center_char locked onto Hinako's foreground OTS back-of-head (c0@188cm, tack-sharp hair/collar) while Fumio's
 
@@ -1172,8 +1284,21 @@ fe09_110 * 0 char:51 0.50 racks=0              # fix_oof: OTS 2-shot where Hinak
 # --- fe09_120 (Auto) ---
 fe09_120 * 0 char:51 0.50 racks=0              # fix_oof: OTS 2-shot where Hinako (c0@257cm) is strictly a foreground back-of-head silhouette while Fumio (c51@322cm) is the only facing sub
 
+# --- fe09_220 (Auto, static 3D) ---
+fe09_220 * 0 char:687 0.45 racks=0             # fix_oof: Static-3D OTS back-of-head lock (models absent): foreground c669@267cm (bk=+0.95) stole focus from facing c687@377cm (bk=-0.96, 1.5px) at f=0.36.
+
 # --- fe09_230 (Auto) ---
 fe09_230 * 0 char:54 0.45 racks=0              # enhance_bokeh: Tight beach OTS close-up (fov=16) where focus correctly stays on facing Fumio (c54, 286cm, 0.0px, r=0), but auto-aperture was crus
+
+# --- fe09_240 (Auto) ---
+fe09_240 * 1 deep auto                         # fix_oof: Facing conversational 2-shot of Fumio (c717@316cm, 1.5px) and Hinako (c699@548cm, 0.0px) across 3 speaker switches; deep split-focus balances both faces.
+
+# --- fe09_260 (Auto) ---
+fe09_260 * 1 deep auto                         # fix_oof: 2-shot of sleeping Fumio (c747@207cm, 0.0px) and facing Hinako watching behind her (c729@239cm, 1.4px soft at f=0.65); deep split-focus keeps both crisp.
+
+# --- fe09_270 (Auto) ---
+fe09_270 * 3 deep auto                         # fix_oof: Facing conversational 2-shot of Fumio (c807@386cm, 0.0px) and Hinako (c789@565cm, 1.3px soft); deep split-focus balances both faces.
+fe09_270 * 4 char:807 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c789@391cm) onto facing Fumio (c807@563cm, 1.2px); auto center_char locked on Hinako's back.
 
 # --- fe10_010 (Auto) ---
 fe10_010 * 2 char:0 0.45 racks=0               # fix_oof: OTS back-of-head focus bug (fov=30): center_char locked onto Rin's foreground ponytail/back-of-head (c554, 118cm, 0.0px), leaving 
@@ -1218,6 +1343,22 @@ fe10_100 * 4 char:554 0.50 racks=0             # fix_oof: OTS framing where c0 (
 # --- fe10_110 (Auto) ---
 fe10_110 * 1 char:0 0.45 racks=0               # fix_oof: OTS shot in the courtyard where c554 (Rin, 118cm) is a foreground back-of-head silhouette and c0 (Hinako, 187cm) is the facing fra
 fe10_110 * 2 char:554 0.50 racks=0             # fix_oof: OTS shot at the tennis court where c0 (Hinako, 250cm) is a foreground back-of-head silhouette and c554 (Rin, 320cm) is the facing 
+
+# --- fe10_220 (Auto, static 3D) ---
+fe10_220 * 2 char:669 0.45 racks=0             # enhance_bokeh: Static-3D OTS aperture crush (models absent): foreground back-of-head c690@230cm (bk=+0.99) crushed ProtectOthers aperture to f=0.19 on facing c669@482cm.
+
+# --- fe10_240 (Auto) ---
+fe10_240 * 1 deep auto                         # fix_oof: Facing 2-shot of Rin (c719@236cm, 1.5px) and Hinako (c699@330cm, 0.0px); deep split-focus keeps both equally crisp.
+
+# --- fe10_250 (Auto) ---
+fe10_250 * 0:1+ char:759 0.45 racks=0 rack_ms=280 # fix_oof: Rin (c779@275cm) turns away into foreground back-of-head after L0 leaving Hinako (c759@356cm, 1.3px) as sole facing subject for L1-L5; rack smoothly to Hinako on L1+.
+
+# --- fe10_260 (Auto) ---
+fe10_260 * 2 char:729 0.45 racks=0             # fix_oof: OTS over Rin's foreground back-of-head (c749@197cm) onto facing Hinako (c729@228cm, 1.0px); auto center_char locked on Rin's back.
+
+# --- fe10_270 (Auto) ---
+fe10_270 * 3 char:809 0.45 racks=0             # fix_oof: Camera tilts up into OTS over Hinako's foreground back-of-head (c789@209cm) onto facing Rin (c809@283cm, 1.5px); auto locked on Hinako's back.
+fe10_270 * 4 char:809 0.45 racks=0             # enhance_bokeh: OTS past Hinako's headless foreground back (c789@187cm) onto facing Rin (c809@271cm); ProtectOthers crushed aperture to f=0.24 for Hinako's back.
 
 # --- fe11_010 (Auto) ---
 fe11_010 * 1 char:61 0.45 racks=0              # fix_oof: Classic OTS 2-shot where auto focus latched onto Hinako's foreground back-of-head (c0@270cm, 0.0px) because she opens L1, leaving 
@@ -1270,6 +1411,23 @@ fe11_130 * 3 char:0 0.35 racks=0               # fix_rack: Tight OTS shot of Hin
 # --- fe11_140 (Auto) ---
 fe11_140 * 0 char:61 0.45 racks=0              # fix_oof: At shot start, phantom off-edge Eiko (c233@77cm) steals focus, rendering both visible characters—facing hero Ako (c61@296cm, b=5.5
 
+# --- fe11_220 (Auto, static 3D) ---
+fe11_220 * 2 deep auto                         # fix_oof: Static-3D facing conversational 2-shot (models absent): c691@360cm vs c669@555cm (both bk<-0.75) with secondary face at 1.5px; deep split-focus balances both.
+fe11_220 * 4 char:669 0.45 racks=0             # enhance_bokeh: Static-3D OTS aperture crush (models absent): foreground back-of-head c691@193cm (bk=+0.92) crushed ProtectOthers aperture to f=0.24 on facing c669@300cm.
+
+# --- fe11_240 (Auto) ---
+fe11_240 * 1 char:721 0.45 racks=0             # enhance_bokeh: OTS over Hinako's foreground back-of-head (c699@197cm) onto facing Ako (c721@431cm); ProtectOthers crushed aperture to f=0.16 for Hinako's back.
+fe11_240 * 2 char:721 0.45 racks=0             # fix_rack: Low-angle OTS past Hinako's foreground skirt (c699@145cm) onto facing Ako (c721@386cm); auto racked mid-shot (L=273, f=0.15), softening Ako.
+
+# --- fe11_250 (Auto) ---
+fe11_250 * 0 char:781 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c759@278cm) onto facing Ako (c781@352cm, 1.1px); auto look_char locked on Hinako's back.
+
+# --- fe11_270 (Auto) ---
+fe11_270 * 1 char:811 0.45 racks=0             # fix_oof: Camera tilts up into OTS over Hinako's foreground back-of-head (c789@174cm) onto facing Ako (c811@291cm, 1.5px); auto locked on Hinako's back at f=0.17.
+fe11_270 * 2 char:811 0.45 racks=0             # fix_oof: Camera tilts up into OTS over Hinako's foreground back-of-head (c789@220cm) onto facing Ako (c811@327cm, 1.5px); auto locked on Hinako's back at f=0.26.
+fe11_270 * 4 char:811 0.45 racks=0             # enhance_bokeh: OTS past Hinako's foreground shoulder/chest (c789@113cm) onto facing Ako holding camera (c811@239cm); ProtectOthers crushed aperture to f=0.15 (oof_char).
+fe11_270 * 7 char:790 0.45 racks=0             # fix_oof: OTS over Ako's foreground back-of-head (c812@273cm) onto facing Hinako (c790@382cm, 1.5px); auto look_char locked on Ako's back.
+
 # --- fe12_010 (Auto) ---
 fe12_010 * 0 char:66 0.50 racks=0              # fix_oof: Intimate emotional OTS shot with Hinako's back of head (c0@211cm) on the right and Chihiro (c66@293cm) as the sole facing subject 
 fe12_010 * 1 char:0 0.45 racks=0               # fix_oof: OTS framing over Chihiro's back-of-head (c66 at 142cm) onto facing Hinako (c0 at 220cm), but auto focus locked onto foreground OTS
@@ -1318,11 +1476,26 @@ fe12_120 * 3 char:66 0.50 racks=0              # fix_oof: OTS 2-shot where cente
 # --- fe12_130 (Auto) ---
 fe12_130 * 2 char:66 0.50 racks=0              # fix_oof: Tight OTS close-up over Hinako's foreground back-of-head (c0@198cm, facing away) framing Chihiro's face (c66@279cm) as the sole vi
 
+# --- fe12_220 (Auto, static 3D) ---
+fe12_220 * 1 char:669 0.45 racks=0             # fix_oof: Static-3D OTS back-of-head lock (models absent): foreground c693@221cm (bk=+0.95) stole focus from facing c669@394cm (bk=-0.92, 1.5px) at f=0.16.
+
 # --- fe12_230 (Auto) ---
 fe12_230 * 0 char:8 0.50                       # fix_rack: Genuine depth-separated beach 2-shot (182cm spread): eager foreground Hinako (c8@361cm) invites Chihiro on L0 while hesitant Chihi
 fe12_230 * 0:1+ char:69 0.50 rack_ms=320       # fix_rack: Genuine depth-separated beach 2-shot (182cm spread): eager foreground Hinako (c8@361cm) invites Chihiro on L0 while hesitant Chihi
 fe12_230 * 1 char:8 0.45 racks=0               # fix_oof: OTS shot past Chihiro's headless foreground back (c69@306cm, facing away with head cropped above frame) onto Hinako (c8@490cm, the
 fe12_230 * 4 char:562 0.45 racks=0             # fix_oof: Inverted OTS focus: center_char locked onto Hinako's foreground OTS back of head (c497@242cm, 0.0px) while Chihiro (c562@379cm, 1.
+
+# --- fe12_240 (Auto) ---
+fe12_240 * 3 char:699 0.45 racks=0             # enhance_bokeh: OTS over Chihiro's foreground back-of-head (c723@225cm) onto facing Hinako (c699@354cm); ProtectOthers crushed aperture to f=0.21 for Chihiro's back.
+fe12_240 * 4 char:723 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c699@437cm) onto facing Chihiro (c723@564cm, 1.1px); auto look_char locked onto Hinako's back.
+
+# --- fe12_250 (Auto) ---
+fe12_250 * 0 char:783 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c759@194cm) onto facing Chihiro (c783@420cm, 1.8px, oof_speaker); auto locked on Hinako's back and crushed aperture to f=0.15.
+fe12_250 * 3 deep auto                         # fix_oof: Conversational 2-shot of Hinako (c760@244cm, 1.2px) and Chihiro (c784@301cm, 0.0px); deep split-focus keeps both faces equally sharp.
+
+# --- fe12_270 (Auto) ---
+fe12_270 * 5 char:789 0.45 racks=0             # fix_oof: OTS past Chihiro's headless foreground back (c813@262cm) onto facing Hinako (c789@410cm, 1.5px); auto look_char locked on Chihiro's back.
+fe12_270 * 8 char:814 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c790@267cm) onto facing Chihiro (c814@398cm, 1.5px); auto center_char locked on Hinako's back.
 
 # --- fe13_010 (Auto) ---
 fe13_010 * 1 char:0 0.45 racks=0               # enhance_bokeh: Hinako (c0@160cm) is razor sharp as the sole facing subject in an OTS medium close-up, and focus properly stays locked on her with
@@ -1357,10 +1530,30 @@ fe13_100 * 0 char:0 auto racks=0               # fix_rack: Textbook bad OTS rack
 fe13_100 * 3 char:71 0.45 racks=0              # fix_oof: OTS shot over Hinako's foreground back-of-head (c0@182cm) onto Shihori's facing close-up (c71@216cm), but focus locked onto c0's b
 fe13_100 * 4 char:0 0.45 racks=0               # fix_oof: OTS two-shot where center_char wrongly locked focus on foreground back-of-head Shihori (c71@204cm, 0.0px), leaving facing sole spe
 
+# --- fe13_220 (Auto, static 3D) ---
+fe13_220 * 1 char:695 0.45 racks=0             # fix_oof: Static-3D OTS back-of-head lock (models absent): foreground c669@222cm (bk=+0.90) stole focus from facing c695@396cm (bk=-0.93, 1.5px) at f=0.22.
+
 # --- fe13_230 (Auto) ---
 fe13_230 * 1 char:8 0.45 racks=0               # fix_oof: OTS shot over Shihori's foreground back-of-head (c74@240cm) onto facing Hinako (c8@353cm); focus locked onto c74's back-of-head (0
 fe13_230 * 2 char:74 0.45 racks=0              # fix_oof: Reverse OTS over Hinako's foreground back-of-head (c8@277cm) onto facing Shihori (c74@393cm); focus locked onto c8's back-of-head 
 fe13_230 * 4 char:567 0.45 racks=0             # fix_oof: OTS shot past Hinako's cropped foreground back/torso (c497@305cm, head cropped off top edge) onto facing Shihori (c567@463cm); foc
+
+# --- fe13_240 (Auto) ---
+fe13_240 * 3 char:699 0.45 racks=0             # fix_oof: OTS over Shihori's foreground back (c725@251cm) onto facing Hinako (c699@382cm, 1.5px); auto speaker locked onto Shihori's back at f=0.29.
+fe13_240 * 4 char:725 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c699@209cm) onto facing Shihori (c725@333cm, 1.5px); auto center_char locked onto Hinako's back at f=0.28.
+fe13_240 * 5 570 0.40                          # enhance_bokeh: Water 2-shot of Hinako (c699@507cm) and Shihori (c725@672cm); invisible distant wet models c700/c726@4424-4513cm crushed start aperture to f=0.17.
+fe13_240 * 7 char:726 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c700@293cm) onto facing reclining Shihori (c726@437cm, 1.5px); auto speaker locked onto Hinako's back.
+
+# --- fe13_250 (Auto) ---
+fe13_250 * 0 deep auto                         # fix_oof: Profile conversational 2-shot of Shihori (c785@274cm, 0.0px) and Hinako (c759@369cm, 1.5px); deep split-focus balances both faces.
+fe13_250 * 2 char:786 0.45 racks=0             # fix_oof: OTS past Hinako's headless foreground back/shorts (c760@284cm) onto facing Shihori (c786@424cm, 1.5px, oof_speaker); auto locked on Hinako's torso.
+
+# --- fe13_260 (Auto) ---
+fe13_260 * 0 char:730 0.40 racks=0             # fix_rack: Hinako sitting facing camera (c730@258cm) with Shihori face-down on lounger (c756@436cm); auto racked away from speaking Hinako to Shihori's back-of-head on L1 (oof_speaker).
+fe13_260 * 1 deep auto                         # fix_oof: 2-shot of lounging Shihori (c756@380cm, 0.0px) and facing Hinako sitting behind her (c730@608cm, 1.5px soft); deep split-focus balances both faces.
+
+# --- fe13_270 (Auto) ---
+fe13_270 * 8 char:790 0.45 racks=0             # fix_oof: OTS past Shihori's headless foreground back (c816@351cm) onto facing Hinako (c790@538cm, 1.5px); auto center_char locked on Shihori's back.
 
 # --- fe14_020 (Auto) ---
 fe14_020 * 3 char:76 0.45 racks=0              # fix_oof: Tight OTS over Hinako's cropped foreground back-of-head (c0@138cm, bottom-right edge) onto facing Mao (c76@205cm); focus locked on
@@ -1402,10 +1595,29 @@ fe14_110 * 8:49+ char:204 0.45 rack_ms=320     # fix_rack: Depth-separated drama
 # --- fe14_140 (Auto) ---
 fe14_140 * 3 char:0 0.50 racks=0               # enhance_bokeh: Focus is already properly locked on facing portrait Hinako (c0@177cm, 0.0px) with zero racks, but auto-aperture was crushed to f=0
 
+# --- fe14_220 (Auto, static 3D) ---
+fe14_220 * 1 deep auto                         # fix_oof: Static-3D facing conversational 2-shot (models absent): c697@249cm vs c669@538cm (both bk<-0.75) with secondary face at 1.5px; deep split-focus balances both.
+fe14_220 * 5 deep auto                         # fix_oof: Static-3D facing conversational 2-shot (models absent): c698@147cm vs c669@437cm (both bk<-0.75) with secondary face at 2.1px; deep split-focus balances both.
+
 # --- fe14_230 (Auto) ---
 fe14_230 * 1 char:8 0.45 racks=0               # fix_oof: center_char misfired onto Mao's headless foreground OTS swimsuit torso/back (c79@223cm) and crushed aperture to 0.18, leaving Hina
 fe14_230 * 2 char:79 0.45 racks=0              # fix_oof: Exact reverse-shot misfire of shot 1: center_char locked onto Hinako's headless foreground OTS swimsuit back (c8@208cm) and crushe
 fe14_230 * 4 deep 0.25                         # fix_oof: Wide comedic deep-staging beach two-shot where center_char anchored focus on bent-over foreground Hinako (c497@233cm, 0.0px) at f=
+
+# --- fe14_240 (Auto) ---
+fe14_240 * 1 deep auto                         # fix_oof: Facing 2-shot camera move of Mao (c727@228..329cm) and Hinako (c699@389..486cm, 1.5-1.6px soft); deep split-focus balances both faces.
+fe14_240 * 3 deep auto                         # fix_oof: Facing conversational 2-shot of Mao (c727@313cm, 0.0px) and Hinako (c699@466cm, 1.5px) across 2 speaker switches; deep split-focus keeps both sharp.
+fe14_240 * 6 deep auto                         # fix_oof: Facing conversational 2-shot of Mao (c728@292cm, 0.0px) and Hinako (c700@541cm, 1.5px) across 2 speaker switches; deep split-focus keeps both sharp.
+
+# --- fe14_250 (Auto) ---
+fe14_250 * 0 char:787 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c759@227cm) onto facing Mao (c787@401cm, 1.5px); auto look_char locked on Hinako's back and crushed aperture to f=0.17.
+fe14_250 * 1 char:759 0.45 racks=0             # fix_rack: OTS over Mao's foreground back-of-head (c787@267cm) onto facing Hinako (c759@406cm); auto started on Mao's back and racked mid-shot (r=1) at f=0.32.
+fe14_250 * 6 char:760 0.45 racks=0             # enhance_bokeh: OTS over Mao's foreground back-of-head (c788@311cm) onto facing Hinako (c760@557cm); ProtectOthers crushed aperture to f=0.23 for Mao's back.
+
+# --- fe14_270 (Auto) ---
+fe14_270 * 2 char:818 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c790@373cm) onto facing Mao (c818@575cm, 1.5px); auto center_char locked on Hinako's back.
+fe14_270 * 3 char:790 0.45 racks=0             # fix_oof: OTS over Mao's foreground back-of-head (c818@238cm) onto facing Hinako (c790@437cm, 1.5px); auto look_char locked on Mao's back at f=0.20.
+fe14_270 * 4 char:818 0.45 racks=0             # fix_oof: OTS over Hinako's foreground back-of-head (c790@330cm) onto facing Mao (c818@534cm, 1.5px); auto center_char locked on Hinako's back.
 
 # --- fo01_040 (Auto) ---
 fo01_040 * 1 char:11 auto racks=0              # fix_oof: center_char locked onto foreground OTS back-of-head c0 (147cm, 0.0px), leaving the only facing subject c11 (204cm) soft at 1.5px; 

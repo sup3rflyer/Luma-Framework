@@ -253,12 +253,12 @@ namespace VolumetricFog
                new_context->PSSetShader(march_ps.get(), nullptr, 0);
                (*original_draw)();
 
-               // Unbind shadow SRVs and switch to Pass 1: 5x5 depth-aware bilateral blur
+               // Unbind shadow SRVs and switch to Pass 1H + 1V: separable 7-tap depth-aware bilateral blur (7x7 support!)
                ID3D11ShaderResourceView* const null_srvs[Shadows::map_count] = {};
                new_context->PSSetShaderResources(4, Shadows::map_count, null_srvs);
 
-               const BlurConstants bcb = { { float(half_w), float(half_h), 1.f / float(half_w), 1.f / float(half_h) } };
-               new_context->UpdateSubresource(state.blur_cb.get(), 0, nullptr, &bcb, 0, 0);
+               const BlurConstants bcb_h = { { float(half_w), float(half_h), 1.f, 0.f } };
+               new_context->UpdateSubresource(state.blur_cb.get(), 0, nullptr, &bcb_h, 0, 0);
 
                ID3D11RenderTargetView* const blur_rtv = state.vol_blur.rtv.get();
                new_context->OMSetRenderTargets(1, &blur_rtv, nullptr);
@@ -273,7 +273,16 @@ namespace VolumetricFog
                new_context->PSSetShaderResources(0, 1, &raw_srv);
                new_context->Draw(4, 0);
 
+               // Pass 1V: vol_blur -> vol_raw (final filtered result lives in vol_raw.srv!)
                ID3D11ShaderResourceView* const null1 = nullptr;
+               new_context->PSSetShaderResources(0, 1, &null1);
+               const BlurConstants bcb_v = { { float(half_w), float(half_h), 0.f, 1.f } };
+               new_context->UpdateSubresource(state.blur_cb.get(), 0, nullptr, &bcb_v, 0, 0);
+               new_context->OMSetRenderTargets(1, &raw_rtv, nullptr);
+               ID3D11ShaderResourceView* const blur_srv = state.vol_blur.srv.get();
+               new_context->PSSetShaderResources(0, 1, &blur_srv);
+               new_context->Draw(4, 0);
+
                new_context->PSSetShaderResources(0, 1, &null1);
                new_context->OMSetRenderTargets(0, nullptr, nullptr);
                saved.Restore(new_context);
@@ -286,7 +295,7 @@ namespace VolumetricFog
             }
          }
 
-         const bool use_vol_tex = state.has_shadows_this_frame && state.vol_blur.srv && state.last_full_w == full_w && state.last_full_h == full_h;
+         const bool use_vol_tex = state.has_shadows_this_frame && state.vol_raw.srv && state.last_full_w == full_w && state.last_full_h == full_h;
          cb.vol_params[0] = use_vol_tex ? 1.f : 0.f;
          new_context->UpdateSubresource(state.vol_cb.get(), 0, nullptr, &cb, 0, 0);
 
@@ -296,7 +305,7 @@ namespace VolumetricFog
          context->PSGetShaderResources(2, 1, &orig_srv2);
 
          ID3D11Buffer* const vol_cb_ptr = state.vol_cb.get();
-         ID3D11ShaderResourceView* const vol_srv = use_vol_tex ? state.vol_blur.srv.get() : nullptr;
+         ID3D11ShaderResourceView* const vol_srv = use_vol_tex ? state.vol_raw.srv.get() : nullptr;
          context->PSSetConstantBuffers(1, 1, &vol_cb_ptr);
          context->PSSetShaderResources(2, 1, &vol_srv);
          context->PSSetShader(apply_ps.get(), nullptr, 0);

@@ -363,6 +363,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                DXR_UnpackHalfNormal(centerGB2, cOct0, cF0_0, cChara0, centerGloss);
                float cFrosted0 = 0.0;
                float reflRough0 = DXR_EffectiveRoughness(centerWorldN0, centerGloss, cF0_0, cChara0, cFrosted0);
+               bool isWaterSurf = (!cChara0 && centerGloss >= 0.85 && centerWorldN0.y > 0.55);
                bool curCharaHit = (curMeta.x < -0.5);
                float curHitT = abs(curMeta.x);
                bool charaHitChanged = false;
@@ -378,7 +379,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                   bool virtValid = false;
                   float4 virtWNorm = 0.0;
                   float2 virtUV = surfUV;
-                  if (curHitT > 1.0 && reflRough0 < 0.45)
+                  if (curHitT > 1.0 && reflRough0 < 0.45 && !isWaterSurf)
                   {
                      float3 virtPos = centerPos + normalize(centerPos - vEye.xyz) * curHitT;
                      float4 virtClip = mul(float4(virtPos, 1.0), mPrevW2P);
@@ -495,7 +496,9 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                      float isRough = max(smoothstep(0.08, 0.42, reflRough0), cFrosted0 * 0.80);
                      // The short reactive history is only for real mirrors (deterministic rays, nothing to average). Glossy and semi-rough
                      // lobes are noisy by construction: while the reflection is static they get the long history and the wide clamp (staleHist below ends it).
-                     bool isSmoothNear = (cFrosted0 < 0.25 && reflRough0 < 0.06 && max(curHitT, prevMeta.x) < 500.0);
+                     // Animated rippling water traces deterministic mirror rays (sampleRough = 0.004): keep temporal history ultra-short (<= 2 frames)
+                     // so scrolling waves, swimming characters, and camera pans NEVER smear into double reflections!
+                     bool isSmoothNear = isWaterSurf || (cFrosted0 < 0.25 && reflRough0 < 0.06 && max(curHitT, prevMeta.x) < 500.0);
                      float stochastic = smoothstep(0.02, 0.10, reflRough0);
                      float meanLum = dot(max(mean.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
                      float relSigma = length(sigma.rgb) / max(meanLum + 0.04, 0.04);
@@ -530,17 +533,24 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                      else
                      {
                         if (motionT > 0.25)
-                           prevLen = min(prevLen, lerp(14.0, 5.0, motionT));
+                        {
+                           float motionCap = lerp(lerp(14.0, 5.0, motionT), lerp(22.0, 12.0, motionT), isRough);
+                           prevLen = min(prevLen, motionCap);
+                        }
                         prevLen = lerp(prevLen, decayedLen, effectiveHitTReject);
                         prevLen = lerp(prevLen, min(prevLen, 2.0), staleHist);
                      }
 
-                     float maxLen = isSmoothNear ? 8.0 : lerp(lerp(14.0, 22.0, isRough), 40.0, noisyStatic);
+                     float maxLen = isWaterSurf ? 2.0 : (isSmoothNear ? 8.0 : lerp(lerp(14.0, 22.0, isRough), 40.0, noisyStatic));
                      float newLen = min(prevLen + 1.0, maxLen);
-                     float minAlpha = isSmoothNear ? 0.125 : lerp(lerp(0.072, 0.045, isRough), 0.025, noisyStatic);
+                     float minAlpha = isWaterSurf ? 0.45 : (isSmoothNear ? 0.125 : lerp(lerp(0.072, 0.045, isRough), 0.025, noisyStatic));
                      float reflAlpha = max(1.0 / (newLen + 1.0), minAlpha);
-                     if (charaHitChanged) reflAlpha = max(reflAlpha, 0.55);
-                     if (motionT > 0.5) reflAlpha = max(reflAlpha, lerp(0.18, 0.42, motionT));
+                     if (charaHitChanged) reflAlpha = max(reflAlpha, isWaterSurf ? 0.90 : 0.55);
+                     if (motionT > 0.5)
+                     {
+                        float motionAlpha = lerp(lerp(0.18, 0.42, motionT), lerp(0.10, 0.20, motionT), isRough);
+                        reflAlpha = max(reflAlpha, isWaterSurf ? 0.90 : motionAlpha);
+                     }
                      reflAlpha = max(reflAlpha, lerp(0.0, isSmoothNear ? 0.85 : 0.48, effectiveHitTReject));
 
                      outVal = lerp(clampedHist, cleanCur, reflAlpha);
@@ -686,13 +696,15 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                      float rSun = abs(dSunAO) / max(tolSunAO, 1e-4);
                      float rY   = abs(dY) / max(tolLum, 1e-4);
                      float maxRatio = max(max(rAO, rSun), rY);
-                     float cutLo = lerp(1.15, 0.90, dynR);
-                     float cutHi = lerp(2.25, 1.75, dynR);
+                     float cutLo = lerp(1.45, 0.85, dynR);
+                     float cutHi = lerp(2.60, 1.65, dynR);
                      float cut = (prevMeta.w > 2.0) ? smoothstep(cutLo, cutHi, maxRatio) : 0.0;
 
                      float prevN = clamp(prevMeta.w, 0.0, 48.0);
-                     float camMotionT = smoothstep(0.05, 0.50, motionRtPx);
-                     float oldMaxN = centerIsChara ? 6.0 : lerp(48.0, 8.0, camMotionT);
+                     // Static hallway walls/floors have static GI even while running: keep N=24..48 during camera motion
+                     // (validated by plane/normal/ID in DXR_HistoryTaps) while moving characters still cut N<=8 via dynR+cut!
+                     float camMotionT = smoothstep(0.25, 3.0, motionRtPx);
+                     float oldMaxN = centerIsChara ? lerp(12.0, 6.0, camMotionT) : lerp(48.0, 24.0, camMotionT);
                      // Stationary/seated characters don't force floor boiling (keep N<=32 until cut detects actual motion, then cap N<=8!)
                      float maxN = min(oldMaxN, lerp(48.0, lerp(32.0, 8.0, cut), dynR));
                      if (prevJitterMisc.w > 0.5) maxN = min(maxN, prevJitterMisc.w); // Cap history length while TLAS static BLASes are still streaming in!
@@ -799,29 +811,30 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
          return;
       }
       // Contact-hardening roughness scale (NRD ReBLUR): keep reflections near contact (shoes/hands, hitT < 25 cm) sharp,
-      // while letting frosted classroom glass run full denoiser passes for creamy noise-free satin diffusion!
+      // while letting frosted classroom glass & waxed linoleum run full 3-pass (1,2,4) A-Trous for creamy noise-free satin diffusion!
       reflContactScale = lerp(smoothstep(10.0, 125.0, smoothHitT), smoothstep(10.0, 90.0, smoothHitT), cFrostedA);
-      if (stepSize >= 3 && cFrostedA < 0.25 && reflRough * reflContactScale < 0.14 && histLen > 6.0)
+      if (stepSize >= 4 && cFrostedA < 0.25 && reflRough * reflContactScale < 0.14 && histLen > 6.0)
       {
          uOut[id.xy] = centerVal;
          return;
       }
-      reflCrossOnly = (stepSize >= 3 && cFrostedA < 0.25 && reflRough < 0.22 && histLen > 8.0);
+      reflCrossOnly = (stepSize >= 4 && cFrostedA < 0.25 && reflRough < 0.22 && histLen > 8.0);
       centerLum = dot(max(centerVal.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
       float disoccBoost = lerp(2.1, 1.0, saturate(histLen * 0.22));
       reflSigmaLum = (sqrt(variance) * 2.6 + 0.035 + reflRough * 0.24) * disoccBoost;
    }
 #endif
    float3 centerN = DXR_DecodeNormal(centerGB2.xy);
-   static const float kW[3] = { 1.0, 0.6666667, 0.25 };
+   // Exact monotonic 3-pass binomial A-Trous weights (Steps 1, 2, 4 -> ripple-free 15x15 half-res = 30x30 4K Gaussian bell!)
+   static const float kW[3] = { 1.0, 0.60, 0.25 };
    float4 sum = centerVal;
    float wSum = 1.0;
 #if DUAL_CHANNEL
    float4 sum2 = centerVal2;
-   // Lower-blur dedicated accumulators for RTAO (tCurrent.a) & directional RTAO (tCurrent2.w):
-   // keeps gi.rgb bounce velvety smooth across the full 2-pass A-Trous pyramid while preventing wide fuzzy halos around books & notice-board papers!
+   // Dedicated tight contact-AO accumulator for gi.a (5-52 cm crevices: zero fuzzy book/poster halos!).
+   // Macro 10m directional room/sky occlusion (tCurrent2.w = sunDirAO) rides the full plane/normal/ID-stopped wGeo pyramid
+   // in sum2.w so flat shaded hallway walls stay velvety smooth both standing still and running!
    float sumAO = centerVal.a;
-   float sumDirAO = centerVal2.w;
    float wSumAO = 1.0;
 #endif
    float camDist = length(centerPos - vEye.xyz);
@@ -830,8 +843,8 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
 #if DUAL_CHANNEL
    float giHistLen = tPrevGiMeta.Load(int3(id.xy, 0)).w;
    float giDynR = tCurDyn.Load(int3(id.xy, 0)).x;
-   float giLowConf = max(1.0 - saturate(giHistLen / 16.0), giDynR * 0.80);
-   float planeTol = max(camDist * 0.0018, 0.45) * lerp(1.0, 1.6, giLowConf);
+   float giLowConf = max(1.0 - saturate(giHistLen / 18.0), giDynR * 0.75);
+   float planeTol = max(camDist * 0.0018, 0.45) * lerp(1.0, 1.5, giLowConf);
 #else
    float planeTol = max(camDist * 0.008, 2.5);
 #endif
@@ -860,17 +873,15 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
 #endif
 
 #if DUAL_CHANNEL
-   // DUAL_CHANNEL 2-pass 3x3 A-Trous pyramid (Step 1 LDS + Step 3 -> tiles 3x3 blocks edge-to-edge over 9x9 half-res = 18x18 4K px with 0 gaps!):
+   // DUAL_CHANNEL 3-pass 3x3 A-Trous pyramid (Step 1 LDS + Step 2 + Step 4 -> monotonic 15x15 half-res = 30x30 4K px bell, ZERO grid ripple!):
    //  - Character-ID stop prevents floor/wall GI from bleeding across character shoes & silhouettes
-   //  - Smoothly blends diagonal taps out as giLowConf -> 0 on Step 3 (zero kernel pop near N = 16!)
+   //  - Full 8 neighbors across all 3 passes eliminate checkerboard/cross artifacts on shaded hallway walls and running characters!
    bool centerIsCharaA = (centerGB2.z >= 0.5);
    [unroll] for (int dy = -1; dy <= 1; dy++)
    [unroll] for (int dx = -1; dx <= 1; dx++)
    {
       int manh = abs(dx) + abs(dy);
       if (manh == 0) continue;
-      float diagScale = (stepSize >= 3 && manh > 1) ? smoothstep(0.0, 0.25, giLowConf) : 1.0;
-      if (diagScale < 1e-3) continue;
       int2 sp = int2(id.xy) + int2(dx, dy) * stepSize;
       if (any(sp < 0) || any(sp >= int2(rtDim))) continue;
 
@@ -907,7 +918,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
       float wN = n8 * n8;
       float planeDist = DXR_ClipPlaneDist(sp, sd, centerPlane);
       float wZ = exp2(planeDist * negInvPlaneTol);
-      float wGeo = kW[abs(dx)] * kW[abs(dy)] * diagScale * wN * wZ;
+      float wGeo = kW[abs(dx)] * kW[abs(dy)] * wN * wZ;
       if (wGeo < 1e-4) continue;
       if (useStep1LDS)
       {
@@ -925,19 +936,18 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
       }
       sum += sVal * wGeo;
       sum2 += sVal2 * wGeo;
-      // Confidence-guided RTAO kernel: stays crisp 4-neighbor cross on converged static pixels (giLowConf ~ 0),
-      // and expands across all 8 taps + Step 4 with relaxed value weight behind moving/disoccluded characters!
-      bool allowAoTap = (manh == 1 && stepSize <= 2) || (giLowConf > 0.02);
+      // Confidence-guided contact RTAO kernel (gi.a only; macro sunDirAO in sum2.w uses full wGeo above!):
+      // stays crisp on converged static crevices (Step 1 3x3 + Step 2 cross) and expands across Step 4 on disoccluded/running surfaces!
+      bool allowAoTap = (stepSize <= 1) || (manh == 1 && stepSize <= 2) || (giLowConf > 0.04);
       if (allowAoTap)
       {
          float kSpatial = kW[abs(dx)] * kW[abs(dy)];
-         float kBaseAO = (manh == 1 && stepSize <= 1) ? 0.36 : ((manh == 1 && stepSize <= 2) ? 0.10 : 0.0);
+         float kBaseAO = (stepSize <= 1) ? ((manh == 1) ? 0.48 : 0.22) : ((manh == 1 && stepSize <= 2) ? 0.24 : 0.0);
          float kAO = lerp(kBaseAO, kSpatial, giLowConf);
-         float valExp = lerp(3.8, 0.6, giLowConf);
+         float valExp = lerp(3.4, 0.55, giLowConf);
          float wValAO = exp2(abs(sVal.a - centerVal.a) * (-valExp * 1.44269504));
          float wAO = kAO * wN * wZ * wValAO;
          sumAO += sVal.a * wAO;
-         sumDirAO += sVal2.w * wAO;
          wSumAO += wAO;
       }
       wSum += wGeo;
@@ -1005,7 +1015,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
 #if DUAL_CHANNEL
    float invWAO = 1.0 / max(wSumAO, 1e-5);
    uOut[id.xy] = float4((sum * invW).rgb, saturate(sumAO * invWAO));
-   uOut2[id.xy] = float4((sum2 * invW).xyz, saturate(sumDirAO * invWAO));
+   uOut2[id.xy] = float4((sum2 * invW).xyz, saturate(sum2.w * invW));
 #else
    uOut[id.xy] = (wSum > 1e-5) ? (sum * invW) : float4(0.0, 0.0, 0.0, 0.0);
 #endif

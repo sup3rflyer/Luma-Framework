@@ -134,12 +134,13 @@ void main(uint3 id : SV_DispatchThreadID)
       float spX    = DXR_ValueNoise2D(wp * 0.36 + float2(5.1, 19.4)) - 0.5;
       float spZ    = DXR_ValueNoise2D(wp * 0.36 + float2(29.3, 3.7)) - 0.5;
       linoSpeckleRough = saturate(spFine * 0.65 + spMed * 0.35);
-      traceN = normalize(worldN + float3(spX, 0.0, spZ) * (0.055 * linoNearFade * linoWeight));
+      traceN = normalize(worldN + float3(spX, 0.0, spZ) * (0.020 * linoNearFade * linoWeight));
    }
 
+   const float2 baseRnd = DXR_Rand2(id.xy, frameIdx, 17u);
    [loop] for (uint s = 0; s < spp; s++)
    {
-      float2 rnd = DXR_Rand2(id.xy, frameIdx, s + 17u);
+      float2 rnd = (s == 0u) ? baseRnd : frac(baseRnd + float2(0.5, 0.5));
       // Continuous roughness-to-lobe mapping: VNDF squares roughness internally once (never double-square!),
       // so clear glass stays exact mirror while frosted doors (gloss~0.21 -> r=0.48 -> alpha=0.23) get true diffused reflections!
       float baseSampleRough = (roughness < 0.02) ? 0.0 : min(roughness, 0.55);
@@ -149,7 +150,19 @@ void main(uint3 id : SV_DispatchThreadID)
       float3 R = (sampleRough <= 0.001)
          ? reflect(-V, traceN)
          : reflect(-V, DXR_SampleGGX_VNDF(rnd, traceN, V, sampleRough));
-      if (isWater && R.y < 0.015) R = normalize(float3(R.x, abs(R.y) + 0.015, R.z));
+      if (isWater)
+      {
+         const float minRy = max(0.03, V.y * 0.30);
+         if (R.y < minRy)
+         {
+            // Flatten steep grazing wave slopes smoothly toward flat-water reflection instead of firing
+            // dead-horizontal rays into hidden 600 m horizon backdrop rings.
+            float3 flatR = reflect(-V, float3(0.0, 1.0, 0.0));
+            float flatT = saturate((minRy - R.y) / max(flatR.y - R.y, 0.05));
+            R = normalize(lerp(R, flatR, flatT));
+            if (R.y < 0.025) R = normalize(float3(R.x, 0.025, R.z));
+         }
+      }
       if (dot(R, worldN) <= 0.005) continue;
       rayCount += 1.0;
 
@@ -256,7 +269,7 @@ void main(uint3 id : SV_DispatchThreadID)
          float baseCharaGlossFade = isChara ? smoothstep(0.06, 0.16, gloss) : lerp(0.55, 1.0, smoothstep(0.04, 0.16, gloss));
          float charaGlossFade = lerp(baseCharaGlossFade, 0.90, linoWeight);
          float roughFade = isWater
-            ? (1.0 - smoothstep(55000.0, 120000.0, hitT))
+            ? (1.0 - smoothstep(45000.0, 95000.0, hitT))
             : ((1.0 - smoothstep(1800.0, 8000.0, hitT * (0.25 + lerp(roughness, 0.42, linoWeight)))) * charaGlossFade);
          if (roughFade <= 0.001) continue;
 
@@ -492,45 +505,25 @@ void main(uint3 id : SV_DispatchThreadID)
             float3 linoSoftRad = lerp(cLum.xxx, hitRad, 0.72) * 0.85;
             hitRad = lerp(hitRad, linoSoftRad, linoWeight);
          }
+         if (isWater)
+         {
+            // Off-screen distant terrain/mountain rings (>90 m) lack live atmospheric & height fog in fallbackRad;
+            // attenuate off-screen water hits by both the live atmospheric transmittance (exp2(hitT * fogExt)) and a
+            // smooth horizon fade so distant mountains dissolve cleanly into mrlr's 360-deg sky cubemap instead of
+            // stamping dark un-fogged oil-slick blobs across the ocean, while all close/mid 3D geometry (<90 m) and
+            // all on-screen landmarks (tSceneColor with real fog) stay full strength!
+            float waterFogRate = min(prevJitterMisc.z, 0.0);
+            float rayTrans = (waterFogRate < -1e-7) ? saturate(exp2(hitT * waterFogRate)) : 1.0;
+            float offscreenHorizonFade = (1.0 - smoothstep(9000.0, 18000.0, hitT)) * lerp(0.10, 1.0, rayTrans);
+            roughFade *= lerp(offscreenHorizonFade, 1.0, screenWeight);
+         }
          if (isChara) anyCharaHit = true;
          colorSum += hitRad * roughFade;
          hitSum += roughFade;
          hitTSum += hitT * roughFade;
       }
-      else if (isWater && ray.Direction.y > 0.005)
-      {
-         // Water sky-miss: project the escaped sky ray onto tSceneColor when it lands on an unoccluded sky pixel
-         // (depth >= 0.99999), reflecting the real live skyplane, clouds & sunset gradient so distant buildings
-         // silhouette sharply against bright sky instead of vanishing into the dim pre-baked cubemap.
-         float3 skyPt = origin + ray.Direction * 50000.0;
-         float4 sClip = mul(float4(skyPt, 1.0), mW2P);
-         if (sClip.w > 0.01)
-         {
-            float3 sNdc = sClip.xyz / sClip.w;
-            float2 sUV = float2(sNdc.x * 0.5 + 0.5, 0.5 - sNdc.y * 0.5);
-            float2 jUV = sUV + jitterAndMisc.xy / screenSize.xy;
-            if (all(jUV > 0.002) && all(jUV < 0.998) && sNdc.z > 0.0)
-            {
-               int2 sPx = clamp(int2(jUV * screenSize.zw), int2(0, 0), halfDim - 1);
-               float sZ = tHalfDepth.Load(int3(sPx, 0));
-               if (sZ >= 0.99999)
-               {
-                  float3 rawSky = tSceneColor.SampleLevel(sLinear, jUV, 0).rgb;
-                  if (all(isfinite(rawSky)))
-                  {
-                     float3 skyRad = max(rawSky, 0.0);
-                     float sLum = dot(skyRad, float3(0.2126, 0.7152, 0.0722));
-                     if (sLum > 1.6) skyRad *= 1.6 / sLum;
-                     float sEdge = min(min(jUV.x, 1.0 - jUV.x), min(jUV.y, 1.0 - jUV.y));
-                     float sWeight = smoothstep(0.002, 0.075, sEdge);
-                     colorSum += skyRad * (0.85 * sWeight);
-                     hitSum += sWeight;
-                     hitTSum += 65000.0 * sWeight;
-                  }
-               }
-            }
-         }
-      }
+      // Note: escaped water sky rays intentionally leave hitSum == 0 so mrlr evaluates the true 360-degree
+      // sky cubemap seamlessly across the entire hemisphere (zero SSR-style foreground cutouts or screen-border drops).
    }
 
    float matteFade = smoothstep(0.025, 0.042, gloss);

@@ -631,7 +631,9 @@ float4 main(
 	const float rayleighPhase = cosTheta * cosTheta + 1.0;
 	const float3 inscatter = Scat[2].xyz * rayleighPhase + Scat[3].xyz * miePhase + Scat[1].xyz;
 
-	const float3 waterCubemap = cubemap * 1.45 + inscatter * (0.30 * (1.0 - saturate(reflWorld.y * 2.2)));
+	// True 360-degree game-authored sky cubemap on water: matches vanilla's sky exposure across School Pool,
+	// Daytime Beach Resort, Dusk Tropical Common, and Sunken Ruins with zero milky whiteout or neon-cobalt blowup.
+	const float3 waterCubemap = cubemap;
 	float3 reflColor = lerp(lerp(cubemap, waterCubemap, isWater), rlr.rgb, blend);
 
 	// 3-layer height fog & atmospheric scattering (exact game formula for non-water surfaces).
@@ -648,8 +650,8 @@ float4 main(
 	const float3 waterRefl = reflColor * lerp(ext, sqrt(ext), 0.35);
 	reflColor = lerp(stdRefl, waterRefl, isWater);
 
-	// Specular occlusion & matching water Fresnel (exact complement of ds-cllrr's (1 - waterF) transmission term)
-	const float3 waterFresnel = saturate(lerp(max(f0, float3(0.055, 0.06, 0.065)), fMax, om2 * om));
+	// Specular occlusion & physical Schlick 5th-power water Fresnel (matching ds-cllrr's waterF & vanilla mrlr)
+	const float3 waterFresnel = saturate(lerp(max(f0, float3(0.020, 0.022, 0.025)), fMax, fresnelPow));
 	const float3 effFresnel = lerp(fresnel, waterFresnel, isWater);
 	const float specFade = lerp(smoothstep(0.0015, 0.0045, specMetric), 1.0, max(linoWeight, isWater));
 	const float3 shadedRefl = lerp(reflColor * effFresnel * occWeight, reflColor * effFresnel, specOcc) * occWeight * specFade;
