@@ -77,7 +77,7 @@ namespace FrameGeneration
    inline std::atomic<Backend> active_backend = Backend::None;
    inline int queue_length = 2; // Pictures that may wait for the display
 
-   constexpr int minimum_refresh_rate = 100; // Below, the game would run at less than 50 fps for it
+   constexpr int recommended_refresh_rate = 100; // Below, the game itself runs at less than 50 fps for it. Allowed, but the menu says so
    inline std::atomic<int> refresh_rate = 0; // Of the display that shows the game. 0 = not known yet
    inline std::atomic<float> late_share = 0.f; // Of the last frames: how many took longer than their two pictures. The display then shows the second one for too long
    inline std::atomic<HWND> target_window = nullptr;
@@ -107,7 +107,6 @@ namespace FrameGeneration
 #if DEVELOPMENT
    inline bool repeat = false, debug_view = false, use_clean = true;
    inline bool dev_force_fsr_dx11 = false;
-   inline bool dev_ignore_refresh_rate = false;
    // DLSS-G silhouette/dilation live tuning knobs:
    // dilate_mode: 0=off(flag=0), 1=1px color-aware depth+mv(flag=0), 2=1px color-aware depth+mv(flag=1),
    //              3=1px uncond depth+mv(flag=0), 4=1px uncond mv-only(flag=1), 5=hybrid 1px+color-aware 2px(flag=0),
@@ -329,11 +328,7 @@ namespace FrameGeneration
          if (monitor && GetMonitorInfoW(monitor, &info) && EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &display)) refresh_rate = int(display.dmDisplayFrequency);
       }
       const Backend resolved = ResolveBackend(chosen);
-      bool hz_ok = refresh_rate >= minimum_refresh_rate;
-#if DEVELOPMENT
-      if (dev_ignore_refresh_rate) hz_ok = true;
-#endif
-      Mode wanted = chosen != int(UserBackend::Off) && resolved != Backend::None && has_super_resolution && hz_ok ? Mode::On : Mode::Off;
+      Mode wanted = chosen != int(UserBackend::Off) && resolved != Backend::None && has_super_resolution ? Mode::On : Mode::Off;
 #if DEVELOPMENT
       if (repeat) wanted = Mode::Repeat;
 #endif

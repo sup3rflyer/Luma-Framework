@@ -624,7 +624,6 @@ namespace DevIPC
          else if (val == "fsr_dx11" || val == "5") { FrameGeneration::dev_force_fsr_dx11 = true; FrameGeneration::chosen = int(FrameGeneration::UserBackend::FSR); }
       }
       else if (key == "fg_queue") FrameGeneration::queue_length = std::clamp(int(fv), 1, 8);
-      else if (key == "fg_ignore_hz") FrameGeneration::dev_ignore_refresh_rate = bv;
       else if (key == "fg_debug") FrameGeneration::debug_view = bv;
       else if (key == "fg_clean") FrameGeneration::use_clean = bv;
       else if (key == "fg_dilate_mode") FrameGeneration::dev_dlssg_dilate_mode = std::clamp(int(fv), 0, 6);

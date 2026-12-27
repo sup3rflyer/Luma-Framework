@@ -549,17 +549,21 @@ namespace NativeSettingsUI
    inline const char* FrameGenerationProblem(const DeviceData& device_data)
    {
       if (!FrameGeneration::IsBackendAvailable(FrameGeneration::UserBackend::Auto)) return "Doesn't work on this system.";
-      if (const char* const problem = callbacks.sr_problem ? callbacks.sr_problem(device_data) : nullptr) return problem;
-      const int refresh_rate = FrameGeneration::refresh_rate;
-      if (refresh_rate >= FrameGeneration::minimum_refresh_rate) return nullptr;
-      static thread_local std::string text;
-      text = std::format("Needs a display with {} Hz or more, this one has {} Hz.", FrameGeneration::minimum_refresh_rate, refresh_rate);
-      return text.c_str();
+      return callbacks.sr_problem ? callbacks.sr_problem(device_data) : nullptr;
    }
    inline const char* FrameGenerationNote(const DeviceData&)
    {
-      if (!FrameGeneration::IsActive() || FrameGeneration::late_share < 0.1f) return nullptr;
+      if (!FrameGeneration::IsActive()) return nullptr;
+      const int refresh_rate = FrameGeneration::refresh_rate;
+      const bool slow_display = refresh_rate > 1 && refresh_rate < FrameGeneration::recommended_refresh_rate; // 0 and 1 mean unknown
+      const bool late = FrameGeneration::late_share >= 0.1f;
+      if (!slow_display && !late) return nullptr;
       static thread_local std::string text;
+      if (slow_display && !late)
+      {
+         text = std::format("On this {} Hz display, the game itself now runs at {} fps.", refresh_rate, FrameGeneration::GetNeededFps());
+         return text.c_str();
+      }
       text = std::format("The game doesn't reach {} fps, so motion is uneven. A faster Upscale Mode helps.", FrameGeneration::GetNeededFps());
       return text.c_str();
    }
@@ -686,7 +690,7 @@ namespace NativeSettingsUI
             s.note = &FrameGenerationNote;
             s.describe_option = [](const DeviceData&, int i) -> std::string {
                const auto ub = FrameGeneration::UserBackend(i);
-               if (ub == FrameGeneration::UserBackend::Off) return "Shows a calculated picture between every two frames for smoother motion on 100+ Hz displays. Input reacts slightly later.";
+               if (ub == FrameGeneration::UserBackend::Off) return "Shows a calculated picture between every two frames for smoother motion. Best with 100 Hz or more. Input reacts slightly later.";
                if (!FrameGeneration::IsBackendAvailable(ub))
                {
                   if (ub == FrameGeneration::UserBackend::DLSS) return FrameGeneration::dlssg_unavailable_reason;

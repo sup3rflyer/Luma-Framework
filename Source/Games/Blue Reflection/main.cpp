@@ -1175,7 +1175,7 @@ public:
                }
                ImGui::EndCombo();
             }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Generates an interpolated frame between rendered frames for smoother motion on 100+ Hz displays (adds slight input latency).\nSupports NVIDIA DLSS-G, AMD FidelityFX (FSR 4 / FSR 3.1), and Intel XeSS-FG. Requires Super Resolution enabled.");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Generates an interpolated frame between rendered frames for smoother motion (adds slight input latency). Best on displays with 100 Hz or more: the game itself runs at half the refresh rate on slower ones.\nSupports NVIDIA DLSS-G, AMD FidelityFX (FSR 4 / FSR 3.1), and Intel XeSS-FG. Requires Super Resolution enabled.");
             if (frame_generation_problem) ImGui::EndDisabled();
             if (const char* const note = frame_generation_problem ? frame_generation_problem : NativeSettingsUI::FrameGenerationNote(device_data))
             {
@@ -1744,6 +1744,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    if (ul_reason_for_call == DLL_PROCESS_ATTACH && loaded)
    {
       NativeSettingsUI::callbacks = MakeNativeSettingsCallbacks();
+      // On a new installation, ReShade shows its "start the tutorial" banner until somebody does that, and calls no "OSD" overlay meanwhile: the Settings menu would have no LUMA tab
+      int tutorial_progress = 0;
+      if (!reshade::get_config_value(nullptr, "OVERLAY", "TutorialProgress", tutorial_progress) || tutorial_progress <= 0) reshade::set_config_value(nullptr, "OVERLAY", "TutorialProgress", 4); // 4 = finished
       reshade::register_overlay("OSD", OnAutoplayHudOverlay);
       ControllerPrompts::RegisterEvents();
       UIPolish::RegisterEvents();
