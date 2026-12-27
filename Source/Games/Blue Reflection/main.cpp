@@ -48,6 +48,7 @@
 #include "includes\depth_precision.h"
 #include "includes\qol_tools.h"
 #include "includes\fast_load.h"
+#include "includes\hair_material_fix.h"
 #include "includes\vector_fonts.h"
 #include "includes\culling_fix.h"
 #include "includes\debug_tools.h"
@@ -114,6 +115,8 @@ namespace
       { "SoftSkinEdges", "Soft Skin Edges", "Softens shadow transitions on character skin into warm tones instead of harsh red or green bands.", &CharacterShading::soft_skin_edges },
       { "SmoothToonEdges", "Smooth Toon Edges", "Anti-aliases cel-shading light boundaries on characters and reduces shimmer on fine cloth highlights.", &CharacterShading::smooth_toon_edges },
       { "LimitHairGlints", "Limit Hair Glints", "Prevents extreme bright flashing on individual strands of hair while keeping normal highlights intact.", &CharacterShading::limit_hair_glints },
+      { "TameCharacterRim", "Balanced Character Rim Light", "Keeps subtle rim lighting and hair sheen intact while taming extreme rim/specular spikes and core hair ambient gloss.", &CharacterShading::tame_character_rim },
+      { "CharaEnvBlend", "Character Environment Lighting", "Blends characters naturally into room lighting and color bounce (including blouses and hair) while keeping luminous anime skin.", &DXRPasses::chara_env_blend },
       { "ContinuousOutlines", "Tapered Outlines", "Tapers internal character crease outlines to fine tips instead of blunt ends.", &CharacterShading::continuous_outlines },
       { "SteadyOutlines", "Steady Outlines", "Fades thin distant character outlines smoothly instead of breaking into dashed lines.", &CharacterShading::steady_outlines },
       { "OutlineFogBlend", "Outline Fog Blend", "Blends distant character outlines into atmospheric fog so characters sit naturally in hazy scenes.", &CharacterShading::outline_fog_blend_enabled },
@@ -236,9 +239,15 @@ namespace
 
    inline bool OnClearDepthEvent(reshade::api::command_list* cmd_list, reshade::api::resource_view dsv, const float* depth, const uint8_t* stencil, uint32_t, const reshade::api::rect*)
    {
-      if (!RenderScale::IsActive() || cmd_list->get_device()->get_api() != reshade::api::device_api::d3d11) return false;
+      if (cmd_list->get_device()->get_api() != reshade::api::device_api::d3d11) return false;
       DeviceData* const device_data = cmd_list->get_device()->get_private_data<DeviceData>();
-      if (device_data && device_data->game) RenderScale::OnClearDepth(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()), reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle), depth, stencil, static_cast<GameDeviceDataBlueReflection*>(device_data->game)->render_scale_state);
+      if (device_data && device_data->game)
+      {
+         auto& gdd = *static_cast<GameDeviceDataBlueReflection*>(device_data->game);
+         gdd.depth_of_field_state.translucent_depth_synced = false;
+         if (RenderScale::IsActive())
+            RenderScale::OnClearDepth(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()), reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle), depth, stencil, gdd.render_scale_state);
+      }
       return false;
    }
 
@@ -394,7 +403,7 @@ namespace
          RefreshDefaultPaperWhiteFromOS();
          if (!reshade::get_config_value(nullptr, NAME, "ScenePeakWhite", settings.ScenePeakWhite) || settings.ScenePeakWhite <= 0.f) settings.ScenePeakWhite = default_peak_white;
          if (!reshade::get_config_value(nullptr, NAME, "ScenePaperWhite", settings.ScenePaperWhite) || settings.ScenePaperWhite <= 0.f) settings.ScenePaperWhite = default_paper_white;
-         if (!reshade::get_config_value(nullptr, NAME, "UIPaperWhite", settings.UIPaperWhite) || settings.UIPaperWhite <= 0.f) settings.UIPaperWhite = default_paper_white;
+         if (!reshade::get_config_value(nullptr, NAME, "UIPaperWhite", settings.UIPaperWhite) || settings.UIPaperWhite <= 0.f) settings.UIPaperWhite = settings.ScenePaperWhite;
       };
       return callbacks;
    }
@@ -407,9 +416,10 @@ public:
    {
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0'); // The final composite writes gamma encoded values through a plain UNORM view (captured)
       GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');
-      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');
+      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('1'); // Game encodes with pure Gamma 2.2 (fGamma = 1/2.2), not sRGB; prevents +8..26% peak overshoot & kink at 1.0
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');
-      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('0');
+      GetShaderDefineData(GAMUT_MAPPING_TYPE_HASH).SetDefaultValue('1'); // Auto Oklab BT.2020 gamut & peak containment safety net in HDR
+      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('2'); // Independent UI Paper White via HDR sidecar pre-scale (preserves exact vanilla gamma UI blending)
       use_os_reference_white_level = allow_os_reference_white_level = false; // Never change the brightness of the desktop
 
       // The game only uses slots 0 and 1
@@ -546,6 +556,7 @@ public:
          RenderScale::ResetFrame(game_device_data.render_scale_state);
          DebugTools::ResetFrameOnRecordThread();
          GpuProfiler::ResetRecordFrame();
+         UIPolish::ResetFrame();
       }
       SamplerUpgrades::OnDraw(native_device_context, game_device_data.sampler_upgrades_state, shader_hash, !compute && original_draw_dispatch_func, game_device_data.post_composite_drawn); // Before any pass of ours
       Shadows::OnDraw(native_device_context, game_device_data.shadows_state, shader_hash, compute); // Before anything reads the shadow maps
@@ -613,6 +624,8 @@ public:
       if (shader_hash == DepthOfField::amount_hash) game_device_data.depth_of_field_state.has_amount = true;
       if (OpaqueAlpha::enabled && DepthOfField::ShouldSkipDeadPost(native_device_context, device_data, game_device_data.depth_of_field_state, shader_hash))
          return DrawOrDispatchOverrideType::Skip;
+      if (shader_hash != DepthOfField::translucent_cloth_hash)
+         game_device_data.depth_of_field_state.translucent_depth_synced = false;
       if (shader_hash == DepthOfField::translucent_cloth_hash || shader_hash == DepthOfField::common_effect_hash) DepthOfField::MarkCommon(game_device_data.depth_of_field_state);
       const auto& dlaa_frame = game_device_data.dlaa_state;
       const RenderScale::Scope render_scale(native_device, native_device_context, device_data, game_device_data.render_scale_state, shader_hash, dlaa_frame.jitter ? dlaa_frame.jitter_x : 0.f, dlaa_frame.jitter ? dlaa_frame.jitter_y : 0.f); // Before all that read the scene
@@ -624,15 +637,19 @@ public:
       DLAA::CurrentJitter(device_data, game_device_data.dlaa_state, dl_jx, dl_jy);
       const bool hair_will_swap = CharacterShading::limit_hair_glints && CharacterShading::IsHair(shader_hash)
          && CharacterShading::GetHairShadowPixelShader(native_device, game_device_data.character_shading_state, shader_hash) != nullptr;
-      const Shadows::ForwardScope forward_shadow(native_device, native_device_context, game_device_data.shadows_state, shader_hash, hair_will_swap, CameraTools::live_cam_dist.load(std::memory_order_relaxed));
-      const Shadows::GBufferFadeScope gbuf_fade(native_device, native_device_context, game_device_data.shadows_state, shader_hash, dl_jx, dl_jy, CameraTools::live_vfov_rad.load(std::memory_order_relaxed), CameraTools::zoom_scale, CameraTools::in_cutscene_last.load(std::memory_order_relaxed) && !CameraTools::free_cam);
+      ID3D11ShaderResourceView* chara_gi_srv = nullptr;
+      ID3D11ShaderResourceView* chara_dir_srv = nullptr;
+      const bool has_chara_gi = DXRPasses::GetCharaGISRVs(game_device_data.dxr_state, chara_gi_srv, chara_dir_srv);
+      const Shadows::ForwardScope forward_shadow(native_device, native_device_context, game_device_data.shadows_state, shader_hash, hair_will_swap, CameraTools::live_cam_dist.load(std::memory_order_relaxed), chara_gi_srv, chara_dir_srv, has_chara_gi ? DXRPasses::gi_strength : 0.f, has_chara_gi ? AmbientOcclusion::strength : 0.f, CharacterShading::tame_character_rim);
+      const Shadows::GBufferFadeScope gbuf_fade(native_device, native_device_context, game_device_data.shadows_state, shader_hash, dl_jx, dl_jy, CameraTools::live_vfov_rad.load(std::memory_order_relaxed), CameraTools::zoom_scale, (CameraTools::in_cutscene_last.load(std::memory_order_relaxed) || DepthPrecision::InBattle()) && !CameraTools::free_cam);
       const GpuProfiler::ScopeD3D11 prof_comp(native_device_context, shader_hash == HDROutput::composite_hash, GpuProfiler::M11_CompStart, GpuProfiler::M11_CompEnd);
       const SamplerUpgrades::Scope sampler_upgrades(native_device, native_device_context, game_device_data.sampler_upgrades_state, shader_hash, game_device_data.post_composite_drawn, true);
       const DebugTools::MenuBackdropScope menu_backdrop(native_device, native_device_context, shader_hash, game_device_data.post_composite_drawn);
       const FreezeFrame::Scope freeze_frame(native_device, native_device_context, device_data, shader_hash);
       const ControllerPrompts::DrawScope controller_prompts(native_device, native_device_context, shader_hash);
       const UIPolish::DrawScope ui_polish(native_device, native_device_context, device_data, game_device_data.ui_polish_state, shader_hash);
-      const CharacterShading::Scope character(native_device, native_device_context, device_data, game_device_data.character_shading_state, original_shader_hashes, original_draw_dispatch_func, forward_shadow.context != nullptr, dl_jx, dl_jy);
+      const bool costume_preview = CameraTools::in_costume_preview.load(std::memory_order_relaxed);
+      const CharacterShading::Scope character(native_device, native_device_context, device_data, game_device_data.character_shading_state, original_shader_hashes, original_draw_dispatch_func, forward_shadow.context != nullptr, dl_jx, dl_jy, !costume_preview || DLAA::IsWanted(device_data, game_device_data.dlaa_state));
       const VfxLights::DrawScope vfx_lights(native_device, native_device_context, device_data, game_device_data.vfx_lights_state, shader_hash, uint32_t(original_shader_hashes.vertex_shaders[0]));
       dlaa.Capture(); // After CharacterShading::Scope so DLAA Stream-Out captures the exact patched/tapered/widened outline VS positions
       const auto& dlaa_cap = game_device_data.dlaa_state.last_capture;
@@ -648,7 +665,11 @@ public:
             if (DXRPasses::AnyEnabled())
                DXRPasses::OnPostVfxScene(native_device_context, game_device_data.dxr_state);
             if (DLAA::IsEnabled())
-               DLAA::Run(native_device, native_device_context, device_data, game_device_data.dlaa_state, DXRPasses::GetGIDynSRV(game_device_data.dxr_state));
+            {
+               const auto lines = CharacterShading::GetBlendedLines(game_device_data.character_shading_state);
+               const DLAA::FadedLines dl_lines = { lines.depth, lines.stencil, lines.color, lines.width, lines.height, lines.has_stencil };
+               DLAA::Run(native_device, native_device_context, device_data, game_device_data.dlaa_state, DXRPasses::GetGIDynSRV(game_device_data.dxr_state), dl_lines);
+            }
             else
                GpuProfiler::MarkD3D11(native_device_context, GpuProfiler::M11_PostFxStart);
             return DrawOrDispatchOverrideType::Replaced;
@@ -688,6 +709,12 @@ public:
          if (shader_hash == Shadows::mask_hash)
          {
             DepthPrecision::OnShadowMask(native_device, native_device_context);
+            float shadow_focus = 0.f;
+            if (CutsceneFocus::IsEventActive())
+               shadow_focus = CutsceneFocus::onscreen_char_center_cm.load(std::memory_order_relaxed);
+            else if (!CameraTools::free_cam && CameraTools::live_vfov_rad.load(std::memory_order_relaxed) < 0.60f)
+               shadow_focus = CameraTools::live_cam_dist.load(std::memory_order_relaxed);
+            game_device_data.shadows_state.focus_dist = shadow_focus;
             const bool drawn = Shadows::DrawMask(native_device, native_device_context, device_data, game_device_data.shadows_state, original_draw_dispatch_func, dl_jx, dl_jy);
             (drawn ? Shadows::masks : Shadows::kept_masks)++;
             if (drawn) return DrawOrDispatchOverrideType::Replaced;
@@ -724,13 +751,26 @@ public:
             const bool dxr_sh_active = DXRPasses::IsShadowsActive(game_device_data.dxr_state);
             const bool run_contact = dxr_gi_active && AmbientOcclusion::contact_shadows;
             const bool run_ao = !dxr_gi_active;
-            const bool split_overlap = run_contact || run_ao;
-            DXRPasses::BeginPreLighting(native_device, native_device_context, device_data, game_device_data.dxr_state, game_device_data.ambient_occlusion_state, game_device_data.dlaa_state, dl_jx, dl_jy, split_overlap, game_device_data.shadows_state.amb_spc_scl);
+            const bool is_async = game_device_data.dxr_state.dev.queue_type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            const bool split_overlap = run_ao || (run_contact && is_async);
+            if (run_contact && !split_overlap)
+            {
+               // On Direct D3D12 queue, run Contact Shadows cleanly before PreLight (0.18 ms, zero SM contention & one fewer deferred split!)
+               GpuProfiler::MarkD3D11(native_device_context, GpuProfiler::M11_ContactShadowStart);
+               AmbientOcclusion::Draw(native_device, native_device_context, device_data, game_device_data.ambient_occlusion_state, original_draw_dispatch_func, dl_jx, dl_jy, true, !dxr_sh_active);
+               GpuProfiler::MarkD3D11(native_device_context, GpuProfiler::M11_ContactShadowEnd);
+            }
+            const bool scene_changed = DXRPasses::BeginPreLighting(native_device, native_device_context, device_data, game_device_data.dxr_state, game_device_data.ambient_occlusion_state, game_device_data.dlaa_state, dl_jx, dl_jy, split_overlap, game_device_data.shadows_state.amb_spc_scl);
+            if (scene_changed)
+            {
+               VfxLights::NotifySceneChanged(game_device_data.vfx_lights_state);
+               LightShafts::NotifySceneChanged(game_device_data.light_shafts_state);
+            }
             if (run_ao)
             {
                AmbientOcclusion::OnDraw(native_device, native_device_context, device_data, game_device_data.ambient_occlusion_state, shader_hash, original_draw_dispatch_func, dl_jx, dl_jy, false, !dxr_sh_active);
             }
-            else if (run_contact)
+            else if (run_contact && split_overlap)
             {
                // Runs concurrently on D3D11 while DXR PreLight executes on D3D12 Async Compute!
                GpuProfiler::MarkD3D11(native_device_context, GpuProfiler::M11_ContactShadowStart);
@@ -740,7 +780,7 @@ public:
             DXRPasses::EndPreLighting(native_device, native_device_context, device_data, game_device_data.dxr_state, game_device_data.ambient_occlusion_state, game_device_data.dlaa_state, dxr_gi_active);
          }
          else if (AmbientOcclusion::OnDraw(native_device, native_device_context, device_data, game_device_data.ambient_occlusion_state, shader_hash, original_draw_dispatch_func, dl_jx, dl_jy, dxr_gi_active)) return DrawOrDispatchOverrideType::Skip;
-         const GpuProfiler::ScopeD3D11 prof_fog(native_device_context, VolumetricFog::enabled && shader_hash == VolumetricFog::fog_a_hash, GpuProfiler::M11_FogStart, GpuProfiler::M11_FogEnd);
+         const GpuProfiler::ScopeD3D11 prof_fog(native_device_context, VolumetricFog::enabled && shader_hash == VolumetricFog::fog_a_hash && !game_device_data.volumetric_fog_state.marched_this_frame, GpuProfiler::M11_FogStart, GpuProfiler::M11_FogEnd);
          const VolumetricFog::Scope vol_fog(native_device, native_device_context, device_data, game_device_data.volumetric_fog_state, game_device_data.shadows_state, shader_hash, original_draw_dispatch_func);
          auto& hdr_state = game_device_data.hdr_output_state;
          if (HDROutput::HasGlow()) Emission::OnDraw(native_device, native_device_context, device_data, hdr_state.emission, shader_hash, original_draw_dispatch_func);
@@ -750,7 +790,9 @@ public:
             ID3D11RenderTargetView* hdr_sidecar_rtv = nullptr;
             if (auto* const bm_slot = HDROutput::FindSlot(hdr_state, game_device_data.dlaa_state.backdrop.target_res.get()))
                hdr_sidecar_rtv = bm_slot->texture.rtv.get();
-            if (DLAA::HandleBackdropMatte(native_device, native_device_context, device_data, game_device_data.dlaa_state, game_device_data.render_scale_state.depth.get(), shader_hash, true, original_draw_dispatch_func, hdr_sidecar_rtv))
+            const auto lines = CharacterShading::GetBlendedLines(game_device_data.character_shading_state);
+            const DLAA::FadedLines dl_lines = { lines.depth, lines.stencil, lines.color, lines.width, lines.height, lines.has_stencil };
+            if (DLAA::HandleBackdropMatte(native_device, native_device_context, device_data, game_device_data.dlaa_state, game_device_data.render_scale_state.depth.get(), shader_hash, true, original_draw_dispatch_func, hdr_sidecar_rtv, dl_lines))
                return DrawOrDispatchOverrideType::Replaced;
          }
          if (shader_hash == HDROutput::composite_hash)
@@ -846,7 +888,7 @@ public:
             }
             if (!has_saved_ui_paper_white)
             {
-               cb_luma_global_settings.UIPaperWhite = default_paper_white;
+               cb_luma_global_settings.UIPaperWhite = cb_luma_global_settings.ScenePaperWhite;
                updated = true;
             }
             if (updated) device_data.cb_luma_global_settings_dirty = true;
@@ -858,6 +900,8 @@ public:
       QoLTools::suppress_hotkeys = NativeSettingsUI::IsSettingsOpen();
       QoLTools::OnPresent();
       FastLoad::OnPresent();
+      ClothFix::OnPresent();
+      HairMaterialFix::OnPresent();
       VectorFonts::SetOutputSize(uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
       VectorFonts::OnPresent();
       PostUpgrades::OnFrameTick(game_device_data.post_upgrades_state, CameraTools::Get().last_dt);
@@ -887,6 +931,7 @@ public:
          FreezeFrame::ResetFrameOnRecordThread();
          DebugTools::ResetFrameOnRecordThread();
          GpuProfiler::ResetRecordFrame();
+         UIPolish::ResetFrame();
       }
       if (buffer_upgrades)
       {
@@ -923,7 +968,8 @@ public:
             CharacterShading::TakeFrameShadersCreated() + DepthOfField::TakeFrameShadersCreated() + UnormRange::TakeFrameShadersCreated(),
             std::memory_order_relaxed);
       }
-      CullingFix::OnPresent(buffer_upgrades && DXRPasses::AnyEnabled() && game_device_data.dxr_state.dev.ready && game_device_data.dxr_state.pipelines_loaded, buffer_upgrades && Shadows::camera_fade_sphere);
+      const bool in_cutscene_playback = (CameraTools::in_cutscene_last.load(std::memory_order_relaxed) || CutsceneFocus::IsEventActive() || DepthPrecision::InBattle()) && !CameraTools::free_cam;
+      CullingFix::OnPresent(buffer_upgrades && DXRPasses::AnyEnabled() && game_device_data.dxr_state.dev.ready && game_device_data.dxr_state.pipelines_loaded, buffer_upgrades && Shadows::camera_fade_sphere, in_cutscene_playback);
 #if DEVELOPMENT
       EventLauncher::OnPresent();
       DevIPC::OnPresent(native_device, device_data, game_device_data.dxr_state);
@@ -958,10 +1004,11 @@ public:
       {
          if (!has_saved_peak_white) cb_luma_global_settings.ScenePeakWhite = default_peak_white;
          if (!has_saved_paper_white) cb_luma_global_settings.ScenePaperWhite = default_paper_white;
-         if (!has_saved_ui_paper_white) cb_luma_global_settings.UIPaperWhite = default_paper_white;
+         if (!has_saved_ui_paper_white) cb_luma_global_settings.UIPaperWhite = cb_luma_global_settings.ScenePaperWhite;
       }
       reshade::get_config_value(runtime, NAME, "HDRHighlights", cb_luma_global_settings.GameSettings.HDRHighlights);
       reshade::get_config_value(runtime, NAME, "HDREffects", cb_luma_global_settings.GameSettings.HDREffects);
+      reshade::get_config_value(runtime, NAME, "HDRHighlightDechroma", cb_luma_global_settings.GameSettings.HDRHighlightDechroma);
       for (const Switch& item : switches) reshade::get_config_value(runtime, NAME, item.key, *item.value);
       if (reshade::get_config_value(runtime, NAME, "UpscaleMode", RenderScale::chosen)) RenderScale::chosen = std::clamp<int>(RenderScale::chosen, RenderScale::Native, RenderScale::ModeCount - 1);
       reshade::get_config_value(runtime, NAME, "FrameGeneration", FrameGeneration::chosen);
@@ -989,6 +1036,7 @@ public:
       reshade::get_config_value(runtime, NAME, "DXRCullKeepRadius", CullingFix::keep_radius_m);
       reshade::get_config_value(runtime, NAME, "FreeCamRestoreRailWalls", CullingFix::restore_rail_walls_in_freecam);
       reshade::get_config_value(runtime, NAME, "CameraUnlockLowAngles", CameraTools::unlock_low_angles);
+      reshade::get_config_value(runtime, NAME, "CameraDressingRoomTilt", CameraTools::restore_dressing_room_tilt);
       reshade::get_config_value(runtime, NAME, "CameraCutsceneWiggle", CameraTools::cutscene_wiggle);
       reshade::get_config_value(runtime, NAME, "CameraSmoothFollow", CameraTools::smooth_follow);
       reshade::get_config_value(runtime, NAME, "CameraSmoothFollowStrength", CameraTools::smooth_follow_strength);
@@ -1014,6 +1062,7 @@ public:
       reshade::get_config_value(runtime, NAME, "QoLDrawDistanceScale", QoLTools::draw_distance_scale);
       reshade::get_config_value(runtime, NAME, "QoLSkipLogos", QoLTools::skip_startup_logos);
       reshade::get_config_value(runtime, NAME, "FastLoad", FastLoad::enabled);
+      reshade::get_config_value(runtime, NAME, "FixYuzuHair", HairMaterialFix::enabled);
       reshade::get_config_value(runtime, NAME, "QoLMuteInBackground", QoLTools::mute_in_background);
       VectorFonts::LoadConfigs(runtime);
       WindowFix::LoadConfigs(runtime);
@@ -1148,6 +1197,14 @@ public:
                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Controls brightness of HDR highlights above paper white (sky, sunlight, specular reflections). 0 matches SDR.");
                DrawResetButton(settings.HDRHighlights, default_luma_global_game_settings.HDRHighlights, "HDRHighlights", runtime);
 
+               if (ImGui::SliderFloat("HDR Highlight Desaturation", &settings.HDRHighlightDechroma, 0.f, 1.f))
+               {
+                  device_data.cb_luma_global_settings_dirty = true;
+                  reshade::set_config_value(runtime, NAME, "HDRHighlightDechroma", settings.HDRHighlightDechroma);
+               }
+               if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Controls highlight whitening in CIE 2006 MacLeod-Boynton cone space (BT.2020) without hue shift.\n0 = pure highlight chroma, 0.35 = balanced Mel Kishida pastel bloom, 1.0 = classic filmic highlight blowout.");
+               DrawResetButton(settings.HDRHighlightDechroma, default_luma_global_game_settings.HDRHighlightDechroma, "HDRHighlightDechroma", runtime);
+
                if (ImGui::SliderFloat("HDR Effects Glow", &settings.HDREffects, 0.f, 3.f))
                {
                   device_data.cb_luma_global_settings_dirty = true;
@@ -1156,7 +1213,7 @@ public:
                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Controls extra HDR brightness on glowing spells, fragments, sparks, and luminous Heartscape elements.");
                DrawResetButton(settings.HDREffects, default_luma_global_game_settings.HDREffects, "HDREffects", runtime);
 
-               draw_checkbox("HDR Videos", VideoHDR::enabled, "VideoHDR", "Enhances bright highlights in pre-rendered movies for HDR displays.");
+               draw_checkbox("HDR Videos (Optional ITM)", VideoHDR::enabled, "VideoHDR", "Optional inverse tone mapping for the 8-bit SDR pre-rendered movies (skin-protected, guided-filter highlight boost). Turn off for pure SDR movies.");
                if (VideoHDR::enabled)
                {
                   ImGui::Indent();
@@ -1321,6 +1378,10 @@ public:
             draw_switch(&CharacterShading::soft_skin_edges);
             draw_switch(&CharacterShading::smooth_toon_edges);
             draw_switch(&CharacterShading::limit_hair_glints);
+            draw_checkbox("Fix Bright Patch in Yuzu's Hair", HairMaterialFix::enabled, "FixYuzuHair",
+               "Gives the hair in front of Yuzu's ears the same material as the hair around it. Takes effect the next time Yuzu is loaded.");
+            draw_switch(&CharacterShading::tame_character_rim);
+            draw_switch(&DXRPasses::chara_env_blend);
             ImGui::Spacing();
             draw_switch(&CharacterShading::continuous_outlines);
             draw_switch(&CharacterShading::steady_outlines);
@@ -1436,6 +1497,8 @@ public:
          }
          draw_checkbox("Unlock Low-Angle Camera (Gamepad)", CameraTools::unlock_low_angles, "CameraUnlockLowAngles",
             "Allows tilting the camera lower than the game's built-in angle limit with the right stick (click R3 to reset).");
+         draw_checkbox("Restore Dressing Room Camera Tilt", CameraTools::restore_dressing_room_tilt, "CameraDressingRoomTilt",
+            "Restores downward vertical camera tilting (-50 to +50 deg) in the Dressing Room Model Viewer, which was clamped to 0 deg in the international release.");
          draw_checkbox("Cutscene Look-Around (Right Stick)", CameraTools::cutscene_wiggle, "CameraCutsceneWiggle",
             "Lets you gently look around during cutscenes with the right stick. Glides back on release (click R3 to reset immediately).");
          if (buffer_upgrades) draw_switch(&Shadows::camera_fade_sphere);
@@ -1506,6 +1569,12 @@ public:
          DepthPrecision::Get().status.c_str(), DepthPrecision::InBattle() ? "battle" : "idle",
          DepthPrecision::stat_near.load(), DepthPrecision::stat_far.load() / 100.f, DepthPrecision::stat_nearest.load(),
          DepthPrecision::stat_raises.load(), DepthPrecision::stat_drops.load(), DepthPrecision::stat_cuts.load());
+      ImGui::Text("HairMaterialFix: %s | %u models, %u fixed", HairMaterialFix::Get().status, HairMaterialFix::models_seen.load(), HairMaterialFix::tufts_fixed.load());
+      ImGui::Checkbox("Framerate-Independent Cloth & Swing Physics", &ClothFix::enabled);
+      ImGui::Text("ClothFix: %s | prep %llu (defer %llu, scale %llu) | swing m8=%llu m7=%llu m9=%llu sub=%llu | wind=%llu | dt %.1f/%.1f ms",
+         ClothFix::Get().status.c_str(), ClothFix::prep_calls.load(), ClothFix::prep_deferred.load(), ClothFix::prep_scaled.load(),
+         ClothFix::swing_mode8_calls.load(), ClothFix::swing_mode7_calls.load(), ClothFix::swing_mode9_calls.load(),
+         ClothFix::swing_substeps.load(), ClothFix::wind_ticks_fixed.load(), ClothFix::last_cloth_dt_ms.load(), ClothFix::last_swing_dt_ms.load());
       ImGui::Checkbox("Log Archive Loading Times", &FastLoad::log_archives);
       ImGui::Text("FastLoad: %s | %u archives, %u parallel, %.0f MB, %u zero keys skipped | last %.0f ms, slowest %.0f ms",
          FastLoad::Get().status.c_str(), FastLoad::archives_total.load(), FastLoad::archives_parallel.load(),
@@ -1600,6 +1669,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
       default_luma_global_game_settings.HDRHighlights = 1.f;
       default_luma_global_game_settings.HDREffects = 1.f;
+      default_luma_global_game_settings.HDRHighlightDechroma = 0.35f;
       cb_luma_global_settings.GameSettings = default_luma_global_game_settings;
       dlss_render_preset = 11u; // Preset K (Transformer v2): 3.2x faster & -63W vs M at native 4K DLAA with equal clarity; avoids DLSS 310.9.16 Default(0) picking heavy 4.6ms model
       recommended_dlss_render_preset = 11u;
@@ -1634,6 +1704,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 #endif
       QoLTools::Shutdown(process_terminating);
       FastLoad::Shutdown(process_terminating);
+      ClothFix::Shutdown(process_terminating);
+      HairMaterialFix::Shutdown(process_terminating);
       VectorFonts::Shutdown(process_terminating);
       UIPolish::Shutdown(process_terminating);
       WindowFix::OnProcessDetach(process_terminating);

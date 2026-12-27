@@ -111,12 +111,16 @@ void main(
 		blurred = DOFVariance(DOFRadius(scene.a), layers.scale > 0.0 ? layers.scale : 1.0);
 		if (layers.scale > 0.0)
 		{
-			effects = DOFEffects(effects, scene.a, dofEffectsSlope.SampleLevel(smplBlurBack, broad, 0), layers, dofGuideFine.SampleLevel(smplBlurBack, fine, 0), dofGuideWide.SampleLevel(smplBlurBack, wide, 0), dofGuideBroad.SampleLevel(smplBlurBack, broad, 0), behind_fine.a, behind_wide.a, near_fine.a + near_wide.a + near_broad.a);
+			// Skip 4 guide/slope 4K fetches when the pixel is in focus with zero near-field spread (DOFComposite change == 0, bit-exact)
+			[branch] if (DOFSide(scene.a) != 0.0 || layers.near_blur.a > 1e-4)
+			{
+				effects = DOFEffects(effects, scene.a, dofEffectsSlope.SampleLevel(smplBlurBack, broad, 0), layers, dofGuideFine.SampleLevel(smplBlurBack, fine, 0), dofGuideWide.SampleLevel(smplBlurBack, wide, 0), dofGuideBroad.SampleLevel(smplBlurBack, broad, 0), behind_fine.a, behind_wide.a, near_fine.a + near_wide.a + near_broad.a);
+			}
 			// Smoothly blur out-of-focus particles, sparkles, and textures in the effects layer to match scene DoF
 			// while keeping in-focus effects (blurred ~ 0, e.g. glowing fragments) completely crisp.
 			uint fxBlurW, fxBlurH;
 			dofEffectsBlur.GetDimensions(fxBlurW, fxBlurH);
-			if (fxBlurW > 0)
+			[branch] if (fxBlurW > 0 && blurred > 2.0)
 			{
 				// The blur is that of the scene behind the effect. Solid cores keep their edge: they would melt into a blurred background that they are in front of
 				const float fxBlurMix = smoothstep(2.0, 20.0, blurred) * (1.0 - EffectsCoreWeight(GetEffectsLight(effects.rgb, effects.a)));
@@ -151,7 +155,8 @@ void main(
 		color += smplFlare_Tex.SampleLevel(smplFlare, uv, 0).rgb * fLensFlareWeight;
 	color += smplLightShaftLinWork2_Tex.Sample(smplLightShaftLinWork2, uv).rgb * vLightShaftPower.rgb;
 
-	const float3 graded = Grade(color, uv);
+	const float vig = GradeVignette(uv);
+	const float3 graded = GradeWithVignette(color, vig);
 
 	outColor = saturate(float4(KIDSEncode(KIDSToneCurve(graded, SimulateHDRParams.x, fKIDSToneCurveType), fGamma), scene.a));
 
@@ -159,14 +164,20 @@ void main(
 	if (HDRHighlightsEnabled())
 	{
 		// No rays and sprites inside of bright cores
-		const float core = EffectsCoreWeight(GetEffectsLight(effects.rgb, effects.a));
-		const float3 evened = lerp(effects.rgb, GetEffectsCore(effectsCore.Sample(smplBloom, uv), effects.rgb), core);
-		const float3 light = GetEffectsLight(evened, effects.a);
-		float glow = GetGlow(Grade(light, uv));
+		const float3 rawLight = GetEffectsLight(effects.rgb, effects.a);
+		const float core = EffectsCoreWeight(rawLight);
+		float3 evened = effects.rgb;
+		[branch] if (core > 1e-5)
+			evened = lerp(effects.rgb, GetEffectsCore(effectsCore.Sample(smplBloom, uv), effects.rgb), core);
+		const float3 light = (core > 1e-5) ? GetEffectsLight(evened, effects.a) : rawLight;
+		float3 glowEnergy = (max3(light) > 1e-6) ? GetGlowEnergy(GradeWithVignette(light, vig)) : 0.0;
 		// Never more than the scene shows there, which also gives it the scene's anti aliasing and depth of field
 		// A smaller version with pixels of the width w has a spread of w * w / 4 when it is read with a linear filter: take the one that is as blurred as the picture
 		const float3 surface = emission.SampleLevel(smplTrilinear, uv, 0.5 * log2(1.0 + 4.0 * blurred)).rgb;
-		glow += GetGlow(Grade(min(surface, max(scene.rgb, 0.0)) * effects.a, uv));
-		outHighlights.rgb = HDRHighlights(outColor.rgb, Grade(color + evened - effects.rgb, uv), glow, core * smoothstep(white_hot_range.x, white_hot_range.y, max3(light)), SimulateHDRParams.x, fKIDSToneCurveType, fGamma);
+		if (max3(surface) > 1e-6)
+			glowEnergy += GetGlowEnergy(GradeWithVignette(min(surface, max(scene.rgb, 0.0)) * effects.a, vig));
+		const bool sameAsSdr = (core <= 1e-5);
+		const float3 hdrIn = sameAsSdr ? graded : GradeWithVignette(color + evened - effects.rgb, vig);
+		outHighlights.rgb = HDRHighlights(outColor.rgb, hdrIn, glowEnergy, core * smoothstep(white_hot_range.x, white_hot_range.y, max3(light)), SimulateHDRParams.x, fKIDSToneCurveType, fGamma, sameAsSdr);
 	}
 }

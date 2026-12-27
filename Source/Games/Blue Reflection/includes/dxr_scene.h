@@ -367,6 +367,12 @@ namespace DXR
       static constexpr uint32_t kMaxNewBlasPerFrame = 12;
       static constexpr uint32_t kMaxNewTexPerFrame = 16;
       static constexpr uint32_t kMaxNewDynUvPerFrame = 24;
+      // Elevated streaming burst budget for ~30 frames after a scene/floor change so new rooms populate in 2-4 frames instead of 20+
+      static constexpr int64_t kBurstBuildBudgetNs = 7000000;      // 7.0 ms CPU burst during room transition
+      static constexpr uint64_t kBurstBuildBudgetBytes = 32ull << 20;
+      static constexpr uint32_t kBurstMaxNewBlasPerFrame = 64;
+      static constexpr uint32_t kBurstMaxNewTexPerFrame = 48;
+      static constexpr uint32_t kBurstMaxNewDynUvPerFrame = 64;
       static constexpr uint32_t kMaxReleasesPerFrame = 8;          // Retired D3D12 resources destroyed per frame
       static constexpr size_t kReclaimHighWater = 2048;            // Backlog above which the faster rate below bounds held memory
       static constexpr uint32_t kMaxReleasesBacklogged = 32;
@@ -486,6 +492,7 @@ namespace DXR
       enum class BuildKind : uint8_t { Blas, Tex, Uv };
       BuildBudget budget;
       uint64_t budget_frame = 0;
+      uint32_t burst_frames_left = 0;
       // Set by BeginBuildFrame(). Offline callers (tests / replay) never call it: they get fresh item caps per call and no time or
       // byte limit, so how much of a scene they build never depends on machine speed.
       bool budget_per_frame = false;
@@ -549,6 +556,7 @@ namespace DXR
       std::vector<InstanceMetaCPU> cached_tlas_metas;
       int cached_skin_slot = -1;
       int cached_hair_slot = -1;
+      uint32_t cached_static_count = 0;
       bool cached_tlas_valid = false;
 
       // Diagnostics
@@ -623,10 +631,12 @@ namespace DXR
       }
 
       // Opens the shared streaming budget. Call before CollectGarbage() in every batch: only the first batch of a frame resets it,
-      // so PreLight and Reflections spend from the same 1.5 ms / 8 MB.
-      void BeginBuildFrame(uint64_t frame_index)
+      // so PreLight and Reflections spend from the same 1.5 ms / 8 MB (or burst budget right after a scene/floor change).
+      void BeginBuildFrame(uint64_t frame_index, bool scene_changed = false)
       {
+         if (scene_changed) burst_frames_left = 30u;
          if (budget_per_frame && budget_frame == frame_index) return;
+         if (budget_per_frame && !scene_changed && burst_frames_left > 0u) burst_frames_left--;
          budget_per_frame = true;
          budget_frame = frame_index;
          budget = {};
@@ -635,12 +645,15 @@ namespace DXR
 
       bool CanBuild(BuildKind kind, uint64_t bytes = 0) const
       {
-         uint32_t used = budget.blas, min_items = kMinNewBlasPerFrame, max_items = kMaxNewBlasPerFrame;
-         if (kind == BuildKind::Tex) { used = budget.tex; min_items = kMinNewTexPerFrame; max_items = kMaxNewTexPerFrame; }
-         else if (kind == BuildKind::Uv) { used = budget.uv; min_items = kMinNewDynUvPerFrame; max_items = kMaxNewDynUvPerFrame; }
+         const bool burst = burst_frames_left > 0u;
+         uint32_t used = budget.blas, min_items = kMinNewBlasPerFrame, max_items = burst ? kBurstMaxNewBlasPerFrame : kMaxNewBlasPerFrame;
+         if (kind == BuildKind::Tex) { used = budget.tex; min_items = kMinNewTexPerFrame; max_items = burst ? kBurstMaxNewTexPerFrame : kMaxNewTexPerFrame; }
+         else if (kind == BuildKind::Uv) { used = budget.uv; min_items = kMinNewDynUvPerFrame; max_items = burst ? kBurstMaxNewDynUvPerFrame : kMaxNewDynUvPerFrame; }
          if (used >= max_items) return false;
          if (!budget_per_frame || used < min_items) return true;
-         return budget.ns < kBuildBudgetNs && budget.bytes + bytes <= kBuildBudgetBytes;
+         const int64_t max_ns = burst ? kBurstBuildBudgetNs : kBuildBudgetNs;
+         const uint64_t max_bytes = burst ? kBurstBuildBudgetBytes : kBuildBudgetBytes;
+         return budget.ns < max_ns && budget.bytes + bytes <= max_bytes;
       }
 
       // Must be called immediately after WaitForAllocator(slot), BEFORE any BLAS/TLAS builds in that slot!
@@ -2943,7 +2956,7 @@ namespace DXR
 
       // Emits TLAS from current room_cache + persistent Slot 0 (skin_blas) + persistent Slot 1 (hair_blas)
       // Uses ALLOW_UPDATE + PERFORM_UPDATE refit when topology is unchanged, and reuses PreLight's cached static instance list in Reflections!
-      bool EmitTLAS(Device& dev, bool include_hair)
+      bool EmitTLAS(Device& dev, bool include_hair, bool require_static = false)
       {
          const bool was_tlas_valid = has_tlas;
          has_tlas = false;
@@ -3001,6 +3014,7 @@ namespace DXR
             cached_tlas_metas.clear();
             cached_skin_slot = -1;
             cached_hair_slot = -1;
+            cached_static_count = 0;
 
             // Persistent Slot 0: Dynamic Skinned Character Body BLAS (once built; mask 0x04 when active, 0x00 when empty)
             if (need_skin_slot)
@@ -3049,6 +3063,7 @@ namespace DXR
                d.AccelerationStructure = it->second.blas.gpu_va;
                cached_tlas_descs.push_back(d);
                cached_tlas_metas.push_back(ri.meta);
+               cached_static_count++;
                count++;
             }
 
@@ -3061,7 +3076,7 @@ namespace DXR
          }
 
          stat_tlas_instances = count;
-         if (count == 0)
+         if (count == 0 || (require_static && cached_static_count == 0))
          {
             prev_tlas_count = 0;
             tlas_refit_age = 0;
@@ -3174,13 +3189,25 @@ namespace DXR
       }
 
       // Updates BLAS cache & 360-degree room cache and builds/refits the per-frame PreLight TLAS
-      bool BuildTLAS(Device& dev, uint64_t frame_index, const float cam_pos[3], const std::vector<RecordedInstance>& frame_instances, const float* cam_w2p = nullptr)
+      bool BuildTLAS(Device& dev, uint64_t frame_index, const float cam_pos[3], const std::vector<RecordedInstance>& frame_instances, const float* cam_w2p = nullptr, bool scene_changed = false)
       {
          if (destroyed_overflow.exchange(false, std::memory_order_acq_rel))
             SafeFullCacheReset(dev);
          else
             RetireDestroyedBuffers(dev);
          if (!budget_per_frame) budget = {};
+         if (scene_changed)
+         {
+            burst_frames_left = 30u;
+            tlas_topology_dirty = true;
+            cached_tlas_valid = false;
+            prev_skin_verts = 0;
+            prev_hair_verts = 0;
+            prev_skin_topo_hash = 0;
+            prev_hair_topo_hash = 0;
+            skin_refit_age = 0;
+            hair_refit_age = 0;
+         }
 
          // Forget retained poses on teleport / map switch / cutscene shot change (> 2500 world units = 25 m jump).
          // BLASes and their attributes stay: a shot change usually shows the same room again on the next frame.
@@ -3243,6 +3270,10 @@ namespace DXR
                      missing_this_frame++;
                   }
                }
+               else
+               {
+                  missing_this_frame++;
+               }
             }
             if (auto ready_it = blas_cache.find(inst.key); ready_it != blas_cache.end() && !ready_it->second.failed && ready_it->second.blas.res)
             {
@@ -3278,20 +3309,21 @@ namespace DXR
          stat_static_blas = uint32_t(blas_cache.size());
          stat_missing_blas = missing_this_frame;
 
-         // Immediately evict transient moving rigid poses (seen <= 2 frames and gone) AND resting rigid objects that vanished
-         // while strictly inside the camera frustum (<25 m, >=8 consecutive unseen frames), while retaining off-screen bays 360 degrees!
+         // Evict old-floor geometry on scene_changed (even when floors are <25m apart!), transient moving rigid poses (6-frame grace),
+         // AND resting rigid objects that vanished strictly inside the camera frustum, while retaining off-screen bays 360 degrees!
          for (auto it = room_cache.begin(); it != room_cache.end();)
          {
-            const bool transient_moved = (it->second.seen_count <= 2 && frame_index > it->second.last_seen_frame + 1);
+            const bool stale_scene = (scene_changed && it->second.last_seen_frame != frame_index);
+            const bool transient_moved = (it->second.seen_count <= 2 && frame_index > it->second.last_seen_frame + 6);
             const bool ancient = (room_cache.size() > 1200 && frame_index > it->second.last_seen_frame + 300);
             bool vanished_in_view = false;
-            if (!transient_moved && !ancient && cam_w2p && frame_index > it->second.last_seen_frame + 7)
+            if (!stale_scene && !transient_moved && !ancient && cam_w2p && frame_index > it->second.last_seen_frame + 7)
             {
                auto bit = blas_cache.find(it->second.key);
                if (bit != blas_cache.end() && !bit->second.failed)
                   vanished_in_view = IsInstanceStrictlyInFrustum(bit->second, it->second.transform, cam_pos, cam_w2p);
             }
-            if (transient_moved || ancient || vanished_in_view)
+            if (stale_scene || transient_moved || ancient || vanished_in_view)
             {
                it = room_cache.erase(it);
                tlas_topology_dirty = true;
@@ -3345,7 +3377,7 @@ namespace DXR
          stat_inst_no_tex = no_tex_count;
          stat_inst_no_albedo = no_albedo_count;
 
-         return EmitTLAS(dev, false);
+         return EmitTLAS(dev, false, !frame_instances.empty());
       }
    };
 }

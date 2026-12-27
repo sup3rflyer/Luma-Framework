@@ -41,23 +41,31 @@ void KIDSToneCurveConstants(float type, out float A, out float B, out float CB, 
 	offset = low ? -0.0333 : -0.067;
 }
 
-// Smooth C1-continuous HDR continuation of the game's authored tone curve.
-// Starts lifting gently above a mid-high anchor (55% of SDR white) rather than a hard 75% cliff,
-// preserving exact dark/midtone SDR authoring while transitioning seamlessly into proportional HDR highlight light.
+// Smooth C2-continuous HDR continuation of the game's authored tone curve.
+// Anchors darks, skin, and midtones identically to SDR up to 68% linear SDR white (~0.84 gamma-encoded),
+// then transitions smoothly into proportional HDR highlight light.
 float3 KIDSToneCurveExtended(float3 color, float white, float type)
 {
-	static const float pivot_share = 0.55; // Gentle mid-high anchor in SDR-encoded domain (~27% display linear)
+	static const float pivot_share = 0.68; // Upper-mid anchor in linear tone-curve output (~0.84 gamma 2.2)
 	if (type >= 0.3) return max(color, 0.0) * white; // No curve, already proportional
+
+	// Extended Reinhard (type == 0) with white > 0 is already unbounded and C-infinity smooth;
+	// vanilla only clipped it because the 8-bit render target saturated at 1.0.
+	if (type == 0.0 && white > 0.0)
+	{
+		color = max(color, 0.0);
+		return color * (color * white + 1.0) / (color + 1.0);
+	}
 
 	const float safe_white = max(white, 1e-4);
 	float clip_value = 1.0, pivot, end, slope;
-	if (type == 0.0) // color * (color * white + 1) / (color + 1)
+	if (type == 0.0) // Bounded Reinhard x / (x + 1) when white <= 0
 	{
-		const float2 value = float2(pivot_share, 1.0) * clip_value;
-		const float2 inputs = 2.0 * value / (sqrt((1.0 - value) * (1.0 - value) + 4.0 * max(white, 0.0) * value) + 1.0 - value + 1e-6);
-		pivot = inputs.x;
-		end = inputs.y;
-		slope = (white * pivot * (pivot + 2.0) + 1.0) / max((pivot + 1.0) * (pivot + 1.0), 1e-6);
+		const float2 value = float2(pivot_share, 0.95);
+		clip_value = 0.95;
+		pivot = value.x / max(1.0 - value.x, 1e-5);
+		end = value.y / max(1.0 - value.y, 1e-5);
+		slope = 1.0 / max((pivot + 1.0) * (pivot + 1.0), 1e-6);
 	}
 	else
 	{

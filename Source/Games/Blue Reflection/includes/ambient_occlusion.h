@@ -55,13 +55,20 @@ namespace AmbientOcclusion
          com_ptr<ID3D11RenderTargetView> rtv;
          com_ptr<ID3D11ShaderResourceView> stencil;
       };
+      struct MicroTarget
+      {
+         com_ptr<ID3D11ShaderResourceView> srv;
+         com_ptr<ID3D11RenderTargetView> rtv;
+      };
       Pyramid pyramids[3]; // Distance, normal, light
       Layer layers[2];
-      UINT width = 0, height = 0; // Of the full resolution
+      MicroTarget micro_depth, micro_ao; // Half-res depth snapshot + micro-contact AO (pure Graphics PS, ~10 MB)
+      UINT width = 0, height = 0; // Of the full resolution (full AO pyramids)
+      UINT micro_width = 0, micro_height = 0; // Of the full resolution (contact_only micro targets)
       Target albedo, ambient, depth;
       com_ptr<ID3D11Buffer> game_constants, fallback_constants, settings;
       UINT game_constants_size = 0;
-      com_ptr<ID3D11BlendState> merge, contact_merge;
+      com_ptr<ID3D11BlendState> merge, contact_merge, no_blend;
       com_ptr<ID3D11DepthStencilState> no_depth;
       uint32_t frame = 0;
       UINT paused = 0;
@@ -78,6 +85,8 @@ namespace AmbientOcclusion
       native_shaders_definitions.emplace(CompileTimeStringHash("BR AO Filter 1"), ShaderDefinition{ "Luma_BR_AOFilter", compute, nullptr, "main", { { "LAST", "0" } } });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR AO Filter 2"), ShaderDefinition{ "Luma_BR_AOFilter", compute, nullptr, "main", { { "LAST", "1" } } });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR AO Apply"), ShaderDefinition{ "Luma_BR_AOApply", reshade::api::pipeline_subobject_type::pixel_shader });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR AO MicroPrep"), ShaderDefinition{ "Luma_BR_AOApply", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "main", { { "MICRO_PREP", "1" } } });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR AO MicroHalf"), ShaderDefinition{ "Luma_BR_AOApply", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "main", { { "MICRO_HALF", "1" } } });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR AO ContactOnly"), ShaderDefinition{ "Luma_BR_AOApply", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "main", { { "CONTACT_ONLY", "1" } } });
    }
 
@@ -219,11 +228,14 @@ namespace AmbientOcclusion
       blend.RenderTarget[1] = { TRUE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL };
       state.merge = nullptr;
       state.contact_merge = nullptr;
+      state.no_blend = nullptr;
       state.no_depth = nullptr;
       if (FAILED(device->CreateBlendState(&blend, &state.merge))) return false;
       D3D11_BLEND_DESC contact_blend = {};
       contact_blend.RenderTarget[0] = { TRUE, D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALPHA };
       if (FAILED(device->CreateBlendState(&contact_blend, &state.contact_merge))) return false;
+      const D3D11_BLEND_DESC plain_blend = CD3D11_BLEND_DESC(CD3D11_DEFAULT());
+      if (FAILED(device->CreateBlendState(&plain_blend, &state.no_blend))) return false;
       CD3D11_DEPTH_STENCIL_DESC depth{ CD3D11_DEFAULT() };
       depth.DepthEnable = FALSE;
       if (FAILED(device->CreateDepthStencilState(&depth, &state.no_depth))) return false;
@@ -263,6 +275,32 @@ namespace AmbientOcclusion
       return true;
    }
 
+   inline bool EnsureMicroTargets(ID3D11Device* device, DeviceState& state, UINT width, UINT height)
+   {
+      if (state.micro_width == width && state.micro_height == height && state.micro_depth.srv && state.micro_ao.srv) return true;
+      state.micro_width = state.micro_height = 0;
+      state.micro_depth = {};
+      state.micro_ao = {};
+      const UINT half_w = (width + 1u) / 2u, half_h = (height + 1u) / 2u;
+      com_ptr<ID3D11Texture2D> dtex, atex;
+      const CD3D11_TEXTURE2D_DESC ddesc(DXGI_FORMAT_R32_FLOAT, half_w, half_h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+      const CD3D11_TEXTURE2D_DESC adesc(DXGI_FORMAT_R8_UNORM, half_w, half_h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+      if (FAILED(device->CreateTexture2D(&ddesc, nullptr, &dtex))
+          || FAILED(device->CreateShaderResourceView(dtex.get(), nullptr, &state.micro_depth.srv))
+          || FAILED(device->CreateRenderTargetView(dtex.get(), nullptr, &state.micro_depth.rtv))
+          || FAILED(device->CreateTexture2D(&adesc, nullptr, &atex))
+          || FAILED(device->CreateShaderResourceView(atex.get(), nullptr, &state.micro_ao.srv))
+          || FAILED(device->CreateRenderTargetView(atex.get(), nullptr, &state.micro_ao.rtv)))
+      {
+         state.micro_depth = {};
+         state.micro_ao = {};
+         return false;
+      }
+      state.micro_width = width;
+      state.micro_height = height;
+      return true;
+   }
+
    // Our view of a texture that the lighting pass reads: to draw into it, or of its stencil
    inline bool GetTarget(ID3D11Device* device, ID3D11ShaderResourceView* srv, DeviceState::Target& target, bool stencil, UINT width, UINT height)
    {
@@ -299,11 +337,15 @@ namespace AmbientOcclusion
    {
       if (!CreateStates(device, state)) return false;
       Shaders shaders;
-      com_ptr<ID3D11PixelShader> contact_ps;
+      com_ptr<ID3D11PixelShader> micro_prep_ps, micro_half_ps, contact_ps;
       if (contact_only)
       {
-         contact_ps = FindPixelShader(device_data, CompileTimeStringHash("BR AO ContactOnly"));
-         if (!contact_ps) return false;
+         const std::shared_lock lock(s_mutex_shader_objects);
+         const auto& ps_map = device_data.native_pixel_shaders;
+         if (const auto it = ps_map.find(CompileTimeStringHash("BR AO MicroPrep")); it != ps_map.end()) micro_prep_ps = it->second;
+         if (const auto it = ps_map.find(CompileTimeStringHash("BR AO MicroHalf")); it != ps_map.end()) micro_half_ps = it->second;
+         if (const auto it = ps_map.find(CompileTimeStringHash("BR AO ContactOnly")); it != ps_map.end()) contact_ps = it->second;
+         if (!micro_prep_ps || !micro_half_ps || !contact_ps) return false;
       }
       else
       {
@@ -344,22 +386,49 @@ namespace AmbientOcclusion
 
       if (contact_only)
       {
+         if (!EnsureMicroTargets(device, state, desc.Width, desc.Height)) return false;
          DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
          graphics_state.Cache(context, device_data.uav_max_count);
          context->OMSetRenderTargets(0, nullptr, nullptr); // Unbind depth/albedo/ambient before reading depth+stencil and multiplying albedo.a + ambient.a
+
          ID3D11ShaderResourceView* scene[input_count] = {};
          scene[0] = inputs[0].get();            // t4: sDepth
          scene[3] = inputs[3].get();            // t7: sGBuf2 (full-res normal)
          scene[4] = state.depth.stencil.get();  // t8: sStencil
-         ID3D11RenderTargetView* const targets[2] = { state.albedo.rtv.get(), state.ambient.rtv.get() };
+         ID3D11ShaderResourceView* const null_srvs2[2] = {};
+         const D3D11_VIEWPORT half_vp = { 0.f, 0.f, float(width), float(height), 0.f, 1.f };
+
+         // Pure Graphics-Queue Pass 1 & 2 (1920x1080): zero Compute context switches so D3D12 Async Compute (DXR PreLight) overlaps freely!
+         context->PSSetShaderResources(0, 2, null_srvs2);
          context->PSSetShaderResources(first_input, input_count, scene);
-         context->OMSetRenderTargets(2, targets, nullptr);
-         context->OMSetBlendState(state.contact_merge.get(), nullptr, 0xFFFFFFFF);
-         context->OMSetDepthStencilState(state.no_depth.get(), 0);
-         context->RSSetViewports(1, &viewport);
          context->PSSetConstantBuffers(0, 3, buffers);
+         context->OMSetBlendState(state.no_blend.get(), nullptr, 0xFFFFFFFF);
+         context->OMSetDepthStencilState(state.no_depth.get(), 0);
+         context->RSSetViewports(1, &half_vp);
+
+         ID3D11RenderTargetView* rtv0 = state.micro_depth.rtv.get();
+         context->OMSetRenderTargets(1, &rtv0, nullptr);
+         context->PSSetShader(micro_prep_ps.get(), nullptr, 0);
+         (*original_draw)();
+
+         rtv0 = state.micro_ao.rtv.get();
+         context->OMSetRenderTargets(1, &rtv0, nullptr);
+         ID3D11ShaderResourceView* md_srv = state.micro_depth.srv.get();
+         context->PSSetShaderResources(0, 1, &md_srv);
+         context->PSSetShader(micro_half_ps.get(), nullptr, 0);
+         (*original_draw)();
+
+         // Pass 3 (Full-res PS): depth-plane bilateral upsample of micro-AO + hybrid full/half-res contact shadow march
+         ID3D11RenderTargetView* const targets[2] = { state.albedo.rtv.get(), state.ambient.rtv.get() };
+         context->OMSetRenderTargets(2, targets, nullptr);
+         ID3D11ShaderResourceView* const micro_srvs[2] = { state.micro_ao.srv.get(), state.micro_depth.srv.get() };
+         context->PSSetShaderResources(0, 2, micro_srvs);
+         context->OMSetBlendState(state.contact_merge.get(), nullptr, 0xFFFFFFFF);
+         context->RSSetViewports(1, &viewport);
          context->PSSetShader(contact_ps.get(), nullptr, 0);
          (*original_draw)();
+
+         context->PSSetShaderResources(0, 2, null_srvs2);
          context->OMSetRenderTargets(0, nullptr, nullptr);
          graphics_state.Restore(context);
          draws++;

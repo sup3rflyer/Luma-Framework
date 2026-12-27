@@ -64,7 +64,10 @@ void main(uint3 id : SV_DispatchThreadID)
    float3 origin = worldPos + worldN * originBias;
 
    uint frameIdx = uint(litCol0.w);
+   // Full 4 spp on history-reset frames (cuts/floor changes) so frame 0 starts noise-free with zero steady-state cost;
+   // steady-state: 2 spp on close-up characters (<5.5 m), 1 stratified ray + sun reservoir ray on environment.
    uint spp = clamp(uint(jitterAndMisc.w), 1u, 4u);
+   if (jitterAndMisc.z > 0.5 && (!isChara || camDist > 550.0)) spp = 1u;
    float sunLen2 = dot(litDir0.xyz, litDir0.xyz);
    float3 sunDir = sunLen2 > 1e-6 ? (-litDir0.xyz * rsqrt(sunLen2)) : float3(0.0, 1.0, 0.0);
    float sunLum = dot(max(litCol0.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
@@ -99,19 +102,20 @@ void main(uint3 id : SV_DispatchThreadID)
    float4 sunPickDir = 0.0; // xyz = ray direction, w = direction weight the sun adds
    float2 sunPickLum = 0.0; // x = luminance, y = white character luminance
 
-   // Bounce rays are traced in two legs. The near leg runs for every sample and settles everything AO and the bent normal depend on (they end at
-   // 220 units). Samples that find nothing within 1000 units share ONE far leg, picked at random and weighted by their number: it only decides
-   // which distant surface or how much sky they see. Rays crossing the far leaf cards of a forest were a quarter of this pass.
-   const float nearTMax = 1000.0;
+   // When spp >= 2, split rays into near (0..1000) + 1 shared far leg (1000..2200) to amortize distant forest traversal.
+   // When spp == 1, trace 0..2000 in ONE single TraceRayInline (zero second TLAS traversal!).
+   const bool useSplitLeg = (spp >= 2u);
+   const float nearTMax = useSplitLeg ? 1000.0 : 2000.0;
    const float nearTMin = clamp(camDist * 0.0008, 0.5, 10.0);
    int insideSolid = -1; // Not looked up yet
    float3 farDir = 0.0;
    float farCount = 0.0;
    float farRnd = DXR_Rand2(id.xy, frameIdx, 67u).x;
 
-   [loop] for (uint s = 0; s <= spp; s++)
+   const uint loopEnd = useSplitLeg ? spp : (spp - 1u);
+   [loop] for (uint s = 0; s <= loopEnd; s++)
    {
-      const bool farLeg = s == spp;
+      const bool farLeg = useSplitLeg && (s == spp);
       if (farLeg && farCount < 0.5) break;
       const float w = farLeg ? farCount : 1.0; // How many samples this leg stands for
       float2 rnd = DXR_Rand2(id.xy, frameIdx, s + 31u);
@@ -121,7 +125,7 @@ void main(uint3 id : SV_DispatchThreadID)
       ray.Origin = origin;
       ray.Direction = dir;
       ray.TMin = farLeg ? nearTMax : nearTMin;
-      ray.TMax = farLeg ? 2800.0 : nearTMax;
+      ray.TMax = farLeg ? 2200.0 : nearTMax;
 
       // Solid static geometry (~95%) is hardware-opaque and never enters the loop. Leaf and fence cards are alpha-tested, at a coarse
       // mip because a bounce ray stands for a wide cone; characters only get their self-overlap filtering there.
@@ -135,9 +139,11 @@ void main(uint3 id : SV_DispatchThreadID)
          RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
          q.TraceRayInline(gTLAS, RAY_FLAG_NONE, 0xFF, ray);
          uint alphaTests = 0u;
+         // Wide diffuse hemisphere cones through dense forest canopies saturate quickly; 12 leaf cards is >99% solid canopy
+         const uint kGiMaxAlphaTests = 12u;
          while (q.Proceed())
          {
-            if (alphaTests >= DXR_MAX_ALPHA_TESTS)
+            if (alphaTests >= kGiMaxAlphaTests)
             {
                q.Abort(); // Keeps the closest hit so far
                break;
@@ -147,7 +153,7 @@ void main(uint3 id : SV_DispatchThreadID)
             uint cInst = q.CandidateInstanceID();
             // Skip tight character cloth/body self-overlaps (sailor blouse hem/sleeves/Reflector ruffles over inner torso)
             if (isChara && (ct < 14.0 || !q.CandidateTriangleFrontFace()) && tInstMeta[cInst].albedoAndFlags.a > 0.5) continue;
-            if (DXR_CandidateIsSolid(tInstMeta, tTriAttr, tDynSubmeshes, cInst, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), DXR_CutoutMip(ct, 0.02, 2.5), alphaTests))
+            if (DXR_CandidateIsSolid(tInstMeta, tTriAttr, tDynSubmeshes, cInst, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), DXR_CutoutMip(ct, 0.03, 3.0), alphaTests))
                q.CommitNonOpaqueTriangleHit();
          }
          if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -165,7 +171,7 @@ void main(uint3 id : SV_DispatchThreadID)
       float skyAlign = saturate(dir.y * 0.30 + 0.70);
       float wDirAO = lerp(0.06, 1.0, keyAlign * keyAlign * keyAlign) * skyAlign;
 
-      if (!hit && !farLeg)
+      if (!hit && !farLeg && useSplitLeg)
       {
          // Open for at least 1000 units: unoccluded. Its light comes from the far leg
          aoSum += 1.0;
@@ -211,14 +217,17 @@ void main(uint3 id : SV_DispatchThreadID)
          const bool contact = !hitFront && hitT < 34.0 && insideSolid == 1;
          const float aoT = contact ? 0.0 : hitT; // The near side is what covers the surface
          float backfaceAtten = (hitFront || contact) ? 1.0 : smoothstep(16.0, 34.0, hitT);
-         // Two-scale physical geometric RTAO (tight contact spread so hovering books & pinned papers stay crisp without wide halos):
-         float occFine = pow(1.0 - smoothstep(5.0, 52.0, aoT), 1.55) * horizonW * backfaceAtten * 0.68;
-         float occRoom = (1.0 - smoothstep(52.0, 220.0, hitT)) * 0.36 * smoothstep(0.12, 0.32, nDotDir);
-         float occ = saturate(max(occFine, occRoom));
+         // Contact + local room AO (5..160 cm) goes to gi.a (GBuffer0.a -> affects direct sun too, so keep it tight so sunbeams stay crisp!).
+         // Full three-scale contact + room + macro sky-enclosure occlusion (5..1000 cm) goes to sunDirAO (t9.rgb ambientScale ONLY ->
+         // genuinely removes flat ambient in corners, ceilings, undersides, overhangs, and deep hallways without dimming direct sunlight!).
+         float occFine = pow(1.0 - smoothstep(5.0, 52.0, aoT), 1.50) * horizonW * backfaceAtten * 0.82;
+         float occLocal = (1.0 - smoothstep(45.0, 160.0, hitT)) * 0.34 * smoothstep(0.14, 0.34, nDotDir);
+         float occ = saturate(max(occFine, occLocal));
          float vis = 1.0 - occ;
-         // Tighter directional sun/sky-hemisphere ambient shade so furniture & props sculpt cleanly away from windows/sun
-         float occDirFine = pow(1.0 - smoothstep(6.0, 105.0, aoT), 1.40) * horizonW * backfaceAtten * 0.78;
-         float visDir = 1.0 - saturate(max(occDirFine, occRoom));
+         float occDirFine = pow(1.0 - smoothstep(6.0, 115.0, aoT), 1.35) * horizonW * backfaceAtten * 0.90;
+         float occDirRoom = pow(1.0 - smoothstep(45.0, 340.0, hitT), 1.15) * 0.62 * smoothstep(0.12, 0.34, nDotDir);
+         float occDirMacro = (1.0 - smoothstep(220.0, 1000.0, hitT)) * 0.46 * smoothstep(0.10, 0.30, nDotDir);
+         float visDir = 1.0 - saturate(max(occDirFine, max(occDirRoom, occDirMacro)));
          if (!farLeg)
          {
             aoSum += vis;
@@ -307,7 +316,8 @@ void main(uint3 id : SV_DispatchThreadID)
                   if (wSum > 0.05)
                   {
                      float edgeDist = min(min(puv.x, 1.0 - puv.x), min(puv.y, 1.0 - puv.y));
-                     prevWeight = smoothstep(0.003, 0.04, edgeDist) * saturate(wSum);
+                     float prevRamp = (prevJitterMisc.z > 0.001) ? saturate(prevJitterMisc.z) : 1.0;
+                     prevWeight = smoothstep(0.003, 0.04, edgeDist) * saturate(wSum) * prevRamp;
                      if (prevWeight >= 0.97) prevWeight = 1.0;
                      prevRad = radSum / wSum;
                      float lum = dot(prevRad, float3(0.2126, 0.7152, 0.0722));
@@ -315,6 +325,12 @@ void main(uint3 id : SV_DispatchThreadID)
                      float sat = chroma / max(lum, 1e-4);
                      // Only boost true COLORED HDR emissives (crystals, portals, spells, flowers); never boost white flashes or sunlit white dresses/stone!
                      float vivid = smoothstep(0.22, 0.50, sat);
+                     // Suppress baseline shaded-wall ambient in prevRad so shaded surfaces don't double-count vanilla t9.rgb or feedback-loop,
+                     // while preserving 100% of direct-sunlit bounce & vivid colored emissives!
+                     float ambBaseLum = max(dot(ambCol.rgb, float3(0.2126, 0.7152, 0.0722)) * 0.65, 0.095);
+                     float bounceExcess = max(lerp(0.10, 1.0, smoothstep(ambBaseLum * 0.85, ambBaseLum * 3.20, lum)), vivid * 0.78);
+                     prevRad *= bounceExcess;
+                     lum *= bounceExcess;
                      float emissiveBoost = 1.0 + smoothstep(1.15, 4.5, lum) * 0.90 * vivid;
                      prevRad *= emissiveBoost;
                      float lum2 = lum * emissiveBoost;
@@ -345,7 +361,7 @@ void main(uint3 id : SV_DispatchThreadID)
                albedo = DXR_SampleBindlessAlbedo(hitMeta.geoInfo.y, hitTexUV, 4.0, albedo);
             }
 
-            offRad = albedo * (ambCol.rgb * 0.48 + bounceFillCol * 0.25);
+            offRad = albedo * (ambCol.rgb * 0.14 + bounceFillCol * 0.08);
             sunRad = albedo * (bounceSunCol * (0.78 * (1.0 - prevWeight) * distAtten));
          }
 
@@ -396,11 +412,21 @@ void main(uint3 id : SV_DispatchThreadID)
       }
       else
       {
-         // Ray escaped through open windows or outdoor sky: directional cool daylight fill + atmospheric sun glow
+         // Ray escaped to sky: in single-pass mode (!useSplitLeg), also credit AO & bent normal here since we didn't take the split early-out
+         if (!useSplitLeg)
+         {
+            aoSum += 1.0;
+            sunAoSum += wDirAO;
+            sunAoWSum += wDirAO;
+            bentSum += dir;
+            bentWSum += 1.0;
+         }
+         // Ray escaped through open windows or outdoor sky: vanilla t9.rgb already provides base sky cubemap
+         // (modulated by our occlusion in ambientScale), so add only subtle directional sun-horizon glow — no sky double-counting!
          float skyUp = saturate(dir.y * 0.65 + 0.35);
          float sunGlow = pow(saturate(dot(dir, sunDir)), 4.0);
-         float3 skyCol = (ambCol.rgb * 0.76 + bounceFillCol * 0.38 + bounceSunCol * (0.24 * sunGlow)) * skyUp;
-         float3 rayRad = skyCol * 0.48;
+         float3 skyCol = (ambCol.rgb * 0.18 + bounceFillCol * 0.12 + bounceSunCol * (0.30 * sunGlow)) * skyUp;
+         float3 rayRad = skyCol * 0.22;
          giSum += rayRad * w;
          float rayLum = dot(max(rayRad, 0.0), float3(0.2126, 0.7152, 0.0722));
          totLumSum += rayLum * w;
@@ -412,15 +438,15 @@ void main(uint3 id : SV_DispatchThreadID)
 
    // The sample is picked in proportion to the sunlight it could add, so the pixel gets the same expected value as one sun ray per sample,
    // never exceeds the fully lit sum (no fireflies), and is unchanged when only one sample needs the ray.
-   if (sunPickSum > 0.0)
+   if (sunPickSum > 0.0 && sunLum > 0.02)
    {
       RayDesc sray;
       sray.Origin = sunPickPos + sunDir * 2.0;
       sray.Direction = sunDir;
       sray.TMin = 0.5;
-      sray.TMax = 10000.0;
+      sray.TMax = 2600.0;
       float sunBlockerT;
-      if (!DXR_SunRayBlocked(gTLAS, tInstMeta, tTriAttr, tDynSubmeshes, sray, RAY_FLAG_NONE, 0.0035, 2.5, sunBlockerT))
+      if (!DXR_SunRayBlocked(gTLAS, tInstMeta, tTriAttr, tDynSubmeshes, sray, RAY_FLAG_NONE, 0.008, 3.5, sunBlockerT, 8u))
       {
          giSum += sunPickRad * sunPickSum;
          totLumSum += sunPickSum;

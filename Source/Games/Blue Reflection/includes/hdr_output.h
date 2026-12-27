@@ -412,7 +412,6 @@ namespace HDROutput
       case 0x60CE6F46u:  // ipushading (7x7 Gaussian menu bg blur)
       case 0xBFA9A843u:  // PostEffectMonotone (full)
       case 0x794A5AD0u:  // PostEffectMonotone (weighted)
-      case 0x857D9C94u:  // PostEffectHue (HSV shift, maps 0 -> 0)
          return true;
       default: return false;
       }
@@ -432,6 +431,7 @@ namespace HDROutput
       case 0x1C2438E9u: // PostEffectSepia weighted
       case 0x893C5548u: // PostEffectSepiaOld
       case 0xE04C71AEu: // PostEffectTexFilter (overlay texture)
+      case 0x857D9C94u: // PostEffectHue (nonlinear HSV rotation)
       case 0x87D8D283u: // Standalone FXAA
       case 0x7894FC68u: // Standalone Gamma
       case 0xFE8EB355u: // PostEffectVitaHDR (gamma)
@@ -481,13 +481,15 @@ namespace HDROutput
 
    inline bool IsActive()
    {
-      return enabled && cb_luma_global_settings.DisplayMode == DisplayModeType::HDR && cb_luma_global_settings.GameSettings.HDRHighlights > 0.f;
+      if (!enabled || cb_luma_global_settings.DisplayMode != DisplayModeType::HDR) return false;
+      return cb_luma_global_settings.GameSettings.HDRHighlights > 0.f
+         || std::fabs(cb_luma_global_settings.ScenePaperWhite - cb_luma_global_settings.UIPaperWhite) > 0.5f;
    }
 
    // Light sources glow
    inline bool HasGlow()
    {
-      return IsActive() && cb_luma_global_settings.GameSettings.HDREffects > 0.f;
+      return IsActive() && cb_luma_global_settings.GameSettings.HDRHighlights > 0.f && cb_luma_global_settings.GameSettings.HDREffects > 0.f;
    }
 
    inline void RegisterShaders()

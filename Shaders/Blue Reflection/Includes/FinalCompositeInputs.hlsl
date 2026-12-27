@@ -57,19 +57,28 @@ Texture2D<float4> smplStar_Tex : register(t10);
 Texture2D<float4> smplFlare_Tex : register(t11);
 Texture2D<float4> smplLightShaftLinWork2_Tex : register(t12);
 
-// Color scale, saturation and vignette, the last steps before the tone curve
-float3 Grade(float3 color, float2 uv)
+// Vignette scalar depends only on UV — compute once per pixel and reuse across GradeWithVignette() calls!
+float GradeVignette(float2 uv)
 {
-	color *= vColorScale;
-	color = lerp(dot(color, float3(0.29891, 0.58661, 0.11448)), color, vSaturationScale);
-
-	// Vignette
 	const float2 fromCenter = uv * vScreenSize - vSpotParams.xy;
 	const float distance2 = dot(fromCenter, fromCenter);
 	const float outside = sqrt(distance2) - vSpotParams.z;
 	const float spot = outside <= 0.0 ? 1.0 : saturate(vSpotParams.w / outside);
 	const float limb = fLimbDarkening / (distance2 + fLimbDarkening);
-	return color * (1.0 - fLimbDarkeningWeight) + color * limb * limb * spot * fLimbDarkeningWeight;
+	return (1.0 - fLimbDarkeningWeight) + limb * limb * spot * fLimbDarkeningWeight;
+}
+
+float3 GradeWithVignette(float3 color, float vignette)
+{
+	color *= vColorScale;
+	color = lerp(dot(color, float3(0.29891, 0.58661, 0.11448)), color, vSaturationScale);
+	return color * vignette;
+}
+
+// Color scale, saturation and vignette, the last steps before the tone curve
+float3 Grade(float3 color, float2 uv)
+{
+	return GradeWithVignette(color, GradeVignette(uv));
 }
 
 #endif // BR_FINAL_COMPOSITE_INPUTS_HLSL

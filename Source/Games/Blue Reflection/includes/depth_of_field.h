@@ -105,6 +105,8 @@ namespace DepthOfField
       std::map<ID3D11DepthStencilState*, std::pair<com_ptr<ID3D11DepthStencilState>, com_ptr<ID3D11DepthStencilState>>> translucent_less_depth_states;
       UINT translucent_depth_w = 0, translucent_depth_h = 0;
       DXGI_FORMAT translucent_depth_tex_fmt = DXGI_FORMAT_UNKNOWN, translucent_depth_dsv_fmt = DXGI_FORMAT_UNKNOWN;
+      ID3D11Resource* translucent_depth_src = nullptr;
+      bool translucent_depth_synced = false;
       float scale = 0.f;          // In "settings"
       float last_bokeh = -1.f;    // In "settings"
       float last_hex = -1.f;      // In "settings"
@@ -384,10 +386,21 @@ namespace DepthOfField
       context->PSSetShader(op_ps, nullptr, 0);
       (*original_draw)();
 
-      // Pass 2: copy updated scene depth to private buffer, draw sheer cape with DepthWrite=ALL & DepthFunc=LESS
-      // so overlapping cape layers self-occlude identically to vanilla, Early-Z rejects Pass-1 opaque pixels,
-      // and DoF's main scene depth stays unmodified!
-      context->CopyResource(state.translucent_depth.get(), depth_tex.get());
+      // Pass 2: ensure private translucent depth has all prior scene depth + Pass-1 opaque trim without repeating
+      // 33 MB 4K depth copies on consecutive 0x8706CDC6 draws (runs 1 full CopyResource per contiguous run, then
+      // tiny ~3 us depth-only sync of Pass-1 opaque trim into translucent_depth_dsv for draws 2..N!).
+      if (!state.translucent_depth_synced || state.translucent_depth_src != depth_tex.get())
+      {
+         context->CopyResource(state.translucent_depth.get(), depth_tex.get());
+         state.translucent_depth_src = depth_tex.get();
+         state.translucent_depth_synced = true;
+      }
+      else
+      {
+         context->OMSetRenderTargets(0, nullptr, state.translucent_depth_dsv.get());
+         context->PSSetShader(op_ps, nullptr, 0);
+         (*original_draw)();
+      }
       context->OMSetRenderTargets(1, &rtv_raw, state.translucent_depth_dsv.get());
       if (pass2_dss != dss.get()) context->OMSetDepthStencilState(pass2_dss, stencil_ref);
       context->PSSetShader(sh_ps, nullptr, 0);
@@ -754,6 +767,8 @@ namespace DepthOfField
       state.star_merge_width = state.star_merge_height = 0;
       state.has_amount = false;
       state.last_translucent_near_z = -1.f;
+      state.translucent_depth_src = nullptr;
+      state.translucent_depth_synced = false;
    }
 
    inline void OnPresent(DeviceState& state)

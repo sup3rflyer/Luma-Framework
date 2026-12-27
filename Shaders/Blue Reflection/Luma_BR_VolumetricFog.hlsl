@@ -73,7 +73,7 @@ float VolIGN(float2 p)
 }
 
 // =============================================================================
-// PASS 1: Half-res 5x5 depth-aware bilateral blur of volumetric buffer
+// PASS 1: Half-res 13-tap +-2 isotropic diamond depth-aware bilateral blur of volumetric buffer
 // =============================================================================
 #if VOL_PASS == 1
 
@@ -91,14 +91,14 @@ float4 main(float4 pos : SV_Position) : SV_Target0
   const float4 c = sVolRaw.Load(int3(clamp(center, int2(0, 0), maxP), 0));
   const float z0 = c.z;
   const bool sky0 = (z0 > 40000.0);
-  const float zSigma = max(z0 * 0.055, 10.0);
+  const float invZSigmaLog2 = -1.44269504 / max(z0 * 0.055, 10.0);
 
   float2 sum = c.xy;
   float wSum = 1.0;
 
-  [unroll] for (int dy = -2; dy <= 2; dy++)
+  [unroll] for (int dy = -1; dy <= 1; dy++)
   {
-    [unroll] for (int dx = -2; dx <= 2; dx++)
+    [unroll] for (int dx = -1; dx <= 1; dx++)
     {
       if (dx == 0 && dy == 0) continue;
       const int2 sp = clamp(center + int2(dx, dy), int2(0, 0), maxP);
@@ -106,8 +106,8 @@ float4 main(float4 pos : SV_Position) : SV_Target0
       const bool skyS = (s.z > 40000.0);
       if (skyS != sky0) continue;
       const float d2 = float(dx * dx + dy * dy);
-      const float wSpatial = exp(-d2 * 0.195); // sigma ~ 1.6 px at half-res
-      const float wDepth = sky0 ? 1.0 : exp(-abs(s.z - z0) / zSigma);
+      const float wSpatial = exp2(d2 * (-0.32 * 1.44269504));
+      const float wDepth = sky0 ? 1.0 : exp2(abs(s.z - z0) * invZSigmaLog2);
       const float w = wSpatial * wDepth;
       sum += s.xy * w;
       wSum += w;
@@ -246,7 +246,7 @@ float4 main(float4 pos : SV_Position, float4 tc0 : TEXCOORD0) : SV_Target0
 
   // March up to 48 m (covers entire school corridors, classrooms, courtyards, and near rooftop structures)
   static const float kMaxMarchDist = 4800.0;
-  static const int kSteps = 32;
+  static const int kSteps = 14;
   const float marchEnd = min(viewDist, kMaxMarchDist);
 
   if (marchEnd < 20.0)
@@ -263,6 +263,7 @@ float4 main(float4 pos : SV_Position, float4 tc0 : TEXCOORD0) : SV_Target0
 
   // Compute scene mean extinction rate per cm so volumetric beam attenuation tracks room haze
   const float extRate = clamp(fog.x * length(Scat[0].xyz) * 0.40, 0.0, 0.00045);
+  const float negExtLog2 = -(extRate + 0.00028) * 1.44269504;
 
   const CascadeRays rays = GetCascadeRays(camPos, rayPerZ);
 
@@ -280,7 +281,7 @@ float4 main(float4 pos : SV_Position, float4 tc0 : TEXCOORD0) : SV_Target0
 
     // 2) Volumetric sunbeam air-dust integration (gently ramps in from 1.6 m so Hinako close-ups stay crystal clear)
     const float beamNear = smoothstep(160.0, 480.0, d);
-    const float beamTrans = exp(-d * (extRate + 0.00028)); // Soft attenuation across ~35 m
+    const float beamTrans = exp2(d * negExtLog2); // Soft attenuation across ~35 m
     const float wBeam = beamNear * beamTrans * dt * rayLenPerZ;
 
     // Steps close to the camera count for neither of the two
@@ -351,7 +352,7 @@ float2 SampleVolumetricBilateral(float2 screenPos, float viewDist)
   const float2 f = saturate(halfCoord - float2(base));
   const int2 maxP = int2(halfSizeAndInv.xy) - 1;
   const bool sky0 = (viewDist > 40000.0);
-  const float zSigma = max(viewDist * 0.05, 8.0);
+  const float invZSigmaLog2 = -1.44269504 / max(viewDist * 0.05, 8.0);
 
   float2 sum = 0.0;
   float wSum = 0.0;
@@ -367,7 +368,7 @@ float2 SampleVolumetricBilateral(float2 screenPos, float viewDist)
     if (dz < bestDz) { bestDz = dz; nearest = v.xy; }
     const bool skyS = (v.z > 40000.0);
     const float wBilin = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
-    const float wDepth = (skyS != sky0) ? 0.0 : (sky0 ? 1.0 : exp(-dz / zSigma));
+    const float wDepth = (skyS != sky0) ? 0.0 : (sky0 ? 1.0 : exp2(dz * invZSigmaLog2));
     const float w = wBilin * wDepth;
     sum += v.xy * w;
     wSum += w;

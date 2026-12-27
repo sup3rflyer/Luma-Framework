@@ -137,7 +137,7 @@ bool DXR_CandidateIsSolid(StructuredBuffer<DXRInstanceMeta> instMeta, Structured
 // Any-hit ray toward the sun that passes through the gaps between leaves. Returns whether something blocks it, and how far away that is.
 // "extraRayFlags" = RAY_FLAG_FORCE_OPAQUE makes every card solid and reads none of the buffers
 bool DXR_SunRayBlocked(RaytracingAccelerationStructure tlas, StructuredBuffer<DXRInstanceMeta> instMeta, StructuredBuffer<DXRTriAttr> triAttr,
-   StructuredBuffer<DXRSubmeshMeta> dynSubmeshes, RayDesc ray, uint extraRayFlags, float mipSpread, float maxMip, out float blockerT)
+   StructuredBuffer<DXRSubmeshMeta> dynSubmeshes, RayDesc ray, uint extraRayFlags, float mipSpread, float maxMip, out float blockerT, uint maxAlphaTests = DXR_MAX_ALPHA_TESTS)
 {
    // Mask 0x05 = static geometry (0x01, grass and leaf cards included) + characters and swaying trees (0x04)
    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
@@ -145,7 +145,7 @@ bool DXR_SunRayBlocked(RaytracingAccelerationStructure tlas, StructuredBuffer<DX
    uint alphaTests = 0u;
    while (q.Proceed())
    {
-      if (alphaTests >= DXR_MAX_ALPHA_TESTS)
+      if (alphaTests >= maxAlphaTests)
       {
          q.Abort();
          break;

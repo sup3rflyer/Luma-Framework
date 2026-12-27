@@ -329,6 +329,7 @@ namespace GpuProfiler
       uint32_t d11_refl_missed = 0;
       uint32_t d12_refl_missed = 0;
       uint32_t d11_fog_missed = 0;
+      uint32_t d11_contact_missed = 0;
 
       // Set from any thread
       std::atomic<uint32_t> refl_cpu_us = 0;
@@ -361,6 +362,7 @@ namespace GpuProfiler
       s.d11_refl_missed = 0;
       s.d12_refl_missed = 0;
       s.d11_fog_missed = 0;
+      s.d11_contact_missed = 0;
       s.total_gpu_window.Clear();
       s.refl_wait_window.Clear();
       s.refl_start_window.Clear();
@@ -595,6 +597,11 @@ namespace GpuProfiler
                   if (delta(M11_DxrPrePackStart, M11_AfterGBuffer, ms)) s.snap.d11[S11_LumaDxrPrePack].Push(ms);
                   if (delta(M11_AfterGBuffer, M11_AfterDxrPreLight, ms)) s.snap.d11[S11_DxrPreLightWait].Push(ms);
                }
+               if (ok[M11_ContactShadowStart])
+                  s.d11_contact_missed = 0;
+               else if (++s.d11_contact_missed > 2u)
+                  s.snap.d11[S11_LumaContactShadows].Clear();
+
                const bool has_dxr_refl = ok[M11_DxrReflPackStart] && ok[M11_AfterDxrRefl];
                if (has_dxr_refl)
                {

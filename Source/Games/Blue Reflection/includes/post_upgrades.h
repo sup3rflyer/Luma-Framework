@@ -81,7 +81,7 @@ namespace PostUpgrades
    {
       DeadPasses dead_passes;
       com_ptr<ID3D11Buffer> ssr_cb;
-      float last_jitter[3] = { FLT_MAX, FLT_MAX, -1.f };
+      float last_jitter[4] = { FLT_MAX, FLT_MAX, -1.f, -1.f };
       uint64_t frame_serial = 0;
       float frame_dt = 1.f / 60.f;
       WaterScrollTrack swater_track;
@@ -445,13 +445,15 @@ namespace PostUpgrades
          if (needs_jitter)
          {
             const float dxr_flag = dxr_refl_active ? 1.f : 0.f;
-            if (state.last_jitter[0] != jitter_x || state.last_jitter[1] != jitter_y || state.last_jitter[2] != dxr_flag)
+            const float hdr_refl_ceil = (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR && cb_luma_global_settings.GameSettings.HDRHighlights > 0.f) ? 3.5f : 0.35f;
+            if (state.last_jitter[0] != jitter_x || state.last_jitter[1] != jitter_y || state.last_jitter[2] != dxr_flag || state.last_jitter[3] != hdr_refl_ceil)
             {
-               const float data[4] = { jitter_x, jitter_y, dxr_flag, 0.f };
+               const float data[4] = { jitter_x, jitter_y, dxr_flag, hdr_refl_ceil };
                context->UpdateSubresource(state.ssr_cb.get(), 0, nullptr, data, 0, 0);
                state.last_jitter[0] = jitter_x;
                state.last_jitter[1] = jitter_y;
                state.last_jitter[2] = dxr_flag;
+               state.last_jitter[3] = hdr_refl_ceil;
             }
             context->PSGetConstantBuffers(1, 1, &original_cb1);
             ID3D11Buffer* cb = state.ssr_cb.get();

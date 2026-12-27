@@ -451,11 +451,49 @@ namespace QoLTools
 
    inline bool IsAddressWritable(uintptr_t addr, size_t len)
    {
-      if (!IsAddressReadable(addr, len)) return false;
+      if (addr < 0x10000u || len == 0) return false;
       MEMORY_BASIC_INFORMATION mbi = {};
       if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) return false;
+      if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
       const DWORD p = mbi.Protect & 0xFFu;
-      return p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY;
+      if (p != PAGE_READWRITE && p != PAGE_EXECUTE_READWRITE && p != PAGE_WRITECOPY && p != PAGE_EXECUTE_WRITECOPY)
+         return false;
+      const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+      return addr <= end && len <= (end - addr);
+   }
+
+   __declspec(noinline) inline bool TryReadDirectInputLeftStick(uintptr_t exe_base, int32_t& out_lx, int32_t& out_ly) noexcept
+   {
+      out_lx = out_ly = 0;
+      if (!exe_base) return false;
+      __try
+      {
+         const int16_t kx = *reinterpret_cast<const int16_t*>(exe_base + 0x01B9F3A0u);
+         const int16_t ky = *reinterpret_cast<const int16_t*>(exe_base + 0x01B9F3A2u);
+         if (kx != 0 || ky != 0) return false;
+         const uintptr_t pad = *reinterpret_cast<const uintptr_t*>(exe_base + 0x01B9E178u);
+         if (pad < 0x10000u || *reinterpret_cast<const int8_t*>(pad + 0x15Cu) == 0) return false;
+         out_lx = *reinterpret_cast<const int32_t*>(pad + 0x160u);
+         out_ly = *reinterpret_cast<const int32_t*>(pad + 0x164u);
+         return true;
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+   }
+
+   __declspec(noinline) inline bool TryReadBrainCharaMotion(uintptr_t brain, uintptr_t& out_chara, int32_t& out_mot_id) noexcept
+   {
+      out_chara = 0;
+      out_mot_id = 0;
+      if (brain < 0x10000u) return false;
+      __try
+      {
+         const uintptr_t chara = *reinterpret_cast<const uintptr_t*>(brain + 0x20u);
+         if (chara < 0x10000u) return false;
+         out_chara = chara;
+         out_mot_id = *reinterpret_cast<const int32_t*>(chara + 0x8Cu);
+         return true;
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
    }
 
    // Runs right after 0x0054AEE0 (GetMoveStick) inside FMBrainUser::ComputeMove (0x0089AC6B):
@@ -483,25 +521,12 @@ namespace QoLTools
          if (!have_analog && s.exe_base)
          {
             // Fallback for DirectInput-only gamepads: read raw [CDX11StandardPad + 0x160/0x164] if keyboard isn't overriding
-            const uintptr_t kbd_x_addr = s.exe_base + 0x01B9F3A0u;
-            const uintptr_t pad_ptr_addr = s.exe_base + 0x01B9E178u;
-            if (IsAddressReadable(kbd_x_addr, 4) && IsAddressReadable(pad_ptr_addr, 8))
+            int32_t lx_i = 0, ly_i = 0;
+            if (TryReadDirectInputLeftStick(s.exe_base, lx_i, ly_i))
             {
-               const int16_t kx = *reinterpret_cast<const int16_t*>(kbd_x_addr);
-               const int16_t ky = *reinterpret_cast<const int16_t*>(kbd_x_addr + 2u);
-               if (kx == 0 && ky == 0)
-               {
-                  const uintptr_t pad = *reinterpret_cast<const uintptr_t*>(pad_ptr_addr);
-                  if (pad >= 0x10000u && IsAddressReadable(pad + 0x15Cu, 0x10u) &&
-                      *reinterpret_cast<const int8_t*>(pad + 0x15Cu) != 0)
-                  {
-                     const int32_t lx_i = *reinterpret_cast<const int32_t*>(pad + 0x160u);
-                     const int32_t ly_i = *reinterpret_cast<const int32_t*>(pad + 0x164u);
-                     raw_lx = std::clamp(float(lx_i) / 128.f, -1.f, 1.f);
-                     raw_ly = std::clamp(float(-1 - ly_i) / 128.f, -1.f, 1.f);
-                     have_analog = true;
-                  }
-               }
+               raw_lx = std::clamp(float(lx_i) / 128.f, -1.f, 1.f);
+               raw_ly = std::clamp(float(-1 - ly_i) / 128.f, -1.f, 1.f);
+               have_analog = true;
             }
          }
 
@@ -579,11 +604,9 @@ namespace QoLTools
       const float vanilla_rate = *rate_ptr;
       const float dt = *reinterpret_cast<const float*>(ctx.rsp + 0x170u);
       const uintptr_t brain = *reinterpret_cast<const uintptr_t*>(ctx.rsp + 0x168u);
-      if (brain < 0x10000u || !IsAddressReadable(brain + 0x20u, 8u)) return;
-      const uintptr_t chara = *reinterpret_cast<const uintptr_t*>(brain + 0x20u);
-      if (chara < 0x10000u || !IsAddressReadable(chara + 0x8Cu, 4u)) return;
-
-      const int32_t mot_id = *reinterpret_cast<const int32_t*>(chara + 0x8Cu);
+      uintptr_t chara = 0;
+      int32_t mot_id = 0;
+      if (!TryReadBrainCharaMotion(brain, chara, mot_id)) return;
       const auto* const pos = reinterpret_cast<const float*>(ctx.rsp + 0xA0u);
 
       auto& s = Get();
@@ -820,9 +843,10 @@ namespace QoLTools
       const uint64_t choice_ms = s.last_choice_ms.load(std::memory_order_relaxed);
       const bool in_choice = live_in_choice.load(std::memory_order_relaxed) || (choice_ms != 0u && now_ms >= choice_ms && (now_ms - choice_ms) < 250u);
       const bool in_battle = live_in_battle.load(std::memory_order_relaxed);
+      const bool in_costume = CameraTools::in_costume_preview.load(std::memory_order_relaxed);
       // Only show the badge during actual cutscenes/story/hangout events (3D camera cutscene OR active B3BalloonManager line)
-      // — never in battles, choice menus, or casual overworld/mission NPC talk balloons.
-      const bool in_cutscene = (CameraTools::in_cutscene_last.load(std::memory_order_relaxed) || balloon_active) && !in_battle && !in_choice;
+      // — never in battles, choice menus, Dressing Room / Model Viewer, or casual overworld/mission NPC talk balloons.
+      const bool in_cutscene = (CameraTools::in_cutscene_last.load(std::memory_order_relaxed) || balloon_active) && !in_battle && !in_choice && !in_costume;
 
       out.enabled = cutscene_autoplay;
       out.in_dialogue = in_cutscene;
@@ -842,7 +866,7 @@ namespace QoLTools
       out.input_active = (input_ms != 0u && now_ms >= input_ms && (now_ms - input_ms) < auto_hide_ms) || out.toggle_flash > 0.01f;
 
       out.anim_time_sec = std::chrono::duration<float>(std::chrono::steady_clock::now() - s.start_tp).count();
-      const bool suppressed = hide_hud || suppress_hotkeys || CameraTools::free_cam || !autoplay_indicator || in_battle || in_choice;
+      const bool suppressed = hide_hud || suppress_hotkeys || CameraTools::free_cam || !autoplay_indicator || in_battle || in_choice || in_costume;
       // Show while enabled in a cutscene (auto-hides smoothly when idle), or briefly on RB/F7 toggle so player gets immediate feedback
       out.visible = !suppressed && ((out.enabled && in_cutscene) || out.toggle_flash > 0.01f);
       return out;
@@ -1016,7 +1040,7 @@ namespace QoLTools
       static float overlay_white = 203.f;
       static uint32_t calls = 0;
       if (calls++ % 240u == 0u && (!reshade::get_config_value(runtime, "OVERLAY", "HdrOverlayBrightness", overlay_white) || !(overlay_white > 0.f))) overlay_white = 203.f;
-      float paper_white = cb_luma_global_settings.ScenePaperWhite;
+      float paper_white = cb_luma_global_settings.UIPaperWhite;
       if (!(paper_white > 0.f)) paper_white = 116.f;
       return std::clamp(std::pow(paper_white / overlay_white, 1.f / 2.2f), 0.35f, 1.f);
    }
@@ -2164,7 +2188,8 @@ namespace QoLTools
       const bool in_choice = live_in_choice.load(std::memory_order_relaxed) || (choice_ms != 0u && now_ms >= choice_ms && (now_ms - choice_ms) < 250u);
       const uint64_t balloon_ms = s.last_balloon_ms.load(std::memory_order_relaxed);
       const bool story_balloon_active = (balloon_ms != 0u && now_ms >= balloon_ms && (now_ms - balloon_ms) < 500u);
-      const bool in_cutscene = (CameraTools::in_cutscene_last.load(std::memory_order_relaxed) || story_balloon_active) && !in_battle && !in_choice;
+      const bool in_costume = CameraTools::in_costume_preview.load(std::memory_order_relaxed);
+      const bool in_cutscene = (CameraTools::in_cutscene_last.load(std::memory_order_relaxed) || story_balloon_active) && !in_battle && !in_choice && !in_costume;
       const bool rb_autoplay_edge = rb && !s.prev_rb && in_cutscene && !CameraTools::free_cam;
       if (!suppress_hotkeys && ((f7 && !s.prev_f7) || rb_autoplay_edge))
       {

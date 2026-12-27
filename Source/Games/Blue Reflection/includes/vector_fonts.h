@@ -30,6 +30,7 @@ namespace VectorFonts
    inline bool text_resolution_enabled = true; // Applies to text boxes when they are created, or when their text changes
    inline bool exact_glyphs_enabled = true;
    inline bool outline_fix_enabled = true; // Fixes missing/chamfered diagonal corners in 0x00D76F40 (CalcOutlineOffset)
+   inline bool apostrophe_wrap_fix_enabled = true; // Treats ' / ’ as word chars in 0x00DA6030 so contractions don't split across line breaks
 
    constexpr float kMinScale = 1.01f; // Below that everything is left as it is
    constexpr float kMaxScale = 4.f;
@@ -59,13 +60,15 @@ namespace VectorFonts
    using EmitQuadIntFn = void (*)(void* context, const int32_t* positions, const float* uvs, const uint32_t* colors, float z);
    using EmitQuadFloatFn = void (*)(void* context, const float* positions, const float* uvs, const uint32_t* colors, float z);
    using CalcOutlineOffsetFn = void (*)(float* out_x, float* out_y, int32_t dir_idx, const uint8_t* style);
+   using IsWordCharFn = uint8_t (*)(uint16_t ch);
+   using CheckKinsokuHeadFn = uint8_t (*)(void* self, uint16_t ch);
 
    enum MidSite : uint32_t { Destroy, ResizeWidth, ResizeHeight, JobSize, ClipSize, Icon, GlyphTransformed, GlyphPlain, MidSiteCount };
    constexpr uint32_t kPhase1MidSites = GlyphTransformed; // The first ones
 
    struct State
    {
-      safetyhook::InlineHook create_hook, pass_hook, emit_hook, outline_hook;
+      safetyhook::InlineHook create_hook, pass_hook, emit_hook, outline_hook, is_word_char_hook, check_kinsoku_head_hook;
       safetyhook::MidHook mid_hooks[MidSiteCount];
       uint32_t tries = 0;
       bool install_done = false;
@@ -78,6 +81,8 @@ namespace VectorFonts
       EmitQuadIntFn emit_original = nullptr;
       EmitQuadFloatFn emit_float = nullptr;
       CalcOutlineOffsetFn outline_original = nullptr;
+      IsWordCharFn is_word_char_original = nullptr;
+      CheckKinsokuHeadFn check_kinsoku_head_original = nullptr;
 
       std::shared_mutex mutex; // "textures", only held for a moment
       std::unordered_map<uintptr_t, BoxTexture> textures; // By ktgl::CDX11Texture*
@@ -88,17 +93,18 @@ namespace VectorFonts
       return s;
    }
 
-   inline std::atomic<bool> scale_active = false, exact_active = false, outline_active = false; // Copies of the settings for the game's threads
+   inline std::atomic<bool> scale_active = false, exact_active = false, outline_active = false, apostrophe_wrap_active = false; // Copies of the settings for the game's threads
    inline std::atomic<uint32_t> icon_generation = 0;
    inline void NotifyIconsChanged() { icon_generation.fetch_add(1, std::memory_order_relaxed); }
    inline std::atomic<uint32_t> active_calls = 0;
    // For the interface and the dev tools
-   inline std::atomic<bool> phase1_ok = false, phase2_ok = false, outline_fix_ok = false;
+   inline std::atomic<bool> phase1_ok = false, phase2_ok = false, outline_fix_ok = false, apostrophe_wrap_fix_ok = false;
    inline std::atomic<float> output_scale = 1.f;
    inline std::atomic<uint32_t> tracked_textures = 0, native_fallbacks = 0;
    inline std::atomic<uint64_t> tracked_bytes = 0;
    inline std::atomic<uint64_t> scaled_passes_count = 0, exact_glyphs_count = 0, scaled_icons_count = 0;
    inline std::atomic<uint64_t> outline_calls_count = 0, outline_corner_fixes_count = 0, outline_zero_diag_fixes_count = 0;
+   inline std::atomic<uint64_t> apostrophe_word_hits = 0, apostrophe_kinsoku_skips = 0;
    inline std::atomic<float> last_outline_width = 0.f, last_outline_scale_x = 0.f, last_outline_scale_y = 0.f;
    // Why glyphs of scaled text boxes stayed at the game's positions. Off: switched off. Squashed, Vertical, Faded: not supported (see "OnGlyphTransformed").
    // NoGlyph: the font's record wasn't found, which should never happen. Small: less than a pixel. Mismatch: not where the font's record puts it, which should never happen either
@@ -567,6 +573,37 @@ namespace VectorFonts
          outline_zero_diag_fixes_count.fetch_add(1, std::memory_order_relaxed);
    }
 
+   // 0x00DA6030: uint8_t IsWordChar(uint16_t ch) — treats ASCII ' (0x0027) and typographic ’ (0x2019) as word chars so
+   // contractions/possessives (don't, Hinako's, don't., 90's) stay glued as one word instead of splitting across a line break.
+   inline uint8_t OnIsWordChar(uint16_t ch)
+   {
+      const ActiveCallGuard guard;
+      if (apostrophe_wrap_active.load(std::memory_order_relaxed) && (ch == 0x0027u || ch == 0x2019u))
+      {
+         apostrophe_word_hits.fetch_add(1, std::memory_order_relaxed);
+         return 1u;
+      }
+      return Get().is_word_char_original(ch);
+   }
+
+   // 0x00D9D0A0: uint8_t CheckKinsokuHead(void* self, uint16_t ch) — prevents leading apostrophes ('em, 'cause, 'round)
+   // after whitespace/punctuation (word_state [self+0x1968] == 0) from triggering head-kinsoku and dragging the preceding space onto line 2.
+   // Mid-word apostrophes (word_state == 2) are already handled before this by CheckWordBreak (0x00D9D1C0), and 90's has word_state == 1.
+   inline uint8_t OnCheckKinsokuHead(void* self, uint16_t ch)
+   {
+      const ActiveCallGuard guard;
+      if (apostrophe_wrap_active.load(std::memory_order_relaxed) && (ch == 0x0027u || ch == 0x2019u) && self)
+      {
+         const int32_t word_state = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(self) + 0x1968u);
+         if (word_state == 0)
+         {
+            apostrophe_kinsoku_skips.fetch_add(1, std::memory_order_relaxed);
+            return 0u;
+         }
+      }
+      return Get().check_kinsoku_head_original(self, ch);
+   }
+
    // --- Installation ---
 
    struct Signature
@@ -602,6 +639,16 @@ namespace VectorFonts
    };
    constexpr Signature kOutlineCallCheck = {
       kOutlineFloatReturnRva - 5u, 0, 5, { 0xE8, 0x90, 0xAF, 0xFE, 0xFF }
+   };
+   // 0x00DA6030: IsWordChar(uint16_t ch), 0x00D9D0A0: CheckKinsokuHead(void* self, uint16_t ch), and word_state offset +0x1968 in 0x00DA60B0.
+   constexpr Signature kIsWordCharSite = {
+      0x00DA6030u, 7, 16, { 0x8D, 0x41, 0xBF, 0x66, 0x83, 0xF8, 0x39, 0x77, 0x13, 0x0F, 0xB7, 0xC0, 0x48, 0xBA, 0xFF, 0xFF }
+   };
+   constexpr Signature kCheckKinsokuHeadSite = {
+      0x00D9D0A0u, 5, 16, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48 }
+   };
+   constexpr Signature kWordStateCheck = {
+      0x00DA60BAu, 0, 6, { 0x8B, 0x81, 0x68, 0x19, 0x00, 0x00 }
    };
    // Not hooked, but relied on
    constexpr uint32_t kEmitFloatRva = 0x00A18660u;
@@ -684,11 +731,15 @@ namespace VectorFonts
       if (s.pass_hook) (void)s.pass_hook.disable();
       if (s.emit_hook) (void)s.emit_hook.disable();
       if (s.outline_hook) (void)s.outline_hook.disable();
+      if (s.is_word_char_hook) (void)s.is_word_char_hook.disable();
+      if (s.check_kinsoku_head_hook) (void)s.check_kinsoku_head_hook.disable();
       RemoveMidHooks(0, MidSiteCount); // Waits for all of them
       s.create_hook = {};
       s.pass_hook = {};
       s.emit_hook = {};
       s.outline_hook = {};
+      s.is_word_char_hook = {};
+      s.check_kinsoku_head_hook = {};
    }
 
    // All or nothing. The code that creates scaled textures comes last: until then the others don't change anything
@@ -737,6 +788,30 @@ namespace VectorFonts
       return true;
    }
 
+   inline bool InstallApostropheWrapFix(uint8_t* base)
+   {
+      auto& s = Get();
+      if (!Matches(base, kIsWordCharSite) || !Matches(base, kCheckKinsokuHeadSite) || !Matches(base, kWordStateCheck)) return false;
+      if (!PrepareInline(s.is_word_char_hook, base, kIsWordCharSite, reinterpret_cast<void*>(&OnIsWordChar))
+         || !PrepareInline(s.check_kinsoku_head_hook, base, kCheckKinsokuHeadSite, reinterpret_cast<void*>(&OnCheckKinsokuHead)))
+      {
+         s.is_word_char_hook = {};
+         s.check_kinsoku_head_hook = {};
+         return false;
+      }
+      s.is_word_char_original = s.is_word_char_hook.original<IsWordCharFn>();
+      s.check_kinsoku_head_original = s.check_kinsoku_head_hook.original<CheckKinsokuHeadFn>();
+      if (!s.is_word_char_hook.enable() || !s.check_kinsoku_head_hook.enable())
+      {
+         if (s.is_word_char_hook) (void)s.is_word_char_hook.disable();
+         if (s.check_kinsoku_head_hook) (void)s.check_kinsoku_head_hook.disable();
+         s.is_word_char_hook = {};
+         s.check_kinsoku_head_hook = {};
+         return false;
+      }
+      return true;
+   }
+
    // False if the code isn't the one we know, or isn't unpacked yet
    inline bool InstallAt(uint8_t* base)
    {
@@ -744,6 +819,7 @@ namespace VectorFonts
       phase1_ok.store(InstallPhase1(base), std::memory_order_release);
       phase2_ok.store(phase1_ok && InstallPhase2(base), std::memory_order_release);
       outline_fix_ok.store(InstallOutlineFix(base), std::memory_order_release);
+      apostrophe_wrap_fix_ok.store(InstallApostropheWrapFix(base), std::memory_order_release);
       Get().status = phase1_ok ? phase2_ok ? "Active" : "Active (without exact glyphs)" : "Hook failed (disabled safely)";
       return true;
    }
@@ -761,6 +837,7 @@ namespace VectorFonts
       scale_active.store(text_resolution_enabled, std::memory_order_relaxed);
       exact_active.store(exact_glyphs_enabled, std::memory_order_relaxed);
       outline_active.store(outline_fix_enabled, std::memory_order_relaxed);
+      apostrophe_wrap_active.store(apostrophe_wrap_fix_enabled, std::memory_order_relaxed);
       auto& s = Get();
       if (s.install_done) return;
       auto* const exe = reinterpret_cast<uint8_t*>(GetModuleHandleW(L"BLUE_REFLECTION.exe"));
@@ -771,7 +848,7 @@ namespace VectorFonts
          s.status = "Signature mismatch (disabled safely)";
       }
       s.install_done = true;
-      if (exe) reshade::log::message(reshade::log::level::info, std::format("Blue Reflection VectorFonts: {}, scale {:.3f}, outline_fix={}", s.status, output_scale.load(), outline_fix_ok.load() ? "ok" : "off").c_str());
+      if (exe) reshade::log::message(reshade::log::level::info, std::format("Blue Reflection VectorFonts: {}, scale {:.3f}, outline_fix={}, apostrophe_wrap_fix={}", s.status, output_scale.load(), outline_fix_ok.load() ? "ok" : "off", apostrophe_wrap_fix_ok.load() ? "ok" : "off").c_str());
    }
 
    // If the game goes on without us, boxes with scaled textures find that they have the wrong size and create new ones before they draw their text again
@@ -780,9 +857,11 @@ namespace VectorFonts
       scale_active.store(false, std::memory_order_release);
       exact_active.store(false, std::memory_order_release);
       outline_active.store(false, std::memory_order_release);
+      apostrophe_wrap_active.store(false, std::memory_order_release);
       phase1_ok.store(false, std::memory_order_release);
       phase2_ok.store(false, std::memory_order_release);
       outline_fix_ok.store(false, std::memory_order_release);
+      apostrophe_wrap_fix_ok.store(false, std::memory_order_release);
       if (process_terminating) return; // The other threads are gone, and maybe were stopped in the middle of something
       auto& s = Get();
       s.install_done = true;

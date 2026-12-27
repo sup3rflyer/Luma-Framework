@@ -124,8 +124,10 @@ namespace DevIPC
          << "  \"camera\": {\n"
          << "    \"active\": " << (CameraTools::cam_hook_ok.load() ? "true" : "false") << ",\n"
          << "    \"pad_hook_ok\": " << (CameraTools::pad_hook_ok.load() ? "true" : "false") << ",\n"
+         << "    \"costume_pitch_hook_ok\": " << (CameraTools::costume_pitch_hook_ok.load() ? "true" : "false") << ",\n"
          << "    \"event_check_ok\": " << (CameraTools::event_check_ok.load() ? "true" : "false") << ",\n"
          << "    \"in_cutscene\": " << (CameraTools::in_cutscene_last.load() ? "true" : "false") << ",\n"
+         << "    \"in_costume_preview\": " << (CameraTools::in_costume_preview.load() ? "true" : "false") << ",\n"
          << "    \"block_game_controller\": " << (CameraTools::block_game_controller.load() ? "true" : "false") << ",\n"
          << "    \"has_game_cam\": " << (has_cam ? "true" : "false") << ",\n"
          << "    \"eye\": [" << ge[0] << ", " << ge[1] << ", " << ge[2] << "],\n"
@@ -136,6 +138,7 @@ namespace DevIPC
          << "    \"free_eye\": [" << fe[0] << ", " << fe[1] << ", " << fe[2] << "],\n"
          << "    \"free_yaw\": " << fyaw << ", \"free_pitch\": " << fpitch << ",\n"
          << "    \"unlock_low_angles\": " << (CameraTools::unlock_low_angles ? "true" : "false") << ",\n"
+         << "    \"restore_dressing_room_tilt\": " << (CameraTools::restore_dressing_room_tilt ? "true" : "false") << ",\n"
          << "    \"cutscene_wiggle\": " << (CameraTools::cutscene_wiggle ? "true" : "false") << ",\n"
          << "    \"smooth_follow\": " << (CameraTools::smooth_follow ? "true" : "false") << ",\n"
          << "    \"smooth_follow_strength\": " << CameraTools::smooth_follow_strength << ",\n"
@@ -156,6 +159,8 @@ namespace DevIPC
          << "    \"ready\": " << (DXRPasses::IsReady(dxr_state) ? "true" : "false") << ",\n"
          << "    \"rt_shadows\": " << (DXRPasses::rt_shadows ? "true" : "false") << ",\n"
          << "    \"rt_gi\": " << (DXRPasses::rt_gi ? "true" : "false") << ",\n"
+         << "    \"chara_env_blend\": " << (DXRPasses::chara_env_blend ? "true" : "false") << ",\n"
+         << "    \"tame_character_rim\": " << (CharacterShading::tame_character_rim ? "true" : "false") << ",\n"
          << "    \"rt_reflections\": " << (DXRPasses::rt_reflections ? "true" : "false") << ",\n"
          << "    \"split_screen_ab\": " << (DXRPasses::split_screen_ab ? "true" : "false") << ",\n"
          << "    \"sun_softness\": " << DXRPasses::sun_softness << ",\n"
@@ -173,6 +178,8 @@ namespace DevIPC
          << "    \"hair_verts\": " << sc.stat_hair_verts.load() << ",\n"
          << "    \"so_overflows\": " << dxr_state.stat_so_overflows.load() << ",\n"
          << "    \"cull_hook_ok\": " << (CullingFix::cull_hook_ok.load() ? "true" : "false") << ",\n"
+         << "    \"occluder_patch_ok\": " << (CullingFix::occluder_patch_ok.load() ? "true" : "false") << ",\n"
+         << "    \"disable_software_occluder\": " << (CullingFix::disable_software_occluder ? "true" : "false") << ",\n"
          << "    \"rail_hooks_ok\": " << (CullingFix::rail_hooks_ok.load() ? "true" : "false") << ",\n"
          << "    \"clip_fade_hooks_ok\": " << (CullingFix::clip_fade_hooks_ok.load() ? "true" : "false") << ",\n"
          << "    \"clip_fade_skips\": " << CullingFix::stat_clip_fade_skips.load() << ",\n"
@@ -201,12 +208,23 @@ namespace DevIPC
          << "    \"applied_L\": " << cutscene_dof.applied_L << ",\n"
          << "    \"applied_aperture\": " << cutscene_dof.applied_aperture << ",\n"
          << "    \"focus_source\": \"" << cutscene_dof.focus_source << "\",\n"
+         << "    \"racks_in_shot\": " << cutscene_dof.racks_in_shot << ",\n"
          << "    \"lut_hook_ok\": " << (cutscene_dof.lut_hook_ok ? "true" : "false") << ",\n"
          << "    \"event_hook_ok\": " << (cutscene_dof.event_hook_ok ? "true" : "false") << ",\n"
          << "    \"cut_count\": " << cutscene_dof.cut_count << ",\n"
          << "    \"char_count\": " << cutscene_dof.char_count << ",\n"
          << "    \"override_count\": " << cutscene_dof.override_count << ",\n"
-         << "    \"override_errors\": " << cutscene_dof.override_errors << "\n"
+         << "    \"override_errors\": " << cutscene_dof.override_errors << ",\n"
+         << "    \"cam_eye\": [" << cutscene_dof.cam_eye[0] << ", " << cutscene_dof.cam_eye[1] << ", " << cutscene_dof.cam_eye[2] << "],\n"
+         << "    \"cam_look\": [" << cutscene_dof.cam_look[0] << ", " << cutscene_dof.cam_look[1] << ", " << cutscene_dof.cam_look[2] << "],\n"
+         << "    \"chars\": [";
+      for (size_t ci = 0; ci < cutscene_dof.onscreen_chars.size(); ci++)
+      {
+         const auto& c = cutscene_dof.onscreen_chars[ci];
+         if (ci > 0) js << ", ";
+         js << "{\"id\":" << c.id << ",\"x\":" << c.x << ",\"y\":" << c.y << ",\"depth\":" << c.depth << ",\"blur\":" << c.blur_px << "}";
+      }
+      js << "]\n"
          << "  },\n"
          << "  \"event_launcher\": " << EventLauncher::GetStatusJson() << ",\n"
          << "  \"vfx_lights\": {\n"
@@ -242,6 +260,10 @@ namespace DevIPC
          << "    \"dlaa\": " << (DLAA::enabled ? "true" : "false") << ",\n"
          << "    \"dlss_preset\": " << dlss_render_preset << ",\n"
          << "    \"shadows\": " << (Shadows::enabled ? "true" : "false") << ",\n"
+         << "    \"shadow_c0_texel\": " << Shadows::diag_c0_texel.load() << ",\n"
+         << "    \"shadow_near_zoom\": " << Shadows::diag_near_zoom.load() << ",\n"
+         << "    \"shadow_focus_dist\": " << Shadows::diag_focus_dist.load() << ",\n"
+         << "    \"shadow_near_maps\": " << Shadows::near_maps.load() << ",\n"
          << "    \"ao\": " << (AmbientOcclusion::enabled ? "true" : "false") << ",\n"
          << "    \"contact_shadows\": " << (AmbientOcclusion::contact_shadows ? "true" : "false") << ",\n"
          << "    \"volumetric_fog\": " << (VolumetricFog::enabled ? "true" : "false") << ",\n"
@@ -322,6 +344,31 @@ namespace DevIPC
          << "    \"drops\": " << DepthPrecision::stat_drops.load() << ",\n"
          << "    \"cuts\": " << DepthPrecision::stat_cuts.load() << "\n"
          << "  },\n"
+         << "  \"hair_material_fix\": {\n"
+         << "    \"enabled\": " << (HairMaterialFix::enabled ? "true" : "false") << ",\n"
+         << "    \"hook_ok\": " << (HairMaterialFix::hook_ok.load() ? "true" : "false") << ",\n"
+         << "    \"models_seen\": " << HairMaterialFix::models_seen.load() << ",\n"
+         << "    \"tufts_fixed\": " << HairMaterialFix::tufts_fixed.load() << "\n"
+         << "  },\n"
+         << "  \"cloth_fix\": {\n"
+         << "    \"enabled\": " << (ClothFix::enabled ? "true" : "false") << ",\n"
+         << "    \"status\": \"" << JsonEscape(ClothFix::Get().status) << "\",\n"
+         << "    \"verlet_cap_ok\": " << (ClothFix::verlet_cap_ok.load() ? "true" : "false") << ",\n"
+         << "    \"prep_frame_ok\": " << (ClothFix::prep_frame_ok.load() ? "true" : "false") << ",\n"
+         << "    \"swing_hooks_ok\": " << (ClothFix::swing_hooks_ok.load() ? "true" : "false") << ",\n"
+         << "    \"wind_hooks_ok\": " << (ClothFix::wind_hooks_ok.load() ? "true" : "false") << ",\n"
+         << "    \"prep_calls\": " << ClothFix::prep_calls.load() << ",\n"
+         << "    \"prep_deferred\": " << ClothFix::prep_deferred.load() << ",\n"
+         << "    \"prep_scaled\": " << ClothFix::prep_scaled.load() << ",\n"
+         << "    \"swing_mode8_calls\": " << ClothFix::swing_mode8_calls.load() << ",\n"
+         << "    \"swing_mode7_calls\": " << ClothFix::swing_mode7_calls.load() << ",\n"
+         << "    \"swing_mode9_calls\": " << ClothFix::swing_mode9_calls.load() << ",\n"
+         << "    \"swing_substeps\": " << ClothFix::swing_substeps.load() << ",\n"
+         << "    \"wind_ticks_fixed\": " << ClothFix::wind_ticks_fixed.load() << ",\n"
+         << "    \"last_cloth_dt_ms\": " << (std::isfinite(ClothFix::last_cloth_dt_ms.load()) ? ClothFix::last_cloth_dt_ms.load() : 0.f) << ",\n"
+         << "    \"last_swing_dt_ms\": " << (std::isfinite(ClothFix::last_swing_dt_ms.load()) ? ClothFix::last_swing_dt_ms.load() : 0.f) << ",\n"
+         << "    \"tracked_cloth_count\": " << ClothFix::tracked_cloth_count.load() << "\n"
+         << "  },\n"
          << "  \"fast_load\": {\n"
          << "    \"enabled\": " << (FastLoad::enabled ? "true" : "false") << ",\n"
          << "    \"parallel_hook_ok\": " << (FastLoad::parallel_hook_ok.load() ? "true" : "false") << ",\n"
@@ -359,7 +406,11 @@ namespace DevIPC
          << "    \"outline_zero_diag_fixes\": " << VectorFonts::outline_zero_diag_fixes_count.load() << ",\n"
          << "    \"last_outline_width\": " << VectorFonts::last_outline_width.load() << ",\n"
          << "    \"last_outline_scale_x\": " << VectorFonts::last_outline_scale_x.load() << ",\n"
-         << "    \"last_outline_scale_y\": " << VectorFonts::last_outline_scale_y.load() << "\n"
+         << "    \"last_outline_scale_y\": " << VectorFonts::last_outline_scale_y.load() << ",\n"
+         << "    \"apostrophe_wrap_fix_enabled\": " << (VectorFonts::apostrophe_wrap_fix_enabled ? "true" : "false") << ",\n"
+         << "    \"apostrophe_wrap_fix_ok\": " << (VectorFonts::apostrophe_wrap_fix_ok.load() ? "true" : "false") << ",\n"
+         << "    \"apostrophe_word_hits\": " << VectorFonts::apostrophe_word_hits.load() << ",\n"
+         << "    \"apostrophe_kinsoku_skips\": " << VectorFonts::apostrophe_kinsoku_skips.load() << "\n"
          << "  },\n"
          << "  \"ui_polish\": {\n"
          << "    \"enabled\": " << (UIPolish::enabled ? "true" : "false") << ",\n"
@@ -369,6 +420,7 @@ namespace DevIPC
          << "    \"window_pane_hooks\": " << UIPolish::window_pane_hooks.load() << ",\n"
          << "    \"window_pane_tagged\": " << UIPolish::window_pane_tagged.load() << ",\n"
          << "    \"window_pane_aa_skips\": " << UIPolish::window_pane_aa_skips.load() << ",\n"
+         << "    \"crt_spec_upgrades\": " << UIPolish::crt_spec_upgrades.load() << ",\n"
          << "    \"logical_dim_overrides\": " << UIPolish::logical_dim_overrides.load() << ",\n"
          << "    \"built_mipchains\": " << UIPolish::built_mipchains.load() << ",\n"
          << "    \"mip_draws\": " << UIPolish::mip_draws.load() << ",\n"
@@ -543,8 +595,11 @@ namespace DevIPC
    {
       const float fv = std::strtof(val.c_str(), nullptr);
       const bool bv = (val == "1" || val == "true" || val == "on");
+      bool matched = true;
       if (key == "rt_shadows") DXRPasses::rt_shadows = bv;
       else if (key == "rt_gi") DXRPasses::rt_gi = bv;
+      else if (key == "chara_env_blend") DXRPasses::chara_env_blend = bv;
+      else if (key == "tame_character_rim") CharacterShading::tame_character_rim = bv;
       else if (key == "rt_reflections") DXRPasses::rt_reflections = bv;
       else if (key == "split_screen_ab") DXRPasses::split_screen_ab = bv;
       else if (key == "sun_softness") DXRPasses::sun_softness = std::clamp(fv, 0.25f, 3.f);
@@ -572,11 +627,20 @@ namespace DevIPC
       else if (key == "fg_ignore_hz") FrameGeneration::dev_ignore_refresh_rate = bv;
       else if (key == "fg_debug") FrameGeneration::debug_view = bv;
       else if (key == "fg_clean") FrameGeneration::use_clean = bv;
+      else if (key == "fg_dilate_mode") FrameGeneration::dev_dlssg_dilate_mode = std::clamp(int(fv), 0, 6);
+      else if (key == "fg_color_thresh") FrameGeneration::dev_dlssg_color_thresh = std::clamp(fv, 0.f, 1.f);
+      else if (key == "fg_depth_scale") FrameGeneration::dev_dlssg_depth_scale = std::clamp(fv, 0.f, 50.f);
+      else if (key == "fg_min_sep") FrameGeneration::dev_dlssg_min_sep = std::clamp(fv, 0.f, 200.f);
+      else if (key == "fg_near_far") FrameGeneration::dev_dlssg_near_far = std::clamp(fv, 0.f, 20000.f);
+      else if (key == "fg_jitter_scale") FrameGeneration::dev_dlssg_jitter_scale = std::clamp(fv, -2.f, 2.f);
       else if (key == "fg_dump") { FrameGeneration::dump_folder = ipc_dir; FrameGeneration::dump_step = (std::max)(2, int(fv)); }
       else if (key == "record_presents") FrameGeneration::RecordPresentTimes(FramePacing::Get().active_swapchain, std::clamp(fv, 0.5f, 60.f), ipc_dir / "present_times.tsv");
       else if (key == "profile_draws") { DrawProfiler::path = ipc_dir / "draw_profile.tsv"; DrawProfiler::armed = true; }
 #endif
-      else if (key == "buffer_lock_no_stall") FramePacing::buffer_lock_no_stall = bv;
+      else matched = false;
+      if (matched) return true;
+
+      if (key == "buffer_lock_no_stall") FramePacing::buffer_lock_no_stall = bv;
       else if (key == "particle_nonblocking_readback") FramePacing::particle_nonblocking_readback = bv;
       else if (key == "fast_loading_icon") FramePacing::fast_loading_icon = bv;
       else if (key == "sampler_upgrades") SamplerUpgrades::enabled = bv;
@@ -584,6 +648,7 @@ namespace DevIPC
       else if (key == "skip_dead_post") DepthOfField::skip_dead_post = bv;
       else if (key == "free_cam") { CameraTools::free_cam = bv; if (bv) CameraTools::ResetFreeCam(); }
       else if (key == "unlock_low_angles") CameraTools::unlock_low_angles = bv;
+      else if (key == "dressing_room_tilt") CameraTools::restore_dressing_room_tilt = bv;
       else if (key == "cutscene_wiggle") CameraTools::cutscene_wiggle = bv;
       else if (key == "smooth_follow") CameraTools::smooth_follow = bv;
       else if (key == "smooth_follow_strength") CameraTools::smooth_follow_strength = std::clamp(fv, 0.f, 1.f);
@@ -597,10 +662,13 @@ namespace DevIPC
       else if (key == "text_resolution") VectorFonts::text_resolution_enabled = bv;
       else if (key == "exact_glyphs") VectorFonts::exact_glyphs_enabled = bv;
       else if (key == "outline_fix") VectorFonts::outline_fix_enabled = bv;
+      else if (key == "apostrophe_wrap_fix") VectorFonts::apostrophe_wrap_fix_enabled = bv;
       else if (key == "vector_fonts_reset_line") VectorFonts::ResetLineMetrics();
       else if (key == "ui_polish") UIPolish::enabled = bv;
       else if (key == "ui_polish_mips") UIPolish::mipmaps_enabled = bv;
       else if (key == "ui_polish_tilted_aa") UIPolish::tilted_edge_aa_enabled = bv;
+      else if (key == "fix_yuzu_hair") HairMaterialFix::enabled = bv;
+      else if (key == "cloth_fix") ClothFix::enabled = bv;
       else if (key == "fast_load") FastLoad::enabled = bv;
       else if (key == "fast_load_log") FastLoad::log_archives = bv;
       else if (key == "virtual_pad") { CameraTools::virtual_pad_active = bv; if (!bv) { CameraTools::virtual_rx = CameraTools::virtual_ry = 0.f; CameraTools::virtual_r3 = false; } }
@@ -660,6 +728,7 @@ namespace DevIPC
       else if (key == "outline_fog_blend") CharacterShading::outline_fog_blend_enabled = bv;
       else if (key == "cull_keep_radius") CullingFix::keep_radius_m = std::clamp(fv, 0.f, 50.f);
       else if (key == "cull_fix") CullingFix::enabled = bv;
+      else if (key == "disable_software_occluder") CullingFix::disable_software_occluder = bv;
       else if (key == "restore_rail_walls") CullingFix::restore_rail_walls_in_freecam = bv;
       else if (key == "camera_fade_sphere") Shadows::camera_fade_sphere = bv;
       else if (key == "clip_fade_world") CullingFix::disable_native_world_fade = bv;

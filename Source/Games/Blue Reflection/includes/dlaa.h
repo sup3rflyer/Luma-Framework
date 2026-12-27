@@ -81,14 +81,25 @@ namespace DLAA
       float infinity; // Depth of something infinitely far away, which is a bit more than 1
       float has_history;
       float has_dyn;
-      float padding;
+      float prev_infinity; // Previous frame's infinity (for disocclusion comparison across battle zNear changes)
       float prev_jitter[2];
       float output_size[2];
       float scale[2];
       float dof_scale;
-      float padding2;
+      float has_faded_lines;
    };
    static_assert(sizeof(Settings) % 16 == 0, "DLAA::Settings must be 16-byte aligned");
+
+   // Optional faded SteadyOutlines buffers so faded outlines (drawn with DepthWriteMask=ZERO) still receive exact depth & motion vectors
+   struct FadedLines
+   {
+      ID3D11ShaderResourceView* depth = nullptr;
+      ID3D11ShaderResourceView* stencil = nullptr;
+      ID3D11ShaderResourceView* color = nullptr;
+      UINT width = 0;
+      UINT height = 0;
+      bool has_stencil = false;
+   };
 
    // All that DLSS needs for one frame. The commands of a deferred context are executed later, by then the state belongs to the next frame
    struct DeferredJob
@@ -96,6 +107,7 @@ namespace DLAA
       com_ptr<ID3D11CommandList> partial;   // The frame up to here. Null on the immediate context
       com_ptr<ID3D11CommandList> remainder; // The game's list. Null until it is finished
       com_ptr<ID3D11Resource> source_color, output_color, motion_vectors, depth_buffer, bias_mask, notify_resource;
+      com_ptr<ID3D11ShaderResourceView> motion_vectors_srv, depth_srv;
       UINT render_width = 0, render_height = 0, output_width = 0, output_height = 0;
       float jitter_x = 0.f, jitter_y = 0.f;
       bool reset = false;
@@ -201,6 +213,7 @@ namespace DLAA
       {
          bool active = false;
          UINT width = 0, height = 0;
+         UINT cov_width = 0, cov_height = 0;
          DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
          com_ptr<ID3D11Texture2D> fg_tex, bg_tex, cov_raw_tex;
          com_ptr<ID3D11ShaderResourceView> fg_srv, bg_srv, cov_raw_srv;
@@ -951,17 +964,25 @@ namespace DLAA
    };
 
    // Where every pixel was in the last frame, in pixels relative to where it is now. Also produces the full-res bias/clamp mask. Changes the graphics state
-   inline void DrawVelocity(ID3D11DeviceContext* context, const DeviceData& device_data, DeviceState& state, const Settings& settings, ID3D11VertexShader* fullscreen_vs, ID3D11PixelShader* world_ps, ID3D11VertexShader* object_vs, ID3D11PixelShader* object_ps, ID3D11ShaderResourceView* dxr_dyn_srv = nullptr)
+   inline void DrawVelocity(ID3D11DeviceContext* context, const DeviceData& device_data, DeviceState& state, const Settings& settings, ID3D11VertexShader* fullscreen_vs, ID3D11PixelShader* world_ps, ID3D11VertexShader* object_vs, ID3D11PixelShader* object_ps, ID3D11ShaderResourceView* dxr_dyn_srv = nullptr, const FadedLines& faded_lines = {})
    {
       const int cur_d = int(state.frame & 1u);
       const int prev_d = 1 - cur_d;
+      const bool bind_faded = faded_lines.depth && faded_lines.color && faded_lines.width == state.render_width && faded_lines.height == state.render_height;
       Settings ws = settings;
       if (!state.flat_depth_valid) ws.has_history = 0.f;
       ws.has_dyn = (dxr_dyn_srv != nullptr) ? 1.f : 0.f;
+      ws.has_faded_lines = !bind_faded ? 0.f : (faded_lines.has_stencil && faded_lines.stencil ? 2.f : 1.f);
       context->UpdateSubresource(state.settings.get(), 0, nullptr, &ws, 0, 0);
       ID3D11RenderTargetView* const targets[3] = { state.velocity_rtv.get(), state.flat_depth_rtv[cur_d].get(), state.bias_mask_rtv.get() };
-      ID3D11ShaderResourceView* ps_srvs[6] = { state.depth_srv.get(), nullptr, nullptr, nullptr, state.flat_depth_srv[prev_d].get(), dxr_dyn_srv };
-      ID3D11ShaderResourceView* const no_ps_srvs[6] = {};
+      ID3D11ShaderResourceView* ps_srvs[11] = {
+         state.depth_srv.get(), nullptr, nullptr, nullptr, state.flat_depth_srv[prev_d].get(), dxr_dyn_srv,
+         nullptr, nullptr,
+         bind_faded ? faded_lines.depth : nullptr,
+         (bind_faded && faded_lines.has_stencil) ? faded_lines.stencil : nullptr,
+         bind_faded ? faded_lines.color : nullptr
+      };
+      ID3D11ShaderResourceView* const no_ps_srvs[7] = {};
       ID3D11SamplerState* const sampler = device_data.sampler_state_linear.get();
       ID3D11Buffer* const buffers[2] = { state.settings.get(), state.object_settings.get() };
       D3D11_VIEWPORT viewport = { 0.f, 0.f, float(state.render_width), float(state.render_height), 0.f, 1.f };
@@ -972,7 +993,7 @@ namespace DLAA
       context->RSSetState(state.both_sides.get());
       context->IASetInputLayout(nullptr);
       context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-      context->PSSetShaderResources(0, 6, ps_srvs);
+      context->PSSetShaderResources(0, 11, ps_srvs);
       context->PSSetSamplers(0, 1, &sampler);
       context->PSSetConstantBuffers(0, 2, buffers);
       context->GSSetShader(nullptr, nullptr, 0);
@@ -982,12 +1003,12 @@ namespace DLAA
       state.flat_depth_valid = true;
       if (state.moves.empty())
       {
-         context->PSSetShaderResources(4, 2, no_ps_srvs);
+         context->PSSetShaderResources(4, 7, no_ps_srvs);
          return;
       }
 
-      // Keep t4 (prev_flat_depth) and t5 (dxr_dyn_srv) bound through the object loop and bind bias_mask as RT1
-      // so moving characters compute disocclusion from their own tracked previous clip position instead of static camera reprojection!
+      // Keep t4 (prev_flat_depth), t5 (dxr_dyn_srv), and t8..t10 (faded outline buffers) bound through the object loop
+      // so moving characters & their faded outlines compute exact motion vectors and disocclusion!
       viewport.TopLeftX = state.jitter ? state.jitter_x : 0.f; // Same as the draws that made the depth buffer
       viewport.TopLeftY = state.jitter ? state.jitter_y : 0.f;
       com_ptr<ID3D11ShaderResourceView> originals[2];
@@ -1012,7 +1033,7 @@ namespace DLAA
       }
       for (int i = 0; i < 2; i++) views[i] = originals[i].get();
       context->VSSetShaderResources(0, 2, views);
-      context->PSSetShaderResources(4, 2, no_ps_srvs);
+      context->PSSetShaderResources(4, 7, no_ps_srvs);
       context->OMSetRenderTargets(0, nullptr, nullptr);
    }
 
@@ -1227,10 +1248,11 @@ namespace DLAA
          device_data.has_drawn_sr = device_data.taa_detected = true; // For the sign in the menu
          frames++;
          if (reset) resets++;
-         FrameGeneration::SetScene({ job.motion_vectors, job.depth_buffer, job.render_width, job.render_height, job.jitter_x, job.jitter_y, job.fov, job.near_plane, job.far_plane, job.frame_index, reset, job.camera,
+         FrameGeneration::SetScene({ job.motion_vectors, job.depth_buffer, job.motion_vectors_srv, job.depth_srv, job.render_width, job.render_height, job.jitter_x, job.jitter_y, job.fov, job.near_plane, job.far_plane, job.frame_index, reset, job.camera,
             FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Interface")),
             FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Encode PQ")),
-            FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Decode PQ")) });
+            FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Decode PQ")),
+            FindComputeShader(device_data, CompileTimeStringHash("BR Frame Generation Dilate")) });
       }
       else
       {
@@ -1262,7 +1284,7 @@ namespace DLAA
    }
 
    // Right after the first pass of the post processing. Its target has the finished scene, and gets the cleaned one. On a deferred context the cleaned one is made later, but what follows can already use it
-   inline bool Run(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, ID3D11ShaderResourceView* dxr_dyn_srv = nullptr)
+   inline bool Run(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, ID3D11ShaderResourceView* dxr_dyn_srv = nullptr, const FadedLines& faded_lines = {})
    {
       const DWORD recorder = state.recorder;
       if (state.done || (recorder != 0 && recorder != GetCurrentThreadId())) return false;
@@ -1333,7 +1355,9 @@ namespace DLAA
       current.jitter_y = settings.jitter[1];
       settings.prev_jitter[0] = previous.jitter_x;
       settings.prev_jitter[1] = previous.jitter_y;
+      const Lens prev_lens = (!reset && previous.has_camera) ? GetLens(previous.camera) : lens;
       settings.infinity = float(lens.infinity);
+      settings.prev_infinity = float(prev_lens.valid ? prev_lens.infinity : lens.infinity);
       settings.has_history = reset ? 0.f : 1.f;
       state.settings_data = settings;
       if (reset) state.moves.clear();
@@ -1344,7 +1368,7 @@ namespace DLAA
       graphics_state.Cache(context, device_data.uav_max_count);
       compute_state.Cache(context, device_data.uav_max_count);
       GpuProfiler::MarkD3D11(context, GpuProfiler::M11_DlaaVelStart);
-      DrawVelocity(context, device_data, state, settings, fullscreen_vs.get(), world_ps.get(), object_vs.get(), object_ps.get(), dxr_dyn_srv);
+      DrawVelocity(context, device_data, state, settings, fullscreen_vs.get(), world_ps.get(), object_vs.get(), object_ps.get(), dxr_dyn_srv, faded_lines);
       if (native && (settings.jitter[0] < 0.f || settings.jitter[1] < 0.f) && has_unfinished)
       {
          ID3D11ShaderResourceView* const view = unfinished.get();
@@ -1391,6 +1415,8 @@ namespace DLAA
       job.output_color = state.output.get();
       job.motion_vectors = state.velocity.get();
       job.depth_buffer = state.flat_depth[cur_d].get();
+      job.motion_vectors_srv = state.velocity_srv.get();
+      job.depth_srv = state.flat_depth_srv[cur_d].get();
       job.bias_mask = state.bias_mask.get();
       job.render_width = state.render_width;
       job.render_height = state.render_height;
@@ -1564,7 +1590,7 @@ namespace DLAA
    }
 
    // "enlarged_depth": what is bound instead of the scene's depth buffer if the scene is smaller
-   inline bool HandleBackdropMatte(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, const ID3D11Resource* enlarged_depth, uint32_t shader_hash, bool post_composite_drawn, std::function<void()>* original_draw, ID3D11RenderTargetView* hdr_sidecar_rtv = nullptr)
+   inline bool HandleBackdropMatte(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, DeviceState& state, const ID3D11Resource* enlarged_depth, uint32_t shader_hash, bool post_composite_drawn, std::function<void()>* original_draw, ID3D11RenderTargetView* hdr_sidecar_rtv = nullptr, const FadedLines& faded_lines = {})
    {
       constexpr uint32_t dressing_backdrop_hash = 0xE2A52FDEu;
       bool matches = false;
@@ -1620,7 +1646,7 @@ namespace DLAA
          rt_tex->GetDesc(&td);
          if (td.Width != state.output_width || td.Height != state.output_height || td.SampleDesc.Count != 1) return false;
 
-         if (bm.width != td.Width || bm.height != td.Height || bm.format != td.Format || !bm.fg_tex || !bm.bg_tex || !bm.cov_raw_tex)
+         if (bm.width != td.Width || bm.height != td.Height || bm.cov_width != state.render_width || bm.cov_height != state.render_height || bm.format != td.Format || !bm.fg_tex || !bm.bg_tex || !bm.cov_raw_tex)
          {
             bm = {};
             const CD3D11_TEXTURE2D_DESC fg_desc(td.Format, td.Width, td.Height, 1, 1, D3D11_BIND_SHADER_RESOURCE);
@@ -1630,20 +1656,29 @@ namespace DLAA
                || FAILED(device->CreateTexture2D(&bg_desc, nullptr, &bm.bg_tex)) || FAILED(device->CreateShaderResourceView(bm.bg_tex.get(), nullptr, &bm.bg_srv)) || FAILED(device->CreateRenderTargetView(bm.bg_tex.get(), nullptr, &bm.bg_rtv))
                || FAILED(device->CreateTexture2D(&cov_desc, nullptr, &bm.cov_raw_tex)) || FAILED(device->CreateShaderResourceView(bm.cov_raw_tex.get(), nullptr, &bm.cov_raw_srv)) || FAILED(device->CreateRenderTargetView(bm.cov_raw_tex.get(), nullptr, &bm.cov_raw_rtv)))
                return false;
-            bm.width = td.Width; bm.height = td.Height; bm.format = td.Format;
+            bm.width = td.Width; bm.height = td.Height; bm.cov_width = state.render_width; bm.cov_height = state.render_height; bm.format = td.Format;
          }
 
          context->CopyResource(bm.fg_tex.get(), rt_res.get());
          context->CopyResource(bm.bg_tex.get(), rt_res.get());
 
-         // Build raw coverage alpha in cov_raw_tex and temporally stabilize against DLAA jitter using DrawSteady!
+         // Build raw coverage alpha (including depthless faded SteadyOutlines) in cov_raw_tex and temporally stabilize against DLAA jitter using DrawSteady!
          {
             const KeepGeometryShader gs_keep(context);
             DrawStateStack<DrawStateStackType::FullGraphics> gstack;
             gstack.Cache(context, device_data.uav_max_count);
+            const bool bind_faded = faded_lines.depth && faded_lines.color && faded_lines.width == state.render_width && faded_lines.height == state.render_height;
+            Settings cs = state.settings_data;
+            cs.has_faded_lines = !bind_faded ? 0.f : (faded_lines.has_stencil && faded_lines.stencil ? 2.f : 1.f);
+            context->UpdateSubresource(state.settings.get(), 0, nullptr, &cs, 0, 0);
             ID3D11RenderTargetView* const cov_rtv = bm.cov_raw_rtv.get();
-            ID3D11ShaderResourceView* const d_srv = state.depth_srv.get();
-            ID3D11ShaderResourceView* const no_srv = nullptr;
+            ID3D11ShaderResourceView* const cov_srvs[11] = {
+               state.depth_srv.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+               bind_faded ? faded_lines.depth : nullptr,
+               (bind_faded && faded_lines.has_stencil) ? faded_lines.stencil : nullptr,
+               bind_faded ? faded_lines.color : nullptr
+            };
+            ID3D11ShaderResourceView* const no_srvs[11] = {};
             ID3D11Buffer* const sbuf = state.settings.get();
             const D3D11_VIEWPORT vp = { 0.f, 0.f, float(state.render_width), float(state.render_height), 0.f, 1.f };
             context->OMSetRenderTargets(1, &cov_rtv, nullptr);
@@ -1657,9 +1692,9 @@ namespace DLAA
             context->VSSetShader(fullscreen_vs.get(), nullptr, 0);
             context->PSSetShader(cov_ps.get(), nullptr, 0);
             context->PSSetConstantBuffers(0, 1, &sbuf);
-            context->PSSetShaderResources(0, 1, &d_srv);
+            context->PSSetShaderResources(0, 11, cov_srvs);
             context->Draw(4, 0);
-            context->PSSetShaderResources(0, 1, &no_srv);
+            context->PSSetShaderResources(0, 11, no_srvs);
             DrawSteady(device, context, device_data, state, state.backdrop_steady, cov_rtv, true);
             bm.cov_steady_srv = state.backdrop_steady.srvs[state.frame & 1u];
             gstack.Restore(context);

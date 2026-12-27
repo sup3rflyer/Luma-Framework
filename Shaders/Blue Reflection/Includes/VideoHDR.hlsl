@@ -10,10 +10,13 @@
 
 cbuffer VideoSettings : register(b1)
 {
-	float Seconds;     // Since the last time
-	float SmallGain;   // Of the smallest highlights
-	float LargeGain;   // A white screen gets a little more than this
-	float IgnoreAlpha; // 1 if the game draws the video without blending
+	float Seconds;        // Since the last time
+	float SmallGain;      // Of the smallest highlights
+	float LargeGain;      // A white screen gets a little more than this
+	float IgnoreAlpha;    // 1 if the game draws the video without blending
+	float SceneToUIScale; // ScenePaperWhite / UIPaperWhite (UI_DRAW_TYPE == 2), 1 when equal
+	float PeakScale;      // Max linear gain relative to UIPaperWhite (0.9 * PeakWhite / UIPaperWhite)
+	float2 VideoPad;
 }
 
 static const uint2 ThumbSize = uint2(64, 36);

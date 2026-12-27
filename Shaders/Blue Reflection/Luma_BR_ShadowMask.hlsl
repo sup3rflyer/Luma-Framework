@@ -11,9 +11,10 @@ static const float kRadiusSkin = 2.2;        // Filter radius on skin (soft, Mel
 static const float kRadiusCloth = 1.45;      // On cloth and hair (smooth, avoiding blocky texel steps)
 static const float kRadiusScene = 1.1;       // On everything else without distance blur. Same spread as the game's filter in the first cascade
 static const float kMinRadiusTexels = 2.5;    // Below this the shadow map's own steps show in Cascade 0
-static const float kMinRadiusFarTexels = 2.5; // Keep distant cascades smoothly filtered so coarse texels never look blocky
+static const float kMinRadiusFarTexels = 1.85; // Keep distant 4K cascades smoothly filtered without doubling penumbra across C0->C1
 static const float kMinRadiusCharTexels = 3.0; // Smoother penumbra on close-up character self-shadows
-static const float kMaxRadiusTexels = 7.5;    // Widest filter that 8 x 8 gathers cover without gaps
+static const float kMaxRadiusTexels = 7.5;    // Widest filter for fixed non-PCSS mode
+static const float kExactGridMaxTexels = 3.5; // Above 3.5 texels (>4x4 gathers), switch to smoother IGN-rotated Vogel disk (cuts 64 gathers -> 16!)
 static const float kRadiusGrazing = 1.8;      // At least this much on surfaces of the scene that the light only grazes, like the sides of trunks: there, one texel covers so much of the surface that it shows as a step
 // Distance blur
 static const float kContactRadius = 0.3;      // Radius at distance 0 on scene, in practice limited by kMinRadiusTexels
@@ -22,7 +23,7 @@ static const float kContactCloth = 1.15;      // Near self-shadow floor on cloth
 static const float kLightSize = 0.005;        // Radius gained per unit of distance to the caster: 2.0 at 150 units, today's softness
 static const float kMaxRadius = 3.4;          // Cap, also the radius of the blocker search (smooth distant tree/window penumbra)
 static const int kCoarseSearchGathers = 3;    // Stage 1: 3 x 3 coarse probe (9 gathers = 36 texels) for early sunlit/shadowed reject
-static const int kRefineSceneGathers = 4;     // Stage 2 (scene penumbra edges): +4 x 4 interleaved gathers (25 total = 100 texels)
+static const int kRefineSceneGathers = 3;     // Stage 2 (scene penumbra edges): +3 x 3 interleaved gathers (18 total = 72 texels)
 static const int kRefineCharGathers = 2;      // Stage 2 (character penumbra edges): +2 x 2 inner ring gathers (13 total = 52 texels)
 static const int kFilterGathers = 8;          // At most 8 x 8
 // Bias
@@ -33,8 +34,8 @@ static const float kDepthEpsilon = 0.1;
 static const float kMaxSlope = 4.0;           // Tangent of the steepest receiver that still gets the full plane bias. On characters, whose normals are smoother than their triangles
 static const float kMaxSlopeScene = 7.0;      // The evening sun stands 10 degrees high: 5.7 on every floor. With less than the full bias there, each row of texels leaves a step. With 10 and more, the rounding errors of the normal hatch the sides of trunks
 // Cascades
-static const float kBlendBandNear = 0.11;     // Smooth transition across Cascade 0 -> 1 split so character & scene shadows never seam
-static const float kBlendBandFar = 0.16;      // Smooth transition across far cascade splits (1 -> 2, 2 -> 3)
+static const float kBlendBandNear = 0.20;     // Wide smooth feather across Cascade 0 -> 1 split so long hallway floor shadows never seam
+static const float kBlendBandFar = 0.22;      // Smooth transition across far cascade splits (1 -> 2, 2 -> 3)
 static const float kNearBorder = 448.0;       // Wide texel feather over which zoomed nearWindow blends seamlessly into Cascade 0 (~40-80 cm instead of a hard 11 cm seam)
 
 cbuffer _Globals : register(b0)
@@ -107,7 +108,8 @@ float CasterConstant(int cascade)
 struct Receiver
 {
   float3 position;
-  float3 normal;   // Geometric on the scene (its GBuffer normal carries the normal map), GBuffer normal on characters
+  float3 normal;      // Geometric on the scene (its GBuffer normal carries the normal map), GBuffer normal on characters
+  float3 gbufNormal;  // Raw GBuffer normal used by ds-cll for N.L (lets strictly back-facing scene pixels early-out!)
   uint material;
 };
 
@@ -136,7 +138,8 @@ float4 Falloff(float4 x)
 }
 
 static const float kMaxSearchTexels = 28.0; // Prevents coarse tap gaps on ultra-fine indoor shadow maps (e.g. bathroom 0.055 texel)
-static const int kWideVogelTaps = 24;       // Rotated Vogel disk replaces unjittered 8x8 grid when radius > kMaxRadiusTexels (zero banding + faster)
+static const int kWideVogelSceneTaps = 16;  // 16 gathers = 64 texels on rotated Vogel disk (zero banding + 4x faster than 8x8 grid)
+static const int kWideVogelCharTaps  = 20;  // 20 gathers = 80 texels for silky close-up character self-shadows
 
 float ShadowIGN(float2 p)
 {
@@ -160,6 +163,13 @@ float CascadeShadow(int cascade, bool enlarged, Receiver receiver, float2 screen
 
   const bool scene = receiver.material == SCENE;
   const float nl = -dot(receiver.normal, axisZ);
+  // Strictly back-facing scene surfaces (both geometric and normal-mapped GBuffer normals face away from the sun)
+  // have saturate(N.L) == 0 in ds-cll, so shadow mask alpha is multiplied by 0: skip all 20-35 shadow gathers!
+  if (scene && nl < -0.10 && -dot(receiver.gbufNormal, axisZ) <= -0.02)
+  {
+    inside = 1000.0;
+    return 1.0;
+  }
   const float grazing = scene ? smoothstep(-0.4, -0.2, nl) * (1.0 - smoothstep(0.05, 0.15, nl)) : 0.0; // Floors stay above that: 0.17 in the lowest sun
   const float baseMinTex = scene ? (cascade > 0 ? kMinRadiusFarTexels : kMinRadiusTexels) : kMinRadiusCharTexels;
   const float2 minRadius = max(baseMinTex, min(kRadiusGrazing * grazing * softness / texel, kMaxRadiusTexels));
@@ -187,7 +197,8 @@ float CascadeShadow(int cascade, bool enlarged, Receiver receiver, float2 screen
 
   float result = -1.0; // Decided by the search: 0 or 1
   const float ign = ShadowIGN(screenPixel);
-  [branch] if (distanceBlur > 0.0)
+  // Distant Cascades 2 & 3 (>20-100m away) skip expensive 2-stage PCSS blocker search and use clean fixed-radius rotated Vogel PCF!
+  [branch] if (distanceBlur > 0.0 && cascade < 2)
   {
     const float2 search = min(max(kMaxRadius * softness / texel, 2.0), kMaxSearchTexels);
     float blockers = 0.0, distances = 0.0, total = 0.0;
@@ -272,8 +283,8 @@ float CascadeShadow(int cascade, bool enlarged, Receiver receiver, float2 screen
   [branch] if (result < 0.0)
   {
     float blocked = 0.0, weight = 0.0;
-    const bool exact = max(radius.x, radius.y) <= kMaxRadiusTexels;
-    if (exact) // Every texel under the filter, weighted by its own position
+    const bool exact = (cascade < 2) && (max(radius.x, radius.y) <= kExactGridMaxTexels);
+    if (exact) // Every texel under tight contact filters (<= 4x4 gathers)
     {
       const float2 first = floor(center - radius);
       const int2 count = int2(ceil((floor(center + radius) - first + 1.0) * 0.5));
@@ -287,12 +298,14 @@ float CascadeShadow(int cascade, bool enlarged, Receiver receiver, float2 screen
         weight += dot(w, 1.0);
       }
     }
-    else // Wide penumbra on ultra-fine shadow maps: IGN-rotated Vogel spiral disk (zero 8-step banding, 2x fewer gathers)
+    else // Wide penumbra & distant cascades: IGN-rotated Vogel spiral disk (zero grid banding + 4x fewer gathers!)
     {
+      const int vogelTaps = (cascade >= 3) ? 9 : ((cascade == 2) ? 12 : (scene ? kWideVogelSceneTaps : kWideVogelCharTaps));
+      const float invVogelTaps = rcp(float(vogelTaps));
       const float angle0 = ign * 6.2831853;
-      [loop] for (int i = 0; i < kWideVogelTaps; i++)
+      [loop] for (int i = 0; i < vogelTaps; i++)
       {
-        const float r = sqrt((float(i) + 0.5) / float(kWideVogelTaps));
+        const float r = sqrt((float(i) + 0.5) * invVogelTaps);
         const float theta = float(i) * 2.39996323 + angle0;
         float s, c;
         sincos(theta, s, c);
@@ -370,6 +383,7 @@ float ShadowAmount(int2 pixel, uint stencil, float depth, float3 position, float
   receiver.position = position;
   receiver.material = !IsCharacter(stencil) ? SCENE : ((stencil & 64) != 0 ? SKIN : CLOTH);
   receiver.normal = gbufferNormal;
+  receiver.gbufNormal = gbufferNormal;
   if (receiver.material == SCENE) receiver.normal = GeometricNormal(pixel, depth, position, size, gbufferNormal);
 
   // Same cascade choice as the game: distance along the view axis past the first split
@@ -393,8 +407,9 @@ float ShadowAmount(int2 pixel, uint stencil, float depth, float3 position, float
     const float finer = CascadeShadow(0, true, receiver, float2(pixel), inside);
     shadow = close < 1.0 ? lerp(shadow, finer, smoothstep(0.0, 1.0, close)) : finer;
   }
-  const int maxCascade = nNumCascadeLevels > 0 ? min(nNumCascadeLevels - 1, 3) : 3;
-  if (cascade < maxCascade)
+  // Always check all 4 shadow cascades (nNumCascadeLevels in _Globals is an unused LPV count that equals 1 indoors!).
+  // CascadeShadow(cascade + 1, ...) returns inside = -1 if the next cascade is unpopulated, gating blendW to 0 cleanly.
+  if (cascade < 3)
   {
     const float firstSplit = -dot(vS2VZ, mul(float4(mV2W[3].xyz, 1.0), mW2S[0]));
     const float blendBand = cascade == 0 ? kBlendBandNear : kBlendBandFar;

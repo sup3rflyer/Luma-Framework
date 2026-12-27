@@ -145,6 +145,7 @@ Texture2D<float>  tDepth   : register(t0);
 Texture2D<uint2>  tStencil : register(t1);
 Texture2D<float4> tNormal  : register(t2);
 Texture2D<float4> tGBuf1   : register(t3);
+Texture2D<float4> tGBuf0   : register(t4);
 RWTexture2D<float>  uDepth      : register(u0);
 RWTexture2D<float>  uHalfDepth  : register(u1);
 RWTexture2D<float4> uHalfNormal : register(u2);
@@ -228,14 +229,40 @@ void main(uint3 id : SV_DispatchThreadID)
    uint g1W = 0u, g1H = 0u;
    tGBuf1.GetDimensions(g1W, g1H);
    float f0Max = 0.0;
+   float f0Min = 0.0;
    if (g1W > 0u)
    {
       float3 f0 = tGBuf1.Load(int3(guidePx, 0)).rgb;
       f0Max = max(f0.r, max(f0.g, f0.b));
+      f0Min = min(f0.r, min(f0.g, f0.b));
+   }
+
+   float gloss = gb2.w;
+   if (!isChara && g1W > 0u)
+   {
+      uint g0W = 0u, g0H = 0u;
+      tGBuf0.GetDimensions(g0W, g0H);
+      if (g0W > 0u)
+      {
+         float3 alb = tGBuf0.Load(int3(guidePx, 0)).rgb;
+         float albLum = dot(max(alb, 0.0), float3(0.2126, 0.7152, 0.0722));
+         bool achromatic = (f0Max - f0Min) < 0.06;
+         // Dark TVs & laptops authored with frosted-glass F0/gloss (computer02: f0 0.34..0.48, gloss 0.42..0.72, albLum < 0.25,
+         // or dark pixels albLum < 0.118 up to f0 0.56) or CRT low gloss (0.235..0.385, f0 >= 0.45, albLum < 0.15):
+         // promote to crisp glossy glass and step f0 out of the [0.45, 0.55] frosted-glass band while keeping frosted doors (f0 == 0.498, albLum >= 0.17) untouched!
+         bool isDarkFrostedScreen = achromatic && f0Max >= 0.34 && f0Max <= 0.56 && gloss >= 0.42 && gloss <= 0.73 && ((f0Max < 0.485 && albLum < 0.25) || albLum < 0.118);
+         bool isCrtTvScreen       = achromatic && f0Max >= 0.45 && gloss >= 0.235 && gloss <= 0.385 && albLum < 0.28;
+         if (isDarkFrostedScreen || isCrtTvScreen)
+         {
+            gloss = 0.96;
+            if (f0Max >= 0.44 && f0Max <= 0.56)
+               f0Max = 0.42;
+         }
+      }
    }
 
    float packedZ = saturate(f0Max) * (32767.0 / 65535.0) + (isChara ? (32768.0 / 65535.0) : 0.0);
-   uHalfNormal[id.xy] = float4(gb2.xy, packedZ, gb2.w);
+   uHalfNormal[id.xy] = float4(gb2.xy, packedZ, gloss);
 }
 
 #endif

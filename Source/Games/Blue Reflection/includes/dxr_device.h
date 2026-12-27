@@ -278,15 +278,16 @@ namespace DXR
             failed = true; SetStatus("GPU lacks DXR Tier 1.1 (RayQuery)"); return false;
          }
 
-         // Prefer Async Compute queue so DXR 1.1 raytracing & BLAS/TLAS builds can overlap with D3D11 graphics passes
-         queue_type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+         // Prefer Direct queue (same 3D hardware engine as D3D11) to avoid WDDM cross-engine fence bubbles
+         // (Async Compute caused 0.8-1.8 ms random refl_resume_delay & ContactShadow SM contention on RTX 5090).
+         queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
          D3D12_COMMAND_QUEUE_DESC qd = {};
-         qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
          qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
          if (FAILED(dev12->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue12))))
          {
-            queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            queue_type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
             if (FAILED(dev12->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue12))))
             {
                failed = true; SetStatus("CreateCommandQueue failed"); return false;

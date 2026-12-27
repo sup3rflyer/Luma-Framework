@@ -797,11 +797,16 @@ namespace NativeSettingsUI
          c.settings.back().changed = &GlobalSettingsChanged;
          c.settings.back().without_upgrades = true;
          c.settings.back().only_reset_if_available = true;
-         c.settings.push_back(MakeSlider("ScenePaperWhite", "HDR Reference White", "Overall scene brightness in nits. Defaults to your Windows SDR brightness slider without modifying Windows.", &cb_luma_global_settings.ScenePaperWhite, 203.f, srgb_white_level, 500.f, 1.f, "%.0f", &NeedsHDR));
+         c.settings.push_back(MakeSlider("ScenePaperWhite", "HDR Reference White", "Overall scene and UI brightness in nits. Defaults to your Windows SDR brightness slider without modifying Windows. (UI can be adjusted separately in the ReShade/Luma overlay.)", &cb_luma_global_settings.ScenePaperWhite, 203.f, srgb_white_level, 500.f, 1.f, "%.0f", &NeedsHDR));
          c.settings.back().get_default = [](const DeviceData&) { return float(default_paper_white); };
          c.settings.back().to_config = [](const DeviceData&, float value) { return value == default_paper_white ? 0.f : value; };
          c.settings.back().note = [](const DeviceData&) -> const char* { return IsHDR() && cb_luma_global_settings.ScenePaperWhite > cb_luma_global_settings.ScenePeakWhite ? "This is above the peak brightness, the image will look bad." : nullptr; };
-         c.settings.back().changed = &GlobalSettingsChanged;
+         c.settings.back().changed = [](DeviceData& device_data) {
+            float saved_ui = 0.f;
+            if (!reshade::get_config_value(nullptr, NAME, "UIPaperWhite", saved_ui) || saved_ui <= 0.f)
+               cb_luma_global_settings.UIPaperWhite = cb_luma_global_settings.ScenePaperWhite;
+            device_data.cb_luma_global_settings_dirty = true;
+         };
          c.settings.back().without_upgrades = true;
          c.settings.back().only_reset_if_available = true;
       }
@@ -1980,7 +1985,7 @@ namespace NativeSettingsUI
 
       painter.draw = ImGui::GetForegroundDrawList();
       painter.font = GetResources().font.get();
-      painter.brightness = GetBrightness(cb_luma_global_settings.DisplayMode, cb_luma_global_settings.ScenePaperWhite, page.overlay_white);
+      painter.brightness = GetBrightness(cb_luma_global_settings.DisplayMode, cb_luma_global_settings.UIPaperWhite, page.overlay_white);
       const ImDrawListFlags flags = painter.draw->Flags;
       painter.draw->Flags |= ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AntiAliasedLines;
       if (luma) // The game shows its own rows again right away, so these can't fade out

@@ -24,7 +24,7 @@
 //    1 km here, so the mountains of some battle stages (s100, s104, s107, s110) were still cut off, along a line that moves with the camera.
 namespace DepthPrecision
 {
-   inline bool enabled = false;
+   inline bool enabled = true;
 
    constexpr float kGameNear = 10.f, kGameFar = 100000.f, kExtendedFar = 400000.f;
    // Never 50: that is the field camera's value. zNear itself tells which cameras are ours.
@@ -169,9 +169,16 @@ namespace DepthPrecision
       if (extend_far.load(std::memory_order_relaxed)) new_far = kExtendedFar;
       if (raise_near.load(std::memory_order_relaxed))
       {
+         const auto* const cam_eye = reinterpret_cast<const float*>(camera + 0x08);
+         const auto* const cam_look = reinterpret_cast<const float*>(camera + 0x18);
+         // 0x00CF9244 copies the battle camera onto the stack with eye=(0,0,0) and look=orig.look-orig.eye
+         // for skybox rendering. Give it the active zNear/zFar without feeding (0,0,0) into Policy::OnCamera
+         // (otherwise main_cam <-> sky_copy would trigger 2 false camera cuts every frame and pin zNear to 10 cm).
+         const bool is_origin_sky_copy = (cam_eye[0] == 0.f && cam_eye[1] == 0.f && cam_eye[2] == 0.f);
          auto& s = Get();
          const std::lock_guard lock(s.mutex);
-         s.policy.OnCamera(reinterpret_cast<const float*>(camera + 0x08), reinterpret_cast<const float*>(camera + 0x18));
+         if (!is_origin_sky_copy)
+            s.policy.OnCamera(cam_eye, cam_look);
          new_near = s.policy.near_cm;
          stat_raises.store(s.policy.raises, std::memory_order_relaxed);
          stat_drops.store(s.policy.drops, std::memory_order_relaxed);

@@ -28,6 +28,9 @@ namespace Shadows
    inline float softness = 1.f;
    inline std::atomic<uint32_t> caster_draws = 0, masks = 0, kept_masks = 0, forward_draws = 0, forward_patched = 0, fade_sphere_patched = 0, gbuf_fade_patched = 0;
    inline std::atomic<uint32_t> sharp_maps = 0, loose_maps = 0, game_maps = 0, near_maps = 0; // Maps that a mask read: ours, ours but not in the same place as before, the game's, enlarged ones
+   inline std::atomic<int> diag_near_zoom = 0;
+   inline std::atomic<float> diag_c0_texel = 0.f;
+   inline std::atomic<float> diag_focus_dist = 0.f;
 
    inline std::atomic<uint32_t> skipped_game_draws = 0; // Draws into the game's own maps that weren't needed
    inline std::atomic<bool> game_maps_filled = false;   // In this frame
@@ -64,6 +67,9 @@ namespace Shadows
       uint8_t cascade_count = 4;
       bool has_spc_scl = false;
       bool has_fade_sphere = false;
+      bool has_chara_gi = false;
+      bool is_hair = false;
+      bool has_rim_tame = false;
       int8_t transmit_slot = -1; // "sSSSTransmitMap", only in "pbb-*snsss_cll"
       uint32_t other_slots = 0;  // The 2D textures that aren't redirected, see "FindHiddenReader"
       std::vector<uint8_t> code;
@@ -73,29 +79,50 @@ namespace Shadows
    inline std::shared_mutex gbuf_fade_code_mutex;
    inline std::unordered_map<uint32_t, std::vector<uint8_t>> gbuf_fade_patched_code;
    inline std::shared_mutex skinned_vs_mutex;
-   inline std::unordered_set<uint32_t> skinned_caster_vs;
+   inline std::unordered_set<uint32_t> skinned_caster_vs_overflow;
+   inline std::atomic<uint32_t> skinned_vs_overflow_count = 0;
+   constexpr uint32_t kSkinnedVsTableMask = 2047u; // 2048-slot lock-free open-addressed hash table (game has < 200 skinned VS hashes)
+   inline std::atomic<uint32_t> skinned_vs_table[kSkinnedVsTableMask + 1u] = {};
 
    // Tracks skinned character vertex shaders (those declaring BLENDINDICES in DXBC ISGN) so character shadow casters
    // draw double-sided (CULL_NONE) into our sharp/near shadow maps, sealing single-sided face/hair/collar shadow holes
    // without ever affecting static indoor ceilings/walls.
    inline void OnVertexShader(uint32_t shader_hash, const std::byte* shader_object, size_t shader_object_size)
    {
-      if (!shader_object || shader_object_size < 32) return;
+      if (shader_hash == 0 || !shader_object || shader_object_size < 32) return;
       static constexpr char needle[] = "BLENDINDICES";
       const char* const bytes = reinterpret_cast<const char*>(shader_object);
       if (std::search(bytes, bytes + shader_object_size, needle, needle + sizeof(needle) - 1) == bytes + shader_object_size) return;
+      uint32_t slot = (shader_hash * 2654435761u) & kSkinnedVsTableMask;
+      for (uint32_t probe = 0; probe < 64u; probe++, slot = (slot + 1u) & kSkinnedVsTableMask)
+      {
+         uint32_t cur = skinned_vs_table[slot].load(std::memory_order_acquire);
+         if (cur == shader_hash) return;
+         if (cur == 0u && skinned_vs_table[slot].compare_exchange_strong(cur, shader_hash, std::memory_order_acq_rel, std::memory_order_acquire))
+            return;
+         if (cur == shader_hash) return;
+      }
       const std::unique_lock lock(skinned_vs_mutex);
-      skinned_caster_vs.insert(shader_hash);
+      if (skinned_caster_vs_overflow.insert(shader_hash).second)
+         skinned_vs_overflow_count.fetch_add(1u, std::memory_order_release);
    }
 
    inline bool IsSkinnedCasterVS(uint32_t vs_hash)
    {
       if (vs_hash == 0) return false;
+      uint32_t slot = (vs_hash * 2654435761u) & kSkinnedVsTableMask;
+      for (uint32_t probe = 0; probe < 64u; probe++, slot = (slot + 1u) & kSkinnedVsTableMask)
+      {
+         const uint32_t cur = skinned_vs_table[slot].load(std::memory_order_acquire);
+         if (cur == vs_hash) return true;
+         if (cur == 0u) break;
+      }
+      if (skinned_vs_overflow_count.load(std::memory_order_acquire) == 0u) return false;
       const std::shared_lock lock(skinned_vs_mutex);
-      return skinned_caster_vs.contains(vs_hash);
+      return skinned_caster_vs_overflow.contains(vs_hash);
    }
 
-   struct ForwardSettings // Bound to cb6 in patched forward shaders (0..11 = cascades 0..3, 12..15 = Cascade 0 near_window, 16 = mrlr vAmbSpcScl, 17 = per-pixel Camera Fade-Sphere, 18 = place of "sSSSTransmitMap")
+   struct ForwardSettings // Bound to cb6 in patched forward shaders (0..11 = cascades 0..3, 12..15 = Cascade 0 near_window, 16 = mrlr vAmbSpcScl, 17 = per-pixel Camera Fade-Sphere, 18 = "sSSSTransmitMap", 19..20 = forward CharaGI + rim tame)
    {
       float vSMOf[map_count][4];
       float scSMD[map_count][4];
@@ -107,7 +134,10 @@ namespace Shadows
       float amb_spc_scl[4]; // rgb = mrlr vAmbSpcScl so stage camera-fade props match deferred twilight/indoor reflections
       float fade_sphere[4]; // x = R_inner (cm), y = 1 / (R_outer - R_inner), z = enabled (0/1), w = 0. Always off, see "ForwardScope"
       float transmit[4];    // Position in the game's map * xy + zw is the one in the sheet
+      float chara_gi_scale[4]; // xy = (480 / targetW, 270 / targetH), z = giStrength, w = aoStrength (0 when inactive)
+      float chara_gi_clamp[4]; // xy = (479, 269), z = isHair (0/1), w = rimTameEnable (0/1)
    };
+   constexpr UINT chara_gi_tex_slot = 22u, chara_dir_tex_slot = 23u;
 
    struct GBufferFadeSettings // Bound to cb7 in patched 4-MRT GBuffer shaders of the stage for the near-lens fade sphere
    {
@@ -155,9 +185,19 @@ namespace Shadows
       };
       std::unordered_map<ID3D11Resource*, Map> maps;
       std::unordered_map<ID3D11Resource*, DepthViews> depths;
-      std::map<ID3D11DepthStencilState*, std::pair<com_ptr<ID3D11DepthStencilState>, com_ptr<ID3D11DepthStencilState>>> depth_states; // The game's, then the same without writing
-      std::map<ID3D11RasterizerState*, std::pair<com_ptr<ID3D11RasterizerState>, com_ptr<ID3D11RasterizerState>>> scissor_states; // The game's, then the same with scissors
-      std::map<ID3D11RasterizerState*, std::pair<com_ptr<ID3D11RasterizerState>, com_ptr<ID3D11RasterizerState>>> scissor_cull_none_states; // Same with scissors + CULL_NONE for skinned character casters
+      std::unordered_map<ID3D11DepthStencilState*, std::pair<com_ptr<ID3D11DepthStencilState>, com_ptr<ID3D11DepthStencilState>>> depth_states; // The game's, then the same without writing
+      std::unordered_map<ID3D11RasterizerState*, std::pair<com_ptr<ID3D11RasterizerState>, com_ptr<ID3D11RasterizerState>>> scissor_states; // The game's, then the same with scissors
+      std::unordered_map<ID3D11RasterizerState*, std::pair<com_ptr<ID3D11RasterizerState>, com_ptr<ID3D11RasterizerState>>> scissor_cull_none_states; // Same with scissors + CULL_NONE for skinned character casters
+      ID3D11RasterizerState* last_scissor_key[2] = {};
+      ID3D11RasterizerState* last_scissor_val[2] = {};
+      struct ForwardShaderCache
+      {
+         com_ptr<ID3D11PixelShader> ps;
+         uint8_t first_slot = 0, cascade_count = 0;
+         int8_t transmit_slot = -1;
+         bool has_spc_scl = false, has_chara_gi = false, is_hair = false, has_rim_tame = false;
+         bool known_present = false;
+      };
       com_ptr<ID3D11DepthStencilView> sheet_depth[2][2]; // Without and with the game's map, narrow and wide. Shared, the game draws one map after the other
       // The map that is being drawn. Its sheet stays bound in place of the game's map, until the first draw that isn't a caster of it
       Map* open = nullptr;
@@ -166,12 +206,17 @@ namespace Shadows
       com_ptr<ID3D11DepthStencilView> open_dsv;
       ShadowWindow::View view; // Of the last mask
       uint64_t view_frame = 0;
+      float focus_dist = 0.f; // Telephoto cutscene camera->subject distance for centering the zoomed near shadow tile
       com_ptr<ID3D11BlendState> only_alpha, no_alpha;
       com_ptr<ID3D11Buffer> settings, forward_settings, gbuf_fade_cb;
       com_ptr<ID3D11Buffer> skin_constants, skin_work, skin_places; // The game's constants of "skin_hash" with other "vCOffset", what they are put together in, and those
       UINT skin_size = 0;
-      std::unordered_map<uint32_t, com_ptr<ID3D11PixelShader>> forward_shaders;
+      std::unordered_map<uint32_t, ForwardShaderCache> forward_shaders;
       std::unordered_map<uint32_t, com_ptr<ID3D11PixelShader>> gbuf_fade_shaders;
+      uint32_t last_gbuf_fade_hash = 0;
+      ID3D11PixelShader* last_gbuf_fade_ps = nullptr;
+      uint64_t gbuf_vp_frame = 0;
+      float last_gbuf_vfov = -1.f;
       ID3D11Resource* last_mask_maps[map_count] = {};
       ForwardSettings last_forward_settings = {};
       bool has_forward_settings = false;
@@ -505,12 +550,41 @@ namespace Shadows
       const int transmit_slot = FindTexture(shader_object, shader_object_size, "sSSSTransmitMap");
       if (transmit_slot >= 0 && !patched.empty()) patched = RedirectTransmit(patched, uint32_t(transmit_slot));
       if (patched.empty()) return false;
+      // Forward character shaders (blouses 0x76FAB128, Reflector outfits 0x8706CDC6, trim, sheer, accessories, hair):
+      // chain character-only dilated RTGI/ambient blending (t22/t23 + cb6[19..20]) and toggleable rim taming (cb6[20].w).
+      bool has_chara_gi = false, is_hair = false, has_rim_tame = false;
+      CharacterPatches::RdefInfo rdef;
+      if (CharacterPatches::ParseRdef(shader_object, shader_object_size, rdef) &&
+          (rdef.ramp_index_reg >= 0 || rdef.rm_index_reg >= 0 || rdef.has_hair_highlight))
+      {
+         is_hair = rdef.has_hair_highlight;
+         if (rdef.amb_lit_reg >= 0 && rdef.amb_dif_slot >= 0)
+         {
+            CharacterPatches::Tokens with_gi = CharacterPatches::InjectForwardCharaGI(patched.data(), patched.size(), rdef.amb_lit_reg, rdef.amb_dif_slot, forward_cb_slot, chara_gi_tex_slot, chara_dir_tex_slot);
+            if (!with_gi.empty()) { patched = std::move(with_gi); has_chara_gi = true; }
+         }
+         if (rdef.alr_reg >= 0 || (rdef.ramp_rim_reg >= 0 && rdef.ramp_rim_thres_reg >= 0))
+         {
+            CharacterPatches::Tokens with_rim = CharacterPatches::TameAlrAndRampRim(patched.data(), patched.size(), rdef.alr_reg, rdef.ramp_rim_reg, rdef.ramp_rim_thres_reg, rdef.ramp_rim_thres_comp, forward_cb_slot, 20u, 3u);
+            if (!with_rim.empty()) { patched = std::move(with_rim); has_rim_tame = true; }
+         }
+         if (rdef.crim_reg >= 0)
+         {
+            CharacterPatches::Tokens with_crim = CharacterPatches::TameBacklitRim(patched.data(), patched.size(), rdef.crim_reg, forward_cb_slot, 20u, 3u);
+            if (!with_crim.empty()) { patched = std::move(with_crim); has_rim_tame = true; }
+         }
+         if (is_hair && rdef.vamb_param_reg >= 0 && rdef.vamb_spc_wgt_reg >= 0 && rdef.vamb_spc_scl_reg >= 0)
+         {
+            CharacterPatches::Tokens with_hair = CharacterPatches::RefineHairSpecular(patched.data(), patched.size(), rdef.vamb_param_reg, rdef.vamb_spc_wgt_reg, rdef.vamb_spc_scl_reg, forward_cb_slot, 20u, 3u);
+            if (!with_hair.empty()) { patched = std::move(with_hair); has_rim_tame = true; }
+         }
+      }
       std::vector<uint8_t> container = Patch::BuildPatchedContainer(shader_object, shader_object_size, size_t(code - shader_object), patched.data(), patched.size() * sizeof(uint32_t));
       if (container.empty()) return false;
       uint32_t other_slots = GetTextureSlots(reinterpret_cast<const uint32_t*>(code), size / sizeof(uint32_t)) & ~(((1u << cascade_count) - 1u) << first_slot);
       if (transmit_slot >= 0) other_slots &= ~(1u << transmit_slot);
       const std::unique_lock lock(forward_code_mutex);
-      if (forward_patched_code.emplace(shader_hash, ForwardShaderInfo{ first_slot, cascade_count, vamb_param_reg >= 0, fade_patched, int8_t(transmit_slot), other_slots, std::move(container) }).second)
+      if (forward_patched_code.emplace(shader_hash, ForwardShaderInfo{ first_slot, cascade_count, vamb_param_reg >= 0, fade_patched, has_chara_gi, is_hair, has_rim_tame, int8_t(transmit_slot), other_slots, std::move(container) }).second)
       {
          forward_patched++;
          if (fade_patched) fade_sphere_patched++;
@@ -708,7 +782,11 @@ namespace Shadows
          const bool double_sided_char = IsSkinnedCasterVS(vs_hash);
          ID3D11RasterizerState* const with_scissors = WithScissors(device, state, false);
          ID3D11RasterizerState* const our_raster = double_sided_char ? WithScissors(device, state, true) : with_scissors;
-         if (our_raster != raster.get()) context->RSSetState(our_raster);
+         if (our_raster != raster.get())
+         {
+            context->RSSetState(our_raster);
+            changed_raster = true;
+         }
          if (bind)
          {
             ID3D11RenderTargetView* const target = map->sheet_rtv.get();
@@ -725,7 +803,11 @@ namespace Shadows
          }
 
          // The game's own, which the caller draws (keep original culling for exact game-map parity)
-         if (our_raster != with_scissors) context->RSSetState(with_scissors);
+         if (our_raster != with_scissors)
+         {
+            context->RSSetState(with_scissors);
+            changed_raster = (with_scissors != raster.get());
+         }
          for (UINT i = 0; i < viewport_count; i++) moved[i].TopLeftX += float(game_left);
          context->RSSetViewports(viewport_count, moved);
          D3D11_RECT area = { LONG(game_left), 0, LONG(game_left + map->size), LONG(map->size) };
@@ -737,12 +819,13 @@ namespace Shadows
          if (!context) return;
          context->RSSetViewports(viewport_count, viewports);
          context->RSSetScissorRects(scissor_count, scissors);
-         context->RSSetState(raster.get());
+         if (changed_raster) context->RSSetState(raster.get());
       }
       CasterScope(const CasterScope&) = delete;
 
       ID3D11DeviceContext* context = nullptr; // Null if the draw doesn't change
       bool replaced = false;
+      bool changed_raster = false;
 
    private:
       // First draw of this frame into this map
@@ -792,7 +875,8 @@ namespace Shadows
 
       void Open(ID3D11Device* device, DeviceState& state, DeviceState::Map& map, ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv)
       {
-         if (!CreateSheet(device, state, map, close_up && map.is_first && ShadowWindow::Zoom(map.window, map.near_zoom) > 1)) return;
+         const ShadowWindow::View* const view = (state.view_frame + 1 == state.frame) ? &state.view : nullptr;
+         if (!CreateSheet(device, state, map, close_up && map.is_first && ShadowWindow::Zoom(map.window, map.near_zoom, view) > 1)) return;
          constexpr FLOAT empty[4] = { 1.f, 1.f, 1.f, 1.f };
          context->ClearRenderTargetView(map.sheet_rtv.get(), empty);
          context->ClearDepthStencilView(state.sheet_depth[map.legacy][map.wide].get(), D3D11_CLEAR_DEPTH, 1.f, 0);
@@ -812,16 +896,28 @@ namespace Shadows
          ShadowWindow::Projection caster;
          const bool known = ConstantWatch::Get(constants.get(), sizeof(matrix), matrix) && ShadowWindow::Read(matrix, true, caster);
          ShadowWindow::OnCaster(map.window, known ? &caster : nullptr, first, sharp_size);
+         if (first && map.is_first)
+            diag_c0_texel.store(float((std::max)(map.window.texel[0], map.window.texel[1])), std::memory_order_relaxed);
          // The camera is the one of the last frame: whatever it shows more of by now still has the whole map
-         if (first && known && map.wide && close_up && map.is_first && map.window.has_last && state.view_frame + 1 == state.frame && (map.near_zoom = ShadowWindow::Zoom(map.window, map.near_zoom)) > 1)
+         if (first && known && map.wide && close_up && map.is_first && map.window.has_last && state.view_frame + 1 == state.frame && (map.near_zoom = ShadowWindow::Zoom(map.window, map.near_zoom, &state.view)) > 1)
          {
-            map.near_window = ShadowWindow::Enlarge(map.window, state.view, map.near_zoom, sharp_size);
+            map.near_window = ShadowWindow::Enlarge(map.window, state.view, map.near_zoom, sharp_size, double(state.focus_dist));
             map.near_frame = state.frame;
+            diag_near_zoom.store(map.near_zoom, std::memory_order_relaxed);
+            diag_focus_dist.store(state.focus_dist, std::memory_order_relaxed);
+         }
+         else if (first && map.is_first)
+         {
+            diag_near_zoom.store(1, std::memory_order_relaxed);
+            diag_focus_dist.store(0.f, std::memory_order_relaxed);
          }
       }
 
       ID3D11RasterizerState* WithScissors(ID3D11Device* device, DeviceState& state, bool cull_none)
       {
+         const int idx = cull_none ? 1 : 0;
+         if (raster.get() == state.last_scissor_key[idx] && state.last_scissor_val[idx])
+            return state.last_scissor_val[idx];
          auto& table = cull_none ? state.scissor_cull_none_states : state.scissor_states;
          const auto [entry, added] = table.try_emplace(raster.get());
          if (added)
@@ -837,7 +933,10 @@ namespace Shadows
                device->CreateRasterizerState(&desc, &entry->second.second);
             }
          }
-         return entry->second.second.get();
+         ID3D11RasterizerState* const out = entry->second.second.get();
+         state.last_scissor_key[idx] = raster.get();
+         state.last_scissor_val[idx] = out;
+         return out;
       }
 
       void Draw(const ShadowWindow::Viewport& window, UINT left, std::function<void()>* original_draw)
@@ -1123,38 +1222,47 @@ namespace Shadows
    // The skin of the deferred pass ("skin_hash") too, by its own constants: so it doesn't matter whether the game's shader draws it or the one of "CharacterShading".
    struct ForwardScope
    {
-      ForwardScope(ID3D11Device* device, ID3D11DeviceContext* new_context, DeviceState& state, uint32_t shader_hash, bool skip_shader_swap = false, float cam_dist = 320.f)
+      ForwardScope(ID3D11Device* device, ID3D11DeviceContext* new_context, DeviceState& state, uint32_t shader_hash, bool skip_shader_swap = false, float cam_dist = 320.f, ID3D11ShaderResourceView* chara_gi_srv = nullptr, ID3D11ShaderResourceView* chara_dir_srv = nullptr, float chara_gi_str = 0.f, float chara_ao_str = 0.f, bool tame_rim = false)
       {
          if (shader_hash == skin_hash)
          {
             if (state.active) RedirectSkin(device, new_context, state);
             return;
          }
-         if (!state.active && !camera_fade_sphere) return;
-         uint8_t first_slot = 0, cascade_count = 0;
-         int transmit_slot = -1;
-         bool has_spc_scl = false;
-         ID3D11PixelShader* patched_ps = nullptr;
+         if (!state.active && !camera_fade_sphere && !chara_gi_srv && !tame_rim) return;
+         // Per-device record-thread cache avoids taking forward_code_mutex on every draw (0 locks in steady state)
+         const auto [cache_it, cache_added] = state.forward_shaders.try_emplace(shader_hash);
+         DeviceState::ForwardShaderCache& fc = cache_it->second;
+         if (cache_added)
          {
             const std::shared_lock lock(forward_code_mutex);
             const auto it = forward_patched_code.find(shader_hash);
-            if (it == forward_patched_code.end()) return;
-            first_slot = it->second.first_slot;
-            cascade_count = it->second.cascade_count;
-            has_spc_scl = it->second.has_spc_scl;
-            if (!skip_shader_swap) transmit_slot = it->second.transmit_slot;
-            if (!skip_shader_swap)
+            if (it != forward_patched_code.end())
             {
-               const auto [entry, added] = state.forward_shaders.try_emplace(shader_hash);
-               if (added)
-                  device->CreatePixelShader(it->second.code.data(), it->second.code.size(), nullptr, &entry->second);
-               patched_ps = entry->second.get();
-               if (!patched_ps)
-               {
-                  if (state.active) LatchLegacy(state, "one of our shaders can't be created", shader_hash);
-                  return;
-               }
+               fc.known_present = true;
+               fc.first_slot = it->second.first_slot;
+               fc.cascade_count = it->second.cascade_count;
+               fc.has_spc_scl = it->second.has_spc_scl;
+               fc.has_chara_gi = it->second.has_chara_gi;
+               fc.is_hair = it->second.is_hair;
+               fc.has_rim_tame = it->second.has_rim_tame;
+               fc.transmit_slot = it->second.transmit_slot;
+               device->CreatePixelShader(it->second.code.data(), it->second.code.size(), nullptr, &fc.ps);
             }
+         }
+         if (!fc.known_present) return;
+         const uint8_t first_slot = fc.first_slot;
+         const uint8_t cascade_count = fc.cascade_count;
+         const bool has_spc_scl = fc.has_spc_scl;
+         const bool has_chara_gi = fc.has_chara_gi;
+         const bool is_hair = fc.is_hair;
+         const bool has_rim_tame = fc.has_rim_tame;
+         const int transmit_slot = skip_shader_swap ? -1 : fc.transmit_slot;
+         ID3D11PixelShader* const patched_ps = skip_shader_swap ? nullptr : fc.ps.get();
+         if (!skip_shader_swap && !patched_ps)
+         {
+            if (state.active) LatchLegacy(state, "one of our shaders can't be created", shader_hash);
+            return;
          }
 
          com_array<ID3D11ShaderResourceView, map_count> srvs;
@@ -1260,7 +1368,31 @@ namespace Shadows
             }
          }
          const bool custom_spc_scl = has_spc_scl && (std::fabs(fs.amb_spc_scl[0] - 1.f) > 1e-3f || std::fabs(fs.amb_spc_scl[1] - 1.f) > 1e-3f || std::fabs(fs.amb_spc_scl[2] - 1.f) > 1e-3f);
-         if (!any_sharp && !custom_spc_scl) return;
+         const bool want_chara_gi = has_chara_gi && chara_gi_srv && chara_dir_srv && (chara_gi_str > 0.f || chara_ao_str > 0.f);
+         const bool want_rim_tame = has_rim_tame && tame_rim;
+         if (!any_sharp && !custom_spc_scl && !want_chara_gi && !want_rim_tame) return;
+
+         if (want_chara_gi)
+         {
+            float vp_w = state.last_vp_w > 64.f ? state.last_vp_w : 1920.f;
+            float vp_h = state.last_vp_h > 64.f ? state.last_vp_h : 1080.f;
+            D3D11_VIEWPORT vp = {};
+            UINT vpc = 1;
+            new_context->RSGetViewports(&vpc, &vp);
+            if (vpc >= 1 && vp.Width >= 64.f && vp.Height >= 64.f)
+            {
+               vp_w = vp.Width;
+               vp_h = vp.Height;
+            }
+            fs.chara_gi_scale[0] = 480.f / vp_w;
+            fs.chara_gi_scale[1] = 270.f / vp_h;
+            fs.chara_gi_scale[2] = chara_gi_str;
+            fs.chara_gi_scale[3] = chara_ao_str;
+         }
+         fs.chara_gi_clamp[0] = 479.f;
+         fs.chara_gi_clamp[1] = 269.f;
+         fs.chara_gi_clamp[2] = is_hair ? 1.f : 0.f;
+         fs.chara_gi_clamp[3] = want_rim_tame ? 1.f : 0.f;
 
          if (!state.forward_settings)
          {
@@ -1292,6 +1424,13 @@ namespace Shadows
             orig_single = transmit;
             context->PSSetShaderResources(single_slot, 1, &transmit_sheet);
          }
+         if (want_chara_gi)
+         {
+            context->PSGetShaderResources(chara_gi_tex_slot, 2, &orig_chara_gi[0]);
+            ID3D11ShaderResourceView* cgi[2] = { chara_gi_srv, chara_dir_srv };
+            context->PSSetShaderResources(chara_gi_tex_slot, 2, cgi);
+            bound_chara_gi = true;
+         }
          if (!skip_shader_swap)
          {
             context->PSGetShader(&orig_ps, nullptr, nullptr);
@@ -1308,6 +1447,11 @@ namespace Shadows
          context->PSSetShaderResources(slot_start, slot_count, srvs);
          srvs[0] = orig_single.get();
          if (single_slot >= 0) context->PSSetShaderResources(single_slot, 1, srvs);
+         if (bound_chara_gi)
+         {
+            ID3D11ShaderResourceView* cgi[2] = { orig_chara_gi[0].get(), orig_chara_gi[1].get() };
+            context->PSSetShaderResources(chara_gi_tex_slot, 2, cgi);
+         }
          ID3D11Buffer* cb = orig_cb.get();
          context->PSSetConstantBuffers(cb_slot, 1, &cb);
       }
@@ -1316,9 +1460,11 @@ namespace Shadows
       ID3D11DeviceContext* context = nullptr;
       UINT slot_start = 0, slot_count = 0, cb_slot = forward_cb_slot;
       int single_slot = -1;
+      bool bound_chara_gi = false;
       com_ptr<ID3D11PixelShader> orig_ps;
       com_ptr<ID3D11Buffer> orig_cb;
       com_array<ID3D11ShaderResourceView, map_count> orig_srvs; com_ptr<ID3D11ShaderResourceView> orig_single;
+      com_array<ID3D11ShaderResourceView, 2> orig_chara_gi;
 
    private:
       static DeviceState::Map* FindSharp(DeviceState& state, ID3D11ShaderResourceView* srv)
@@ -1415,63 +1561,86 @@ namespace Shadows
       GBufferFadeScope(ID3D11Device* device, ID3D11DeviceContext* new_context, DeviceState& state, uint32_t shader_hash, float jitter_x, float jitter_y, float vfov_rad, float zoom_scale, bool in_cutscene_playback = false)
       {
          // Whatever a cutscene puts right in front of the camera is meant to be there
-         if (!camera_fade_sphere || in_cutscene_playback) return;
+         if (!camera_fade_sphere || in_cutscene_playback || shader_hash == 0) return;
          ID3D11PixelShader* patched_ps = nullptr;
+         if (shader_hash == state.last_gbuf_fade_hash)
          {
-            const std::shared_lock lock(gbuf_fade_code_mutex);
-            const auto it = gbuf_fade_patched_code.find(shader_hash);
-            if (it == gbuf_fade_patched_code.end()) return;
+            patched_ps = state.last_gbuf_fade_ps;
+            if (!patched_ps) return;
+         }
+         else
+         {
             const auto [entry, added] = state.gbuf_fade_shaders.try_emplace(shader_hash);
             if (added)
-               device->CreatePixelShader(it->second.data(), it->second.size(), nullptr, &entry->second);
+            {
+               const std::shared_lock lock(gbuf_fade_code_mutex);
+               const auto it = gbuf_fade_patched_code.find(shader_hash);
+               if (it != gbuf_fade_patched_code.end())
+                  device->CreatePixelShader(it->second.data(), it->second.size(), nullptr, &entry->second);
+            }
             patched_ps = entry->second.get();
+            state.last_gbuf_fade_hash = shader_hash;
+            state.last_gbuf_fade_ps = patched_ps;
             if (!patched_ps) return;
          }
 
-         float vp_w = state.last_vp_w, vp_h = state.last_vp_h;
-         D3D11_VIEWPORT vp = {};
-         UINT vp_count = 1;
-         new_context->RSGetViewports(&vp_count, &vp);
-         if (vp_count >= 1 && vp.Width >= 64.f && vp.Height >= 64.f)
-         {
-            vp_w = vp.Width;
-            vp_h = vp.Height;
-            state.last_vp_w = vp_w;
-            state.last_vp_h = vp_h;
-         }
-         if (vp_w < 64.f || vp_h < 64.f) return;
-
          const float vfov = std::clamp(std::isfinite(vfov_rad) ? vfov_rad : 0.78539816f, 0.25f, 2.25f);
-         const float tan_half_y = std::tan(vfov * 0.5f);
-         const float tan_half_x = tan_half_y * (vp_w / vp_h);
-         // In units of the near plane (50 cm in the field), see "InjectNearLensFade". Everything is gone where the corners of the picture
-         // reach the near plane, so that it never cuts a hard edge
-         const float r_inner = std::sqrt(1.f + tan_half_x * tan_half_x + tan_half_y * tan_half_y);
-         const float r_outer = r_inner + 0.5f;
-         (void)jitter_x; (void)jitter_y; (void)zoom_scale;
-         const float temporal_phase = 0.f; // Static IGN dither keeps GBuffer depth, normals, and MVs temporally coherent for DXR & DLAA
-
-         GBufferFadeSettings gs = {};
-         gs.proj_params[0] = 2.f / vp_w;
-         gs.proj_params[1] = -2.f / vp_h;
-         gs.proj_params[2] = tan_half_x;
-         gs.proj_params[3] = tan_half_y;
-         gs.fade_params[0] = r_inner;
-         gs.fade_params[1] = 1.f / (r_outer - r_inner);
-         gs.fade_params[2] = 1.f;
-         gs.fade_params[3] = temporal_phase;
-
-         if (!state.gbuf_fade_cb)
+         if (!state.has_gbuf_fade || state.gbuf_vp_frame != state.frame || state.last_gbuf_vfov != vfov)
          {
-            const CD3D11_BUFFER_DESC desc(sizeof(GBufferFadeSettings), D3D11_BIND_CONSTANT_BUFFER);
-            if (FAILED(device->CreateBuffer(&desc, nullptr, &state.gbuf_fade_cb))) return;
+            float vp_w = state.last_vp_w, vp_h = state.last_vp_h;
+            if (state.gbuf_vp_frame != state.frame || vp_w < 64.f || vp_h < 64.f)
+            {
+               D3D11_VIEWPORT vp = {};
+               UINT vp_count = 1;
+               new_context->RSGetViewports(&vp_count, &vp);
+               if (vp_count >= 1 && vp.Width >= 64.f && vp.Height >= 64.f)
+               {
+                  vp_w = vp.Width;
+                  vp_h = vp.Height;
+                  state.last_vp_w = vp_w;
+                  state.last_vp_h = vp_h;
+                  state.gbuf_vp_frame = state.frame;
+               }
+            }
+            if (vp_w < 64.f || vp_h < 64.f) return;
+
+            const float tan_half_y = std::tan(vfov * 0.5f);
+            const float tan_half_x = tan_half_y * (vp_w / vp_h);
+            // In units of the near plane (50 cm in the field), see "InjectNearLensFade". Everything is gone where the corners of the picture
+            // reach the near plane, so that it never cuts a hard edge
+            const float r_inner = std::sqrt(1.f + tan_half_x * tan_half_x + tan_half_y * tan_half_y);
+            const float r_outer = r_inner + 0.5f;
+            (void)jitter_x; (void)jitter_y; (void)zoom_scale;
+            const float temporal_phase = 0.f; // Static IGN dither keeps GBuffer depth, normals, and MVs temporally coherent for DXR & DLAA
+
+            GBufferFadeSettings gs = {};
+            gs.proj_params[0] = 2.f / vp_w;
+            gs.proj_params[1] = -2.f / vp_h;
+            gs.proj_params[2] = tan_half_x;
+            gs.proj_params[3] = tan_half_y;
+            gs.fade_params[0] = r_inner;
+            gs.fade_params[1] = 1.f / (r_outer - r_inner);
+            gs.fade_params[2] = 1.f;
+            gs.fade_params[3] = temporal_phase;
+
+            if (!state.gbuf_fade_cb)
+            {
+               const CD3D11_BUFFER_DESC desc(sizeof(GBufferFadeSettings), D3D11_BIND_CONSTANT_BUFFER);
+               if (FAILED(device->CreateBuffer(&desc, nullptr, &state.gbuf_fade_cb))) return;
+            }
+            if (!state.has_gbuf_fade || state.gbuf_fade_frame != state.frame || std::memcmp(&state.last_gbuf_fade, &gs, sizeof(gs)) != 0)
+            {
+               new_context->UpdateSubresource(state.gbuf_fade_cb.get(), 0, nullptr, &gs, 0, 0);
+               state.last_gbuf_fade = gs;
+               state.has_gbuf_fade = true;
+               state.gbuf_fade_frame = state.frame;
+            }
+            state.last_gbuf_vfov = vfov;
          }
-         if (!state.has_gbuf_fade || state.gbuf_fade_frame != state.frame || std::memcmp(&state.last_gbuf_fade, &gs, sizeof(gs)) != 0)
+         else
          {
-            new_context->UpdateSubresource(state.gbuf_fade_cb.get(), 0, nullptr, &gs, 0, 0);
-            state.last_gbuf_fade = gs;
-            state.has_gbuf_fade = true;
-            state.gbuf_fade_frame = state.frame;
+            (void)jitter_x; (void)jitter_y; (void)zoom_scale;
+            if (!state.gbuf_fade_cb) return;
          }
 
          context = new_context;

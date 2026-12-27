@@ -200,41 +200,60 @@ namespace ShadowWindow
    }
 
    // How much larger the part of the first map that lies right in front of the camera is drawn once more. 1 if the map is fine enough as it is.
-   // Only whole numbers: then the texels of both maps are steady together
-   inline int Zoom(const Map& map, int current_zoom = 0)
+   // Only whole numbers: then the texels of both maps are steady together. Tight telephoto lenses (e.g. 16-deg cutscene close-ups) tighten the target texel size proportionally.
+   inline int Zoom(const Map& map, int current_zoom = 0, const View* view = nullptr)
    {
-      constexpr double wanted = 0.09; // World units per texel: refines close-up character self-shadows (hair, collar, arms) in cutscenes & gameplay
+      double wanted = 0.09; // World units per texel at standard ~45 deg FOV
+      int max_zoom = 4;
+      if (view)
+      {
+         const double dx = view->ray[2][0] - view->ray[0][0], dy = view->ray[2][1] - view->ray[0][1], dz = view->ray[2][2] - view->ray[0][2];
+         const double tan_half_y = 0.5 * std::sqrt(dx * dx + dy * dy + dz * dz);
+         if (tan_half_y > 0.02 && tan_half_y < 0.35)
+         {
+            const double fov_scale = std::clamp(tan_half_y / 0.41421356, 0.35, 1.0);
+            wanted *= fov_scale;
+            if (tan_half_y < 0.25) max_zoom = 6;
+         }
+      }
       const double texel = (std::max)(map.texel[0], map.texel[1]);
       if (!(texel > 0.0)) return 1;
       const double ratio = texel / wanted;
-      const int raw = std::clamp(int(std::lround(ratio)), 1, 4);
-      if (current_zoom < 1 || current_zoom > 4 || raw == current_zoom) return raw;
-      // +/-12% hysteresis deadband around the 1.5, 2.5, 3.5 thresholds so slight camera pitch changes don't chatter near_zoom
+      const int raw = std::clamp(int(std::lround(ratio)), 1, max_zoom);
+      if (current_zoom < 1 || current_zoom > max_zoom || raw == current_zoom) return raw;
+      // +/-12% hysteresis deadband around the 1.5, 2.5, ... thresholds so slight camera pitch changes don't chatter near_zoom
       int z = current_zoom;
-      while (z < 4 && ratio > (double(z) + 0.5) * 1.12) z++;
+      while (z < max_zoom && ratio > (double(z) + 0.5) * 1.12) z++;
       while (z > 1 && ratio < (double(z) - 0.5) * 0.88) z--;
       return z;
    }
 
-   // The viewport for that part. The whole map would be larger than the texture, only what the camera sees up close falls into it: as much depth as fits
-   inline Viewport Enlarge(const Map& map, const View& view, int zoom, double size)
+   // The viewport for that part. The whole map would be larger than the texture, only what the camera sees up close falls into it: as much depth as fits.
+   // On telephoto cutscene shots where the subject (focus_dist) sits past 70% of the near-tile reach from the lens, centers the tile around focus_dist so close-up characters never fall out of the near tile.
+   inline Viewport Enlarge(const Map& map, const View& view, int zoom, double size, double focus_dist = 0.0)
    {
       const Viewport& whole = map.viewport;
       const double extent[2] = { whole.width * zoom, whole.height * zoom };
-      double eye[2], low[2], high[2], depth = 1e9;
+      double eye[2], low[2], high[2], mid_along[2], depth = 1e9;
+      double mid[3] = {};
+      for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) mid[j] += 0.25 * view.ray[i][j];
       for (int c = 0; c < 2; c++)
       {
          const auto Along = [&](const double* v) { return (v[0] * map.last.axis[c][0] + v[1] * map.last.axis[c][1] + v[2] * map.last.axis[c][2]) * map.last.scale[c]; };
          eye[c] = Along(view.eye) + map.last.offset[c];
+         mid_along[c] = Along(mid);
          low[c] = high[c] = 0.0;
          for (const auto& ray : view.ray) low[c] = (std::min)(low[c], Along(ray)), high[c] = (std::max)(high[c], Along(ray));
          depth = (std::min)(depth, 0.9 * size / (extent[c] * (high[c] - low[c])));
       }
+      const bool center_on_focus = (focus_dist > 0.70 * depth && focus_dist < 2500.0);
+      const double cx = center_on_focus ? (eye[0] + focus_dist * mid_along[0]) : (eye[0] + depth * (low[0] + high[0]) * 0.5);
+      const double cy = center_on_focus ? (eye[1] + focus_dist * mid_along[1]) : (eye[1] + depth * (low[1] + high[1]) * 0.5);
       Viewport r;
       r.width = extent[0];
       r.height = extent[1];
-      r.left = zoom * whole.left - std::floor(zoom * whole.left + (eye[0] + depth * (low[0] + high[0]) * 0.5) * extent[0] - size * 0.5);
-      r.top = zoom * whole.top - std::floor(zoom * whole.top + (eye[1] + depth * (low[1] + high[1]) * 0.5) * extent[1] - size * 0.5);
+      r.left = zoom * whole.left - std::floor(zoom * whole.left + cx * extent[0] - size * 0.5);
+      r.top = zoom * whole.top - std::floor(zoom * whole.top + cy * extent[1] - size * 0.5);
       return r;
    }
 }

@@ -108,6 +108,16 @@ namespace FrameGeneration
    inline bool repeat = false, debug_view = false, use_clean = true;
    inline bool dev_force_fsr_dx11 = false;
    inline bool dev_ignore_refresh_rate = false;
+   // DLSS-G silhouette/dilation live tuning knobs:
+   // dilate_mode: 0=off(flag=0), 1=1px color-aware depth+mv(flag=0), 2=1px color-aware depth+mv(flag=1),
+   //              3=1px uncond depth+mv(flag=0), 4=1px uncond mv-only(flag=1), 5=hybrid 1px+color-aware 2px(flag=0),
+   //              6=1px uncond depth+mv(flag=1)
+   inline int dev_dlssg_dilate_mode = 5;
+   inline float dev_dlssg_color_thresh = 0.10f;
+   inline float dev_dlssg_depth_scale = 0.f;
+   inline float dev_dlssg_min_sep = 18.f;
+   inline float dev_dlssg_near_far = 0.f;
+   inline float dev_dlssg_jitter_scale = 1.f;
    inline std::atomic<int> dump_step = 0;
    inline std::filesystem::path dump_folder;
 #endif
@@ -205,6 +215,7 @@ namespace FrameGeneration
    struct Scene
    {
       com_ptr<ID3D11Resource> motion_vectors, depth;
+      com_ptr<ID3D11ShaderResourceView> motion_vectors_srv, depth_srv;
       uint32_t render_width = 0, render_height = 0;
       float jitter_x = 0.f, jitter_y = 0.f, fov = 0.f, near_plane = 0.f, far_plane = 0.f;
       uint64_t frame = 0;
@@ -213,6 +224,7 @@ namespace FrameGeneration
       com_ptr<ID3D11ComputeShader> interface_shader; // Null while it is still compiling
       com_ptr<ID3D11ComputeShader> encode_pq_shader;
       com_ptr<ID3D11ComputeShader> decode_pq_shader;
+      com_ptr<ID3D11ComputeShader> dilate_shader;
    };
 
    // Of the thread that presents, except for "clean"
@@ -225,6 +237,9 @@ namespace FrameGeneration
       Texture real, between, output, composed;
       Texture pq_in, pq_out; // For HDR PQ conversion (DLSS-G FP16 PQ or XeSS-FG R10G10B10A2 PQ)
       DXGI_FORMAT pq_format = DXGI_FORMAT_UNKNOWN;
+      Texture fg_dilated_depth, fg_dilated_mv; // Closest-depth dilated depth/MVs for DLSS-G silhouette AA fringes
+      com_ptr<ID3D11Buffer> fg_dilate_cb;
+      uint32_t fg_dilate_w = 0, fg_dilate_h = 0;
       Scene scene;
       std::atomic<bool> has_scene = false;
       bool is_composed = false;
@@ -367,6 +382,9 @@ namespace FrameGeneration
 #endif
       state.pq_in = state.pq_out = {};
       state.pq_format = DXGI_FORMAT_UNKNOWN;
+      state.fg_dilated_depth = state.fg_dilated_mv = {};
+      state.fg_dilate_cb = nullptr;
+      state.fg_dilate_w = state.fg_dilate_h = 0;
       state.running_backend = Backend::None;
       state.last_frame = UINT64_MAX;
       state.errors = 0;
@@ -412,6 +430,7 @@ namespace FrameGeneration
       native_shaders_definitions.emplace(CompileTimeStringHash("BR Frame Generation Interface"), ShaderDefinition{ "Luma_BR_FrameGenerationInterface", reshade::api::pipeline_subobject_type::compute_shader });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR Frame Generation Encode PQ"), ShaderDefinition{ "Luma_BR_FrameGenerationColor", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "encode_pq_cs" });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR Frame Generation Decode PQ"), ShaderDefinition{ "Luma_BR_FrameGenerationColor", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "decode_pq_cs" });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR Frame Generation Dilate"), ShaderDefinition{ "Luma_BR_FrameGenerationColor", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "dilate_fg_cs", { { "DILATE_FG", "1" } } });
    }
 
    // After Super Resolution, on the immediate context. The textures stay as they are until the present
@@ -589,6 +608,60 @@ namespace FrameGeneration
          return false;
       }
       state.pq_format = format;
+      return true;
+   }
+
+   inline bool EnsureDilatedTextures(State& state, uint32_t w, uint32_t h)
+   {
+      if (state.fg_dilated_depth.uav && state.fg_dilated_mv.uav && state.fg_dilate_w == w && state.fg_dilate_h == h) return true;
+      state.fg_dilated_depth = state.fg_dilated_mv = {};
+      state.fg_dilate_cb = nullptr;
+      state.fg_dilate_w = state.fg_dilate_h = 0;
+      D3D11_TEXTURE2D_DESC d = {};
+      d.Width = w;
+      d.Height = h;
+      d.Format = DXGI_FORMAT_R32_FLOAT;
+      if (!CreateTexture(state.device.get(), d, D3D11_BIND_UNORDERED_ACCESS, state.fg_dilated_depth)) return false;
+      d.Format = DXGI_FORMAT_R16G16_FLOAT;
+      if (!CreateTexture(state.device.get(), d, D3D11_BIND_UNORDERED_ACCESS, state.fg_dilated_mv))
+      {
+         state.fg_dilated_depth = {};
+         return false;
+      }
+      state.fg_dilate_w = w;
+      state.fg_dilate_h = h;
+      return true;
+   }
+
+   inline bool RunDilatePass(State& state, ID3D11ShaderResourceView* color_srv, float radius, float color_thresh, float dilate_depth)
+   {
+      const Scene& scene = state.scene;
+      if (!scene.dilate_shader || !scene.depth_srv || !scene.motion_vectors_srv || !color_srv) return false;
+      if (!EnsureDilatedTextures(state, scene.render_width, scene.render_height)) return false;
+      const float params[4] = { radius, color_thresh, dilate_depth, 0.f };
+      if (!state.fg_dilate_cb)
+      {
+         const CD3D11_BUFFER_DESC desc(sizeof(params), D3D11_BIND_CONSTANT_BUFFER);
+         const D3D11_SUBRESOURCE_DATA data = { params };
+         if (FAILED(state.device->CreateBuffer(&desc, &data, &state.fg_dilate_cb))) return false;
+      }
+      else
+      {
+         state.context->UpdateSubresource(state.fg_dilate_cb.get(), 0, nullptr, params, 0, 0);
+      }
+      ID3D11DeviceContext* const context = state.context.get();
+      ID3D11Buffer* const cb = state.fg_dilate_cb.get();
+      ID3D11ShaderResourceView* const srvs[3] = { scene.depth_srv.get(), scene.motion_vectors_srv.get(), color_srv };
+      ID3D11UnorderedAccessView* const uavs[2] = { state.fg_dilated_depth.uav.get(), state.fg_dilated_mv.uav.get() };
+      ID3D11ShaderResourceView* const no_srvs[3] = {};
+      ID3D11UnorderedAccessView* const no_uavs[2] = {};
+      context->CSSetShader(scene.dilate_shader.get(), nullptr, 0);
+      context->CSSetConstantBuffers(0, 1, &cb);
+      context->CSSetShaderResources(0, 3, srvs);
+      context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+      context->Dispatch((scene.render_width + 7) / 8, (scene.render_height + 7) / 8, 1);
+      context->CSSetUnorderedAccessViews(0, 2, no_uavs, nullptr);
+      context->CSSetShaderResources(0, 3, no_srvs);
       return true;
    }
 
@@ -772,13 +845,42 @@ namespace FrameGeneration
       {
 #if ENABLE_NGX && ENABLE_D3D12_INTEROP
       case Backend::DLSSG:
+      {
+#if DEVELOPMENT
+         const int dmode = dev_dlssg_dilate_mode;
+         const float cthresh = dev_dlssg_color_thresh;
+         const float dscale = dev_dlssg_depth_scale;
+         const float min_sep = dev_dlssg_min_sep;
+         const float near_far = dev_dlssg_near_far;
+         const float jscale = dev_dlssg_jitter_scale;
+#else
+         const int dmode = 5;
+         const float cthresh = 0.10f;
+         const float dscale = 0.f;
+         const float min_sep = 18.f;
+         const float near_far = 0.f;
+         const float jscale = 1.f;
+#endif
+         bool run_dil = false, flag_dilated = false;
+         float radius = 1.f, thresh = cthresh, dil_depth = 1.f;
+         if (dmode == 1) { run_dil = true; flag_dilated = false; radius = 1.f; thresh = cthresh; dil_depth = 1.f; }
+         else if (dmode == 2) { run_dil = true; flag_dilated = true; radius = 1.f; thresh = cthresh; dil_depth = 1.f; }
+         else if (dmode == 3) { run_dil = true; flag_dilated = false; radius = 1.f; thresh = 0.f; dil_depth = 1.f; }
+         else if (dmode == 4) { run_dil = true; flag_dilated = true; radius = 1.f; thresh = 0.f; dil_depth = 0.f; }
+         else if (dmode == 5) { run_dil = true; flag_dilated = false; radius = 2.f; thresh = cthresh; dil_depth = 1.f; }
+         else if (dmode == 6) { run_dil = true; flag_dilated = true; radius = 1.f; thresh = 0.f; dil_depth = 1.f; }
+         const bool dilated = run_dil && RunDilatePass(state, color_src_srv, radius, thresh, dil_depth);
          status = state.dlssg.Generate(state.device.get(), state.context.get(), state.adapter.get(),
-            needs_pq ? state.pq_in.texture.get() : color_src, scene.depth.get(), scene.motion_vectors.get(),
+            needs_pq ? state.pq_in.texture.get() : color_src,
+            (dilated && dil_depth > 0.5f) ? state.fg_dilated_depth.texture.get() : scene.depth.get(),
+            dilated ? state.fg_dilated_mv.texture.get() : scene.motion_vectors.get(),
             needs_pq ? state.pq_out.texture.get() : state.between.texture.get(),
             state.desc.Width, state.desc.Height, scene.render_width, scene.render_height,
             needs_pq ? state.pq_format : state.desc.Format, is_hdr,
-            scene.jitter_x, scene.jitter_y, scene.camera, reset);
+            scene.jitter_x * jscale, scene.jitter_y * jscale, scene.camera, reset, dilated && flag_dilated,
+            dscale, min_sep, near_far);
          break;
+      }
 #endif
 #if ENABLE_FSR4 && ENABLE_D3D12_INTEROP
       case Backend::FSR_DX12:

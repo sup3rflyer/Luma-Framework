@@ -112,7 +112,8 @@ namespace FrameGeneration
       GenStatus Generate(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIAdapter* adapter,
          ID3D11Texture2D* color_in, ID3D11Resource* depth_in, ID3D11Resource* mv_in, ID3D11Texture2D* output_out,
          uint32_t width, uint32_t height, uint32_t render_w, uint32_t render_h, DXGI_FORMAT format, bool is_hdr,
-         float jitter_x, float jitter_y, const CameraFrame& cam, bool reset)
+         float jitter_x, float jitter_y, const CameraFrame& cam, bool reset, bool mvecs_dilated = false,
+         float depth_scale_override = 0.f, float min_sep = 18.f, float near_far_override = 0.f)
       {
          if (!EnsureInitialized(device, adapter)) return GenStatus::Failed;
          if (!EnsureFeature(context, width, height, render_w, render_h, format)) return GenStatus::Failed;
@@ -179,10 +180,22 @@ namespace FrameGeneration
          opt.cameraMotionIncluded = true;
          opt.reset = reset;
          opt.motionVectorsInvalidValue = -FLT_MAX;
+         opt.motionVectorsDilated = mvecs_dilated;
+         opt.minRelativeLinearDepthObjectSeparation = min_sep;
          opt.mvecsSubrectSize = { render_w, render_h };
          opt.depthSubrectSize = { render_w, render_h };
          opt.backbufferSubrectSize = { width, height };
          opt.outputInterpSubrectSize = { width, height };
+
+         // Blue Reflection uses near_m ~= 0.5m (~10x larger than typical 0.05m games), so DLSS-G's internal
+         // lin_depth = 1/(1-d) ~= z/near_m is ~10x smaller than expected (~15.5 character vs ~17.7-21.4 floor vs ~483 skyline),
+         // causing DLSS-G to treat characters and background floors/walls as one contiguous surface (< 40.0 default threshold).
+         // Rescale lin_depth into canonical z/0.05m space so foreground silhouettes isolate cleanly without outline/trail smearing.
+         const float depth_scale = (depth_scale_override > 0.f) ? depth_scale_override : std::clamp(cam.near_m / 0.05f, 1.f, 20.f);
+         NVSDK_NGX_Parameter_SetF(params_, NVSDK_NGX_DLSSG_Parameter_LinearizedDepth_Scale, depth_scale);
+         if (near_far_override > 0.f)
+            NVSDK_NGX_Parameter_SetF(params_, NVSDK_NGX_DLSSG_Parameter_LinearizedDepth_NearFarPartition, near_far_override);
+         NVSDK_NGX_Parameter_SetUI(params_, NVSDK_NGX_DLSSG_Parameter_MvecJittered, 0u);
 
          const NVSDK_NGX_Result res = NGX_D3D12_EVALUATE_DLSSG(list, feature_, params_, &eval, &opt);
 

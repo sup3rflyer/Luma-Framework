@@ -12,12 +12,12 @@ cbuffer Settings : register(b0)
 	float infinity; // Depth of something infinitely far away
 	float has_history; // 0 after a cut
 	float has_dyn; // >0.5 when DXR dynamic-influence mask is bound at t5
-	float pad0;
+	float prev_infinity; // Previous frame's infinity (matches prevNdc.z and prev_flat_depth across zNear steps)
 	float2 prev_jitter; // Previous frame's viewport jitter in pixels (matches prev_flat_depth storage)
 	float2 output_size; // Of the finished picture. The same as "size", unless the scene is smaller ("UPSCALE")
 	float2 scale;       // size / output_size
 	float dof_scale;    // >0 when SteadyFocus runs on DoF CoC (0 for backdrop coverage mask)
-	float pad1;
+	float has_faded_lines; // 0: none, 1: depth-only faded outline buffer (t8/t10), 2: depth+stencil faded outline buffer (t8/t9/t10)
 };
 
 cbuffer Object : register(b1)
@@ -33,7 +33,25 @@ Buffer<float4> previous_vertices : register(t1);
 Texture2D<float> prev_flat_depth : register(t4);
 Texture2D<float2> dxr_dyn_mask : register(t5);
 Texture2D<float> scalar_mask : register(t6);
+Texture2D<float> outline_depth : register(t8);
+Texture2D<uint2> outline_stencil : register(t9);
+Texture2D<float4> outline_color : register(t10);
 SamplerState smpl : register(s0);
+
+// Returns the faded SteadyOutlines depth when a visible faded character outline sits in front of scene_depth,
+// so faded outlines (drawn with DepthWriteMask=ZERO to preserve far DoF) still receive exact character depth & motion vectors.
+float SceneOrOutlineDepth(int3 p, float scene_depth)
+{
+	float result = scene_depth;
+	[branch] if (has_faded_lines > 0.5)
+	{
+		const float ld = outline_depth.Load(p);
+		const bool written = (has_faded_lines > 1.5) ? (outline_stencil.Load(p).y != 0u) : (ld < 1.0);
+		if (written && ld <= scene_depth && outline_color.Load(p).a >= 0.05)
+			result = ld;
+	}
+	return result;
+}
 
 // In pixels, from where it is now to where it was
 float2 GetVelocity(float2 current, float2 previous)
@@ -77,7 +95,7 @@ float ComputeBiasMask(float2 posXY, float4 previous)
 		const float z01 = prev_flat_depth.Load(int3(clamp(b + int2(0, 1), 0, maxP), 0));
 		const float z11 = prev_flat_depth.Load(int3(clamp(b + int2(1, 1), 0, maxP), 0));
 		const float storedZ = max(max(z00, z10), max(z01, z11)); // Farthest of 2x2 taps
-		const float r = (infinity - prevNdc.z) / max(infinity - storedZ, 1e-6);
+		const float r = (prev_infinity - prevNdc.z) / max(prev_infinity - storedZ, 1e-6);
 		disocc = smoothstep(0.02, 0.06, 1.0 - r);
 	}
 	else
@@ -92,7 +110,8 @@ float ComputeBiasMask(float2 posXY, float4 previous)
 // Also computes a localized R8_UNORM reactivity/clamp mask (disocclusion + DXR character influence) in SV_Target2.
 void world_ps(float4 pos : SV_Position, out float2 velocity : SV_Target0, out float depth : SV_Target1, out float bias_mask : SV_Target2)
 {
-	depth = depth_buffer.Load(Inside(pos.xy));
+	const int3 p = Inside(pos.xy);
+	depth = SceneOrOutlineDepth(p, depth_buffer.Load(p));
 	const float2 current = ((pos.xy - jitter) / size * 2.0 - 1.0) * float2(1.0, -1.0);
 	const float4 previous = mul(float4(current, depth < 1.0 ? depth : infinity, 1.0), reproject); // The sky is where nothing was drawn
 	velocity = previous.w > 0.0 ? GetVelocity(current, previous.xy / previous.w) : 0.0;
@@ -110,7 +129,8 @@ void object_vs(uint id : SV_VertexID, out float4 pos : SV_Position, out float4 c
 void object_ps(float4 pos : SV_Position, float4 current : CURRENT, float4 previous : PREVIOUS, out float2 velocity : SV_Target0, out float bias_mask : SV_Target1)
 {
 	// Only what can be seen, which also leaves out the holes of textures. The distance is 1 / (infinity - depth), this allows 0.05% of it
-	const float depth = depth_buffer.Load(int3(pos.xy, 0));
+	const int3 p = int3(pos.xy, 0);
+	const float depth = SceneOrOutlineDepth(p, depth_buffer.Load(p));
 	if (abs(pos.z - depth) > (infinity - depth) * 0.0005 + 0.0000002 || previous.w <= 0.0) discard;
 	velocity = GetVelocity(current.xy / current.w, previous.xy / previous.w);
 	bias_mask = (depth < 0.99999) ? ComputeBiasMask(pos.xy, previous) : 0.0;
@@ -306,6 +326,18 @@ float4 output_ps(float4 pos : SV_Position) : SV_Target0
 
 	float3 dlaa = FiniteColor(image.Load(int3(px, 0)).rgb);
 	const float m = saturate(scalar_mask.Load(int3(hpx, 0)));
+	// Bit-exact early-outs for 3x3 min reductions:
+	//  - uncovered = smoothstep(0.35, 0.60, min(m_3x3)): if center m <= 0.35, mAll is guaranteed <= 0.35 (uncovered == 0), skipping 8 full-res loads!
+	//  - moving = smoothstep(>=0.25, ..., sqrt(min(speed2_3x3))): at native res, if center dot(v,v) <= 0.0625, speed2 is guaranteed <= 0.0625 (moving == 0), skipping 8 full-res loads!
+	const bool needMaskMin = (m > 0.35);
+#if UPSCALE
+	const bool needMotionMin = true;
+	float speed2 = 1e9;
+#else
+	const float2 vCenter = motion.Load(int3(hpx, 0));
+	float speed2 = dot(vCenter, vCenter);
+	const bool needMotionMin = (speed2 > 0.0625);
+#endif
 
 	// 3x3 moments of the scene before DLSS (t1), 3x3 mean + signed-bias coherence of its output (t0):
 	//  - Fog-brightness lag (mo1 - m1) shifts all 9 pixels in the SAME direction (high dcCoh), on smooth walls and textured floors,
@@ -318,8 +350,7 @@ float4 output_ps(float4 pos : SV_Position) : SV_Target0
 	float3 m2 = 0.0;
 	float3 mo1 = 0.0;
 	float3 absDiffSum = 0.0;
-	float speed2 = 1e9;
-	float mAll = 1.0;
+	float mAll = m;
 	[unroll] for (int dy = -1; dy <= 1; dy++)
 	[unroll] for (int dx = -1; dx <= 1; dx++)
 	{
@@ -330,15 +361,23 @@ float4 output_ps(float4 pos : SV_Position) : SV_Target0
 		const float3 so = FiniteColor(image.SampleLevel(smpl, (pos.xy + float2(dx, dy) / scale) / output_size, 0).rgb);
 #else
 		const float3 si = single;
-		const float3 so = FiniteColor(image.Load(int3(clamp(px + int2(dx, dy), int2(0, 0), maxO), 0)).rgb);
+		const float3 so = (dx == 0 && dy == 0) ? dlaa : FiniteColor(image.Load(int3(clamp(px + int2(dx, dy), int2(0, 0), maxO), 0)).rgb);
 #endif
+		if (needMotionMin)
+		{
 #if UPSCALE
-		const float2 v = all(abs(hq.xy + 0.5 - center) < 1.0) ? motion.Load(hq) / sqrt(scale) : 65536.0; // Only the pixels right around it, the others are far away on the screen. Between those of the scene and those of the output
+			const float2 v = all(abs(hq.xy + 0.5 - center) < 1.0) ? motion.Load(hq) / sqrt(scale) : 65536.0; // Only the pixels right around it, the others are far away on the screen. Between those of the scene and those of the output
+			speed2 = min(speed2, dot(v, v));
 #else
-		const float2 v = motion.Load(hq);
+			if (dx != 0 || dy != 0)
+			{
+				const float2 v = motion.Load(hq);
+				speed2 = min(speed2, dot(v, v)); // The slowest: hair of a character that the camera follows stands still on the screen, even if the jitter shows the moving wall next to it
+			}
 #endif
-		speed2 = min(speed2, dot(v, v)); // The slowest: hair of a character that the camera follows stands still on the screen, even if the jitter shows the moving wall next to it
-		mAll = min(mAll, scalar_mask.Load(hq));
+		}
+		if (needMaskMin && (dx != 0 || dy != 0))
+			mAll = min(mAll, scalar_mask.Load(hq));
 		mn = min(mn, single);
 		mx = max(mx, single);
 		omn = min(omn, so);
@@ -382,10 +421,14 @@ float4 output_ps(float4 pos : SV_Position) : SV_Target0
 	const float3 dc = sign(rawDc) * max(abs(rawDc) - deadzone, 0.0);
 	// On leaves and other textured surfaces the mean of 3x3 pixels jumps with the jitter in every frame, and taking it out puts the wobble back in. The lag is smooth, so there it comes from a wide area
 	const float textured = edgeW * (1.0 - uncovered);
-	float3 wide = 0.0;
-	[unroll] for (int k = 0; k < 4; k++)
-		wide += wide_lag.SampleLevel(smpl, (pos.xy / 8.0 + float2(k & 1 ? 1.0 : -1.0, k & 2 ? 1.0 : -1.0)) * 8.0 / output_size, 0).rgb * 0.25;
-	const float3 wideDc = sign(wide) * max(abs(wide) - deadzone, 0.0);
+	float3 wideDc = 0.0;
+	[branch] if (textured * dcW > 1e-5)
+	{
+		float3 wide = 0.0;
+		[unroll] for (int k = 0; k < 4; k++)
+			wide += wide_lag.SampleLevel(smpl, (pos.xy / 8.0 + float2(k & 1 ? 1.0 : -1.0, k & 2 ? 1.0 : -1.0)) * 8.0 / output_size, 0).rgb * 0.25;
+		wideDc = sign(wide) * max(abs(wide) - deadzone, 0.0);
+	}
 	dlaa = max(dlaa - lerp(dc * dcW, wideDc * dcW, textured), 0.0);
 
 	// Variance-guided AABB clamp: wide on high-contrast edges, tight on flat/coherent fog & disoccluded wakes. While still, only what is far outside of the range is a trail
@@ -402,15 +445,24 @@ float4 output_ps(float4 pos : SV_Position) : SV_Target0
 	return float4(dlaa, 1.0);
 }
 
-// Dressing Room backdrop matte: extracts binary character coverage from scene depth (temporally stabilized by DrawSteady!)
+// Dressing Room backdrop matte: extracts character coverage from scene depth + faded SteadyOutlines (temporally stabilized by DrawSteady!)
 float4 backdrop_cov_ps(float4 pos : SV_Position) : SV_Target0
 {
-	const float d = depth_buffer.Load(Inside(pos.xy));
-	return float4(0.0, 0.0, 0.0, d < 0.99999 ? 1.0 : 0.0);
+	const int3 p = Inside(pos.xy);
+	const float d = depth_buffer.Load(p);
+	float cov = (d < 0.99999) ? 1.0 : 0.0;
+	[branch] if (cov < 0.5 && has_faded_lines > 0.5)
+	{
+		const float ld = outline_depth.Load(p);
+		const bool written = (has_faded_lines > 1.5) ? (outline_stencil.Load(p).y != 0u) : (ld < 1.0);
+		if (written && ld <= d)
+			cov = saturate(outline_color.Load(p).a);
+	}
+	return float4(0.0, 0.0, 0.0, cov);
 }
 
 // Resolves anti-aliased DLAA foreground F over redirected menu backdrop B using stabilized coverage a,
-// stripping the blue clear-color fringe K sampled from the lowest-coverage texel in a 5x5 neighborhood.
+// stripping the background sky color K sampled from the lowest-coverage texel in a 5x5 neighborhood in linear light.
 // With UPSCALE the coverage has the smaller size of the scene.
 float Coverage(int2 pixel, float2 picture_size)
 {
@@ -452,8 +504,11 @@ float4 backdrop_resolve_ps(float4 pos : SV_Position) : SV_Target0
 			K = image.Load(int3(q, 0)).rgb;
 		}
 	}
-	const float3 outRgb = max(F.rgb - (1.0 - a) * K, 0.0) + (1.0 - a) * B.rgb;
-	return float4(outRgb, F.a);
+	const float3 fLin = pow(max(F.rgb, 0.0), 2.2);
+	const float3 bLin = pow(max(B.rgb, 0.0), 2.2);
+	const float3 kLin = pow(max(K, 0.0), 2.2);
+	const float3 outLin = max(fLin - (1.0 - a) * kLin, 0.0) + (1.0 - a) * bLin;
+	return float4(pow(max(outLin, 0.0), 1.0 / 2.2), F.a);
 }
 
 // Multiplies HDR highlight sidecar by stabilized character coverage a (uses ZERO / SRC_ALPHA blend)

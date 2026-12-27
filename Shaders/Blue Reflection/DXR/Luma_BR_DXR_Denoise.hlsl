@@ -45,11 +45,12 @@ static const float4 kBadValue = float4(0.0, 0.0, 0.0, 1.0);
 #define kBadValue (ambCol.w > 0.5 ? float4(0.0, 0.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 1.0)) // In reflection mode the alpha is the hit confidence
 #endif
 
-// Small 10x10 LDS tiles for Step 0 temporal variance (3.2 KB/group in DUAL_CHANNEL -> 100% SM occupancy!)
+// Small 10x10 LDS tiles for Step 0 temporal variance AND Step 1 3x3 A-Trous (~4.4 KB/group in DUAL_CHANNEL -> 100% SM occupancy!)
 groupshared float4 gsCur[10][10];
 #if DUAL_CHANNEL
 groupshared float4 gsCur2[10][10];
-groupshared float2 gsDyn[10][10];
+groupshared float2 gsDyn[10][10];   // Step 0: raw dyn mask; Step 1: packed octN (tHalfNormal.xy)
+groupshared float  gsDepth[10][10]; // Step 1: half-res depth (tHalfDepth.x)
 
 float3 DXR_RgbToYCoCg(float3 c)
 {
@@ -199,14 +200,19 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
    tCurrent.GetDimensions(rtDim.x, rtDim.y);
 
    int stepSize = int(jitterAndMisc.w + 0.5);
-   const bool useLDS = (stepSize == 0 && jitterAndMisc.z > 0.5);
+#if DUAL_CHANNEL
+   const bool useStep1LDS = (stepSize == 1);
+   const bool useLDS = (stepSize == 0) || useStep1LDS;
+#else
+   const bool useLDS = (stepSize == 0);
+#endif
 
    // Ahead of the tile, not where they are needed first: measured faster in every mode
    float centerDepth = tHalfDepth.Load(int3(id.xy, 0));
    float4 centerGB2 = tHalfNormal.Load(int3(id.xy, 0));
 
    // Skipping this for reflection groups with only sky and matte pixels was measured slower: finding out takes two more barriers, and the loads are cheap
-   // Uniform across entire dispatch: cooperatively load 10x10 tCurrent tile into LDS BEFORE any per-pixel early returns!
+   // Uniform across entire dispatch: cooperatively load 10x10 tile into LDS BEFORE any per-pixel early returns!
    if (useLDS)
    {
       uint flat = gtid.y * 8u + gtid.x;
@@ -222,9 +228,19 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
       float4 w0 = tCurrent2.Load(int3(p0, 0));
       if (!all(isfinite(w0))) w0 = float4(0.0, 0.0, 0.0, 1.0);
       gsCur2[ly0][lx0] = w0;
-      float2 d0 = tCurDyn.Load(int3(p0, 0));
-      if (!all(isfinite(d0))) d0 = 0.0;
-      gsDyn[ly0][lx0] = d0;
+      if (useStep1LDS)
+      {
+         float4 n0 = tHalfNormal.Load(int3(p0, 0));
+         float d0 = tHalfDepth.Load(int3(p0, 0));
+         gsDepth[ly0][lx0] = (n0.z >= 0.5) ? -d0 : d0;
+         gsDyn[ly0][lx0] = n0.xy;
+      }
+      else
+      {
+         float2 d0 = tCurDyn.Load(int3(p0, 0));
+         if (!all(isfinite(d0))) d0 = 0.0;
+         gsDyn[ly0][lx0] = d0;
+      }
 #endif
       uint i1 = flat + 64u;
       if (i1 < 100u)
@@ -239,9 +255,19 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
          float4 w1 = tCurrent2.Load(int3(p1, 0));
          if (!all(isfinite(w1))) w1 = float4(0.0, 0.0, 0.0, 1.0);
          gsCur2[ly1][lx1] = w1;
-         float2 d1 = tCurDyn.Load(int3(p1, 0));
-         if (!all(isfinite(d1))) d1 = 0.0;
-         gsDyn[ly1][lx1] = d1;
+         if (useStep1LDS)
+         {
+            float4 n1 = tHalfNormal.Load(int3(p1, 0));
+            float d1 = tHalfDepth.Load(int3(p1, 0));
+            gsDepth[ly1][lx1] = (n1.z >= 0.5) ? -d1 : d1;
+            gsDyn[ly1][lx1] = n1.xy;
+         }
+         else
+         {
+            float2 d1 = tCurDyn.Load(int3(p1, 0));
+            if (!all(isfinite(d1))) d1 = 0.0;
+            gsDyn[ly1][lx1] = d1;
+         }
 #endif
       }
       GroupMemoryBarrierWithGroupSync();
@@ -252,7 +278,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
    float4 centerVal = useLDS ? gsCur[gtid.y + 1u][gtid.x + 1u] : tCurrent.Load(int3(id.xy, 0));
    if (!all(isfinite(centerVal))) centerVal = kBadValue;
 #if DUAL_CHANNEL
-   float4 centerVal2 = tCurrent2.Load(int3(id.xy, 0));
+   float4 centerVal2 = useLDS ? gsCur2[gtid.y + 1u][gtid.x + 1u] : tCurrent2.Load(int3(id.xy, 0));
    if (!all(isfinite(centerVal2))) centerVal2 = float4(0.0, 0.0, 0.0, 1.0);
 #endif
    if (centerDepth >= 0.99999)
@@ -288,6 +314,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
    if (stepSize == 0)
    {
       float4 outVal = centerVal;
+      bool temporalBlended = false;
 #if DUAL_CHANNEL
       float4 outVal2 = centerVal2;
       float curGiLum = dot(max(centerVal.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
@@ -533,6 +560,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                      float newM2 = (prevMeta.y > 0.5) ? lerp(prevMeta.w, min(cleanLum * cleanLum, 1000.0), momAlpha) : min(cleanLum * cleanLum, 1000.0);
                      float signedSmoothHitT = curCharaHit ? -smoothHitT : smoothHitT;
                      outMeta = float4(signedSmoothHitT, newLen, newM1, newM2);
+                     temporalBlended = true;
 #endif
                   }
                   else
@@ -562,32 +590,23 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                      if (!all(isfinite(slowHist2))) slowHist2 = centerVal2;
                      if (!all(isfinite(prevDyn)))   prevDyn   = 0.0;
 
-                     // Validated 3x3 tent over tPrevGiMeta: rejects silhouettes so fast reference never leaks across moving arms/legs!
-                     // Its centre is the nearest of the 2x2 taps, so they are always part of it: only the other 5 have to be tested, and the metadata
-                     // of the 2x2 taps is loaded once for both the tent and prevMeta
-                     int2 tentBase = staticTapOk ? int2(id.xy) : clamp(int2(round(puvHalf * rtSizeF - 0.5)), tapBase, tapBase + 1);
-                     int2 quad = tapBase - tentBase;  // First of the 2x2 taps in the tent, -1 or 0 on each axis
-                     int2 rest = -1 - 2 * quad;       // The row and column of the tent without any of them, 1 or -1
+                     // Validated 2x2 quad over tPrevGiMeta using the ALREADY plane/normal/ID-validated tapValid bits (0 extra prev-guide loads!):
+                     // eliminates 15 random global texture loads & 5 clip-plane validations per pixel while keeping zero silhouette leak!
                      float4 prevMeta = 0.0;
                      float3 fastTentSum = 0.0;
                      float fastTentW = 0.0;
-                     [unroll] for (int ti = 0; ti < 9; ti++)
+                     [unroll] for (int ti = 0; ti < 4; ti++)
                      {
-                        const bool isQuad = ti < 4;
-                        int2 to; // 0..3: the 2x2 taps. 4, 5: beside them. 6, 7: above or below them. 8: the corner
-                        if (isQuad) to = quad + int2(ti & 1, ti >> 1);
-                        else to = int2((ti < 6 || ti == 8) ? rest.x : quad.x + ti - 6, ti < 6 ? quad.y + ti - 4 : rest.y);
-                        bool tapOk;
-                        if (isQuad) tapOk = ((tapValid >> uint(ti)) & 1u) != 0u;
-                        else tapOk = DXR_ValidatePrevTap(tentBase + to, int2(rtDim), prevSurf);
-                        if (tapOk)
+                        if (((tapValid >> uint(ti)) & 1u) != 0u)
                         {
-                           float4 mv = tPrevGiMeta.Load(int3(tentBase + to, 0));
-                           if (isQuad)
-                              prevMeta += (all(isfinite(mv)) ? mv : fallbackMeta) * (staticTapOk ? (all(to == 0) ? 1.0 : 0.0) : tapWNorm[ti & 3]);
+                           int2 q = tapBase + int2(ti & 1, ti >> 1);
+                           float4 mv = tPrevGiMeta.Load(int3(q, 0));
+                           float4 mvSafe = all(isfinite(mv)) ? mv : fallbackMeta;
+                           float pw = staticTapOk ? (all(q == int2(id.xy)) ? 1.0 : 0.0) : tapWNorm[ti];
+                           prevMeta += mvSafe * pw;
                            if (all(isfinite(mv.rgb)))
                            {
-                              float tw = (to.x == 0 ? 0.5 : 0.25) * (to.y == 0 ? 0.5 : 0.25);
+                              float tw = (staticTapOk && all(q == int2(id.xy))) ? 2.0 : 1.0;
                               fastTentSum += mv.rgb * tw;
                               fastTentW += tw;
                            }
@@ -640,7 +659,8 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                      const float refNoiseScale = 0.42;
                      float tolAO    = k * sigma.a    * refNoiseScale + 0.012;
                      float tolSunAO = k * sigma2.w   * refNoiseScale + 0.015;
-                     float tolLum   = k * yccSigma.x * refNoiseScale + 0.06 * refLum + 0.004;
+                     // Higher static luminance floor prevents one rare sunlit-wall bounce hit in a dark room from collapsing N=48 -> 8
+                     float tolLum   = k * yccSigma.x * refNoiseScale + lerp(0.18, 0.06, dynR) * refLum + lerp(0.016, 0.004, dynR);
                      float2 tolChroma = k * yccSigma.yz * (1.0 / 1.8) + 0.025;
                      float3 tolDir    = k * sigma2.xyz  * (1.0 / 2.2) + 0.08;
 
@@ -675,12 +695,14 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                      float oldMaxN = centerIsChara ? 6.0 : lerp(48.0, 8.0, camMotionT);
                      // Stationary/seated characters don't force floor boiling (keep N<=32 until cut detects actual motion, then cap N<=8!)
                      float maxN = min(oldMaxN, lerp(48.0, lerp(32.0, 8.0, cut), dynR));
+                     if (prevJitterMisc.w > 0.5) maxN = min(maxN, prevJitterMisc.w); // Cap history length while TLAS static BLASes are still streaming in!
                      float newN = min(prevN * lerp(1.0, 0.15, cut) + 1.0, maxN);
                      float alphaSlow = 1.0 / max(newN, 1.0);
 
                      outVal    = float4(lerp(clampedGiRgb, centerVal.rgb, alphaSlow), saturate(lerp(clampedAO, saturate(centerVal.a), alphaSlow)));
                      outVal2   = float4(lerp(clampedDir,   centerVal2.xyz, alphaSlow), saturate(lerp(clampedSunAO, saturate(centerVal2.w), alphaSlow)));
                      outGiMeta = float4(newAoFast, newSunAoFast, newGiLumFast, newN);
+                     temporalBlended = true;
 #else
                      // Responsive RT Shadows mode: tighter variance clamp + fast moving-caster response without boiling static penumbras!
                      float4 clampedHist = clamp(hist, mean - sigma * 1.8 - 0.03, mean + sigma * 1.8 + 0.03);
@@ -688,12 +710,44 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
                      float shadowJump = smoothstep(0.14, 0.42, max(abs(hist.r - mean.r), abs(hist.g - mean.g) * 0.5));
                      float alpha = lerp(baseAlpha, 0.58, shadowJump);
                      outVal = lerp(clampedHist, centerVal, alpha);
+                     temporalBlended = true;
 #endif
                   }
                }
                }
             }
          }
+      }
+      // On reset frames or disoccluded pixels (no temporal history), compute 3x3 spatial statistics from LDS:
+      //  - RTGI: clamp 1-frame firefly spikes cleanly
+      //  - Reflections: seed nonzero spatial variance (M1, M2) so A-Trous cleans 1-spp sparkles instead of freezing them!
+      if (!temporalBlended)
+      {
+         float4 rm1 = 0.0, rm2 = 0.0;
+         float lumM1 = 0.0, lumM2 = 0.0;
+         [unroll] for (int rdy = -1; rdy <= 1; rdy++)
+         [unroll] for (int rdx = -1; rdx <= 1; rdx++)
+         {
+            float4 rnv = gsCur[int(gtid.y) + 1 + rdy][int(gtid.x) + 1 + rdx];
+            rm1 += rnv;
+            rm2 += rnv * rnv;
+            float rl = dot(max(rnv.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+            lumM1 += rl;
+            lumM2 += min(rl * rl, 1000.0);
+         }
+         float4 rMean = rm1 * (1.0 / 9.0);
+         float4 rSig  = sqrt(max(rm2 * (1.0 / 9.0) - rMean * rMean, 0.0));
+#if DUAL_CHANNEL
+         outVal.rgb = min(outVal.rgb, rMean.rgb + rSig.rgb * 1.8 + 0.06);
+         outGiMeta.z = dot(max(outVal.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+#else
+         if (isReflMode)
+         {
+            outVal.rgb = min(outVal.rgb, rMean.rgb + rSig.rgb * 2.2 + 0.06);
+            outMeta.z = lumM1 * (1.0 / 9.0);
+            outMeta.w = lumM2 * (1.0 / 9.0);
+         }
+#endif
       }
       uOut[id.xy] = outVal;
 #if DUAL_CHANNEL
@@ -707,17 +761,13 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
    }
 
    // 13-tap isotropic diamond A-Trous edge-stopping bilateral filter (2x faster than full 5x5 with same +/-2*step radius)
-   // In reflection mode, skip zero-alpha matte/sky-miss pixels immediately (cuts ~80% of reflection denoise work in outdoors & stops border bleed!)
-   if (isReflMode && centerVal.a <= 1e-4)
-   {
-      uOut[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-      return;
-   }
 #if !DUAL_CHANNEL
    float reflRough = 0.0;
    float reflContactScale = 1.0;
    float reflSigmaLum = 1.0;
    float centerLum = 0.0;
+   bool reflCrossOnly = false;
+   bool reflMissCenter = false;
    if (isReflMode)
    {
       float2 cOctA; float cF0A; bool cCharaA; float centerGloss;
@@ -730,7 +780,19 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
       float variance = max(reflMeta.w - reflMeta.z * reflMeta.z, 0.0);
       float cFrostedA = 0.0;
       reflRough = DXR_EffectiveRoughness(centerWorldNA, centerGloss, cF0A, cCharaA, cFrostedA);
-      // Mirror-smooth glass & water (reflRough < 0.08) stay razor-crisp by skipping wide step 2 & step 4 A-Trous passes!
+      // Skip zero-alpha pixels on converged/mirror surfaces; on disoccluded rough lobes (histLen < 4),
+      // keep center (0.0) in the weighted A-Trous average so sparse 1-spp hits on outdoor sky-miss floors
+      // never explode 81x into solid 18x18 dark blocks while indoor miss holes still fill smoothly!
+      if (centerVal.a <= 1e-4)
+      {
+         if (histLen >= 4.0 || reflRough <= 0.06)
+         {
+            uOut[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+         }
+         reflMissCenter = true;
+      }
+      // Mirror-smooth glass & water (reflRough < 0.08) stay razor-crisp by skipping wide step 3 A-Trous pass!
       if (reflRough < 0.08 && stepSize >= 2)
       {
          uOut[id.xy] = centerVal;
@@ -739,11 +801,12 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
       // Contact-hardening roughness scale (NRD ReBLUR): keep reflections near contact (shoes/hands, hitT < 25 cm) sharp,
       // while letting frosted classroom glass run full denoiser passes for creamy noise-free satin diffusion!
       reflContactScale = lerp(smoothstep(10.0, 125.0, smoothHitT), smoothstep(10.0, 90.0, smoothHitT), cFrostedA);
-      if (stepSize >= 4 && cFrostedA < 0.25 && reflRough * reflContactScale < 0.14 && histLen > 6.0)
+      if (stepSize >= 3 && cFrostedA < 0.25 && reflRough * reflContactScale < 0.14 && histLen > 6.0)
       {
          uOut[id.xy] = centerVal;
          return;
       }
+      reflCrossOnly = (stepSize >= 3 && cFrostedA < 0.25 && reflRough < 0.22 && histLen > 8.0);
       centerLum = dot(max(centerVal.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
       float disoccBoost = lerp(2.1, 1.0, saturate(histLen * 0.22));
       reflSigmaLum = (sqrt(variance) * 2.6 + 0.035 + reflRough * 0.24) * disoccBoost;
@@ -752,6 +815,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
    float3 centerN = DXR_DecodeNormal(centerGB2.xy);
    static const float kW[3] = { 1.0, 0.6666667, 0.25 };
    float4 sum = centerVal;
+   float wSum = 1.0;
 #if DUAL_CHANNEL
    float4 sum2 = centerVal2;
    // Lower-blur dedicated accumulators for RTAO (tCurrent.a) & directional RTAO (tCurrent2.w):
@@ -760,7 +824,6 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
    float sumDirAO = centerVal2.w;
    float wSumAO = 1.0;
 #endif
-   float wSum = 1.0;
    float camDist = length(centerPos - vEye.xyz);
    // Tighter plane-stopping tolerance in DUAL_CHANNEL (RTGI/RTAO) prevents 1-2 cm floating wall posters & desk books from smearing halos;
    // Confidence-guided blur relaxes kernel behind disoccluded/moving characters (low > 0) for smooth localized softness!
@@ -796,11 +859,97 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
    }
 #endif
 
-   [unroll] for (int dy = -2; dy <= 2; dy++)
-   [unroll] for (int dx = -2; dx <= 2; dx++)
+#if DUAL_CHANNEL
+   // DUAL_CHANNEL 2-pass 3x3 A-Trous pyramid (Step 1 LDS + Step 3 -> tiles 3x3 blocks edge-to-edge over 9x9 half-res = 18x18 4K px with 0 gaps!):
+   //  - Character-ID stop prevents floor/wall GI from bleeding across character shoes & silhouettes
+   //  - Smoothly blends diagonal taps out as giLowConf -> 0 on Step 3 (zero kernel pop near N = 16!)
+   bool centerIsCharaA = (centerGB2.z >= 0.5);
+   [unroll] for (int dy = -1; dy <= 1; dy++)
+   [unroll] for (int dx = -1; dx <= 1; dx++)
    {
       int manh = abs(dx) + abs(dy);
-      if (manh == 0 || manh > 2) continue;
+      if (manh == 0) continue;
+      float diagScale = (stepSize >= 3 && manh > 1) ? smoothstep(0.0, 0.25, giLowConf) : 1.0;
+      if (diagScale < 1e-3) continue;
+      int2 sp = int2(id.xy) + int2(dx, dy) * stepSize;
+      if (any(sp < 0) || any(sp >= int2(rtDim))) continue;
+
+      float sd;
+      float2 sOct;
+      bool sIsChara;
+      float4 sVal;
+      float4 sVal2;
+      if (useStep1LDS)
+      {
+         int ly = int(gtid.y) + 1 + dy;
+         int lx = int(gtid.x) + 1 + dx;
+         float sdRaw = gsDepth[ly][lx];
+         sIsChara = (sdRaw < 0.0);
+         sd = abs(sdRaw);
+         if (sd >= 0.99999 || sIsChara != centerIsCharaA) continue;
+         sOct = gsDyn[ly][lx];
+      }
+      else
+      {
+         sd = tHalfDepth.Load(int3(sp, 0));
+         if (sd >= 0.99999) continue;
+         float4 sGB = tHalfNormal.Load(int3(sp, 0));
+         sIsChara = (sGB.z >= 0.5);
+         if (sIsChara != centerIsCharaA) continue;
+         sOct = sGB.xy;
+      }
+
+      float3 sN = DXR_DecodeNormal(sOct);
+      float nDot = saturate(dot(centerN, sN));
+      float n2 = nDot * nDot;
+      float n4 = n2 * n2;
+      float n8 = n4 * n4;
+      float wN = n8 * n8;
+      float planeDist = DXR_ClipPlaneDist(sp, sd, centerPlane);
+      float wZ = exp2(planeDist * negInvPlaneTol);
+      float wGeo = kW[abs(dx)] * kW[abs(dy)] * diagScale * wN * wZ;
+      if (wGeo < 1e-4) continue;
+      if (useStep1LDS)
+      {
+         int ly = int(gtid.y) + 1 + dy;
+         int lx = int(gtid.x) + 1 + dx;
+         sVal = gsCur[ly][lx];
+         sVal2 = gsCur2[ly][lx];
+      }
+      else
+      {
+         sVal = tCurrent.Load(int3(sp, 0));
+         if (!all(isfinite(sVal))) continue;
+         sVal2 = tCurrent2.Load(int3(sp, 0));
+         if (!all(isfinite(sVal2))) sVal2 = centerVal2;
+      }
+      sum += sVal * wGeo;
+      sum2 += sVal2 * wGeo;
+      // Confidence-guided RTAO kernel: stays crisp 4-neighbor cross on converged static pixels (giLowConf ~ 0),
+      // and expands across all 8 taps + Step 4 with relaxed value weight behind moving/disoccluded characters!
+      bool allowAoTap = (manh == 1 && stepSize <= 2) || (giLowConf > 0.02);
+      if (allowAoTap)
+      {
+         float kSpatial = kW[abs(dx)] * kW[abs(dy)];
+         float kBaseAO = (manh == 1 && stepSize <= 1) ? 0.36 : ((manh == 1 && stepSize <= 2) ? 0.10 : 0.0);
+         float kAO = lerp(kBaseAO, kSpatial, giLowConf);
+         float valExp = lerp(3.8, 0.6, giLowConf);
+         float wValAO = exp2(abs(sVal.a - centerVal.a) * (-valExp * 1.44269504));
+         float wAO = kAO * wN * wZ * wValAO;
+         sumAO += sVal.a * wAO;
+         sumDirAO += sVal2.w * wAO;
+         wSumAO += wAO;
+      }
+      wSum += wGeo;
+   }
+#else
+   // 3x3 A-Trous kernel for Reflections & Shadows (2-pass Step 1 + Step 3; 4-tap cardinal cross on converged semi-glossy pixels at Step 3!)
+   [unroll] for (int dy = -1; dy <= 1; dy++)
+   [unroll] for (int dx = -1; dx <= 1; dx++)
+   {
+      int manh = abs(dx) + abs(dy);
+      if (manh == 0) continue;
+      if (reflCrossOnly && manh > 1) continue;
       int2 sp = int2(id.xy) + int2(dx, dy) * stepSize;
       if (any(sp < 0) || any(sp >= int2(rtDim))) continue;
 
@@ -817,17 +966,26 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
       float planeDist = DXR_ClipPlaneDist(sp, sd, centerPlane);
       float wZ = exp2(planeDist * negInvPlaneTol);
       float wGloss = isReflMode ? (sGB2.w >= 0.025 ? exp2(abs(centerGB2.w - sGB2.w) * (-18.0 * 1.44269504)) : 0.0) : 1.0;
+      // Skip 16-byte RGBA16F signal loads across depth/normal/gloss discontinuities where weight is negligible
+      float wGeo = kW[abs(dx)] * kW[abs(dy)] * wN * wZ * wGloss;
+      if (wGeo < 1e-4) continue;
       float4 sVal = tCurrent.Load(int3(sp, 0));
       if (!all(isfinite(sVal))) continue;
       float wLum = 1.0;
-#if !DUAL_CHANNEL
       if (isReflMode)
       {
-         float sLum = dot(max(sVal.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
-         // SVGF variance-guided luminance edge-stopping + ReBLUR contact-hardening radial attenuation
-         wLum = exp2(abs(sLum - centerLum) * (-1.44269504 / max(reflSigmaLum, 1e-4)));
          float radialAtten = (stepSize >= 2) ? lerp(0.18, 1.0, reflRough * reflContactScale) : 1.0;
-         wLum *= radialAtten;
+         if (reflMissCenter)
+         {
+            // Keep center (0) and zero-alpha neighbors in wSum so sky-miss hit probability stays unbiased
+            wLum = radialAtten;
+         }
+         else
+         {
+            float sLum = dot(max(sVal.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+            // SVGF variance-guided luminance edge-stopping + ReBLUR contact-hardening radial attenuation
+            wLum = exp2(abs(sLum - centerLum) * (-1.44269504 / max(reflSigmaLum, 1e-4))) * radialAtten;
+         }
       }
       else
       {
@@ -837,31 +995,11 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
          float penumbraAtten = (stepSize >= 2) ? lerp(0.08, 1.0, blockerT) : lerp(0.35, 1.0, blockerT);
          wLum = penumbraAtten * exp2(abs(sVal.r - centerVal.r) * (-1.6 * 1.44269504));
       }
-#endif
-      float w = kW[abs(dx)] * kW[abs(dy)] * wN * wZ * wGloss * wLum;
+      float w = wGeo * wLum;
       sum += sVal * w;
-#if DUAL_CHANNEL
-      float4 sVal2 = tCurrent2.Load(int3(sp, 0));
-      if (!all(isfinite(sVal2))) sVal2 = centerVal2;
-      sum2 += sVal2 * w;
-      // Confidence-guided RTAO kernel: stays crisp 4-neighbor cross on converged static pixels (giLowConf ~ 0),
-      // and expands across all 12 taps + Step 4 with relaxed value weight behind moving/disoccluded characters!
-      bool allowAoTap = (manh == 1 && stepSize <= 2) || (giLowConf > 0.02);
-      if (allowAoTap)
-      {
-         float kSpatial = kW[abs(dx)] * kW[abs(dy)];
-         float kBaseAO = (manh == 1 && stepSize <= 1) ? 0.36 : ((manh == 1 && stepSize <= 2) ? 0.10 : 0.0);
-         float kAO = lerp(kBaseAO, kSpatial, giLowConf);
-         float valExp = lerp(3.8, 0.6, giLowConf);
-         float wValAO = exp2(abs(sVal.a - centerVal.a) * (-valExp * 1.44269504));
-         float wAO = kAO * wN * wZ * wValAO;
-         sumAO += sVal.a * wAO;
-         sumDirAO += sVal2.w * wAO;
-         wSumAO += wAO;
-      }
-#endif
       wSum += w;
    }
+#endif
 
    float invW = 1.0 / max(wSum, 1e-5);
 #if DUAL_CHANNEL
@@ -869,6 +1007,6 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
    uOut[id.xy] = float4((sum * invW).rgb, saturate(sumAO * invWAO));
    uOut2[id.xy] = float4((sum2 * invW).xyz, saturate(sumDirAO * invWAO));
 #else
-   uOut[id.xy] = sum * invW;
+   uOut[id.xy] = (wSum > 1e-5) ? (sum * invW) : float4(0.0, 0.0, 0.0, 0.0);
 #endif
 }

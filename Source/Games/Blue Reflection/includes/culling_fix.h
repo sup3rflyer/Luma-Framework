@@ -33,10 +33,15 @@
 //      3c (InlineHook at 0x006A0D30 FMCharacter::IsCameraTooClose): the same for characters.
 //      3a and 3b only change the result of the game's tests, not whether it runs. So it also brings back, with its own smooth
 //      fade, whatever was already hidden: by a map load (0x006B2C90 hides by distance once), or before the switch was turned on.
+//  - Software COccluder bypass (byte-verified at BLUE_REFLECTION.exe+0x00C0DB13 -> g_bEnableOcclusionCulling at +0x01869378):
+//      Disables the engine's 16-quad coarse software occlusion culler (which falsely culls distant buildings, trees, and bushes
+//      behind pitched roofs and iron gates, causing visible background pop-in e.g. at Front Gate), while keeping exact 6-plane
+//      frustum culling and forceHidden intact.
 namespace CullingFix
 {
    inline bool enabled = true;
    inline float keep_radius_m = 18.0f;                 // Omnidirectional DXR TLAS keep radius in meters (18 m = 1800 cm)
+   inline bool disable_software_occluder = true;       // Disable coarse software COccluder quads to eliminate background pop-in
    inline bool restore_rail_walls_in_freecam = true;   // Restore nonDisplayByRailCamera walls while FreeCam is active
    inline bool disable_native_clip_fade = true;        // Suppress whole-object/character camera-clip fade when Fade Sphere is active
    inline bool disable_native_world_fade = true;
@@ -46,6 +51,7 @@ namespace CullingFix
 
    inline std::atomic<bool> installed = false;
    inline std::atomic<bool> cull_hook_ok = false;
+   inline std::atomic<bool> occluder_patch_ok = false;
    inline std::atomic<bool> rail_hooks_ok = false;
    inline std::atomic<bool> rail_helpers_ok = false;
    inline std::atomic<bool> clip_fade_hooks_ok = false;
@@ -89,6 +95,8 @@ namespace CullingFix
       safetyhook::MidHook world_distance_fade_hook;
       safetyhook::InlineHook chara_too_close_hook;
       uintptr_t exe_base = 0;
+      uint8_t* occluder_flag_addr = nullptr;
+      uint8_t occluder_orig_val = 1;
       FnVoidWorld fn_restore_rail = nullptr;
       FnVoidWorld fn_show_rail = nullptr;
       uint32_t present_count = 0;
@@ -125,6 +133,21 @@ namespace CullingFix
       const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
       if (a > end || len > end - a) return false;
       return std::memcmp(addr, expected, len) == 0;
+   }
+
+   inline bool VerifyWritableByte(uint8_t* addr)
+   {
+      if (!addr) return false;
+      MEMORY_BASIC_INFORMATION mbi = {};
+      if (VirtualQuery(addr, &mbi, sizeof(mbi)) == 0) return false;
+      if (mbi.State != MEM_COMMIT) return false;
+      if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+      const DWORD p = mbi.Protect & 0xFF;
+      if (p != PAGE_READWRITE && p != PAGE_EXECUTE_READWRITE && p != PAGE_WRITECOPY && p != PAGE_EXECUTE_WRITECOPY)
+         return false;
+      const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+      const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+      return a < end;
    }
 
    inline bool IsOBBWithinRadius(const KtglOBB& obb, const float cam[3], float radius_cm)
@@ -375,6 +398,25 @@ namespace CullingFix
          cull_hook_ok.store(cull_ok, std::memory_order_release);
       }
 
+      // 1b. Software COccluder global flag (EXSceneManager::CullSetup at 0x00C0DB13 reads g_bEnableOcclusionCulling at 0x01869378)
+      constexpr uint8_t kOccluderCheckExpected[29] = {
+         0x48, 0x8B, 0x84, 0x24, 0xA0, 0x03, 0x00, 0x00,
+         0x48, 0x83, 0xB8, 0x68, 0x05, 0x00, 0x00, 0x00,
+         0x74, 0x79,
+         0x0F, 0xB6, 0x05, 0x4C, 0xB8, 0xC5, 0x00,
+         0x85, 0xC0,
+         0x74, 0x6E
+      };
+      const auto* occ_code_addr = reinterpret_cast<const uint8_t*>(base + 0x00C0DB13);
+      auto* occ_flag_addr = reinterpret_cast<uint8_t*>(base + 0x01869378);
+      if (VerifyReadableBytes(occ_code_addr, kOccluderCheckExpected, sizeof(kOccluderCheckExpected)) &&
+          VerifyWritableByte(occ_flag_addr) && *occ_flag_addr <= 1u)
+      {
+         s.occluder_flag_addr = occ_flag_addr;
+         s.occluder_orig_val = *occ_flag_addr;
+         occluder_patch_ok.store(true, std::memory_order_release);
+      }
+
       // 2. Rail-camera wall-hiding hooks & restore helpers
       constexpr uint8_t kApplyRailExpected[24] = {
          0x88, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x56, 0x57, 0x48,
@@ -476,16 +518,31 @@ namespace CullingFix
          s.status = "Active (OBB 360-cull only; rail signature mismatch)";
       else
          s.status = "Signature mismatch (disabled safely)";
+      if (occluder_patch_ok.load(std::memory_order_relaxed))
+         s.status += " + no occluder pop-in";
    }
 
-   inline void OnPresent(bool dxr_active, bool fade_sphere_active = true)
+   inline void OnPresent(bool dxr_active, bool fade_sphere_active = true, bool in_cutscene_playback = false)
    {
       TryInstall();
+      if (occluder_patch_ok.load(std::memory_order_acquire))
+      {
+         auto& s = Get();
+         if (s.occluder_flag_addr)
+         {
+            const uint8_t want = (enabled && disable_software_occluder) ? 0u : s.occluder_orig_val;
+            if (*s.occluder_flag_addr != want)
+               *s.occluder_flag_addr = want;
+         }
+      }
       restore_rail_walls_atomic.store(restore_rail_walls_in_freecam, std::memory_order_relaxed);
       const bool base_clip = disable_native_clip_fade && fade_sphere_active;
       suppress_native_clip_fade.store(base_clip, std::memory_order_relaxed);
       suppress_world_fade.store(base_clip && disable_native_world_fade, std::memory_order_relaxed);
-      suppress_chara_fade.store(base_clip && disable_native_chara_fade, std::memory_order_relaxed);
+      // During normal cutscene playback our per-pixel stage fade sphere is disabled so foreground props stay solid;
+      // let the game's own tight FMCharacter::IsCameraTooClose (char_radius + 40 cm ≈ 65-75 cm) run natively so
+      // characters placed directly inside the camera lens fade out while normal OTS foregrounds (120+ cm) stay solid.
+      suppress_chara_fade.store(base_clip && disable_native_chara_fade && !in_cutscene_playback, std::memory_order_relaxed);
       const float r_cm = (enabled && dxr_active && keep_radius_m > 0.f) ? (std::clamp(keep_radius_m, 0.f, 50.f) * 100.f) : 0.f;
       active_radius_cm.store(r_cm, std::memory_order_relaxed);
       stat_kept_last_frame.store(stat_kept_frame.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
@@ -500,8 +557,14 @@ namespace CullingFix
       suppress_chara_fade.store(false, std::memory_order_release);
       rail_helpers_ok.store(false, std::memory_order_release);
       clip_fade_hooks_ok.store(false, std::memory_order_release);
+      const bool had_occluder = occluder_patch_ok.exchange(false, std::memory_order_acq_rel);
       if (process_terminating) return; // Avoid Windows Loader Lock deadlock on process termination
       auto& s = Get();
+      if (had_occluder && s.occluder_flag_addr)
+      {
+         *s.occluder_flag_addr = s.occluder_orig_val;
+         s.occluder_flag_addr = nullptr;
+      }
       {
          const std::lock_guard lock(s.rail_replay_mutex);
          s.swallowed_apply_rail.clear();

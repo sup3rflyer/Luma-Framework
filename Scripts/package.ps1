@@ -202,6 +202,12 @@ try {
             New-Item -ItemType Directory -Path "$tempDir\ControllerPrompts\$family" -Force | Out-Null
             Copy-Item -LiteralPath $pack -Destination "$tempDir\ControllerPrompts\$family" -Force
         }
+
+        # Curated per-shot Cutscene DoF overrides (loaded from next to the addon; user-editable & hot-reloadable)
+        $cutsceneDofSrc = Join-Path $projectDir "Luma-BlueReflection-CutsceneDoF.txt"
+        if (Test-Path -LiteralPath $cutsceneDofSrc -PathType Leaf) {
+            Copy-Item -LiteralPath $cutsceneDofSrc -Destination (Join-Path $tempDir "Luma-BlueReflection-CutsceneDoF.txt") -Force
+        }
     }
     # The SR bridge's x64 helper (a Luma.sln project, built next to the Win32 addons), which loads the dlls below
     if ($useLumaSRBridge) {

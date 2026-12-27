@@ -12,9 +12,9 @@ namespace CharacterPatches
 {
    using Tokens = std::vector<uint32_t>;
 
-   enum Opcode : uint32_t { op_add = 0, op_and = 1, op_discard = 13, op_div = 14, op_dp2 = 15, op_dp3 = 16, op_dp4 = 17, op_frc = 26, op_ftou = 28, op_if = 31, op_ine = 39, op_ld = 45, op_lt = 49, op_mad = 50, op_min = 51, op_max = 52, op_custom_data = 53, op_mov = 54, op_movc = 55, op_mul = 56, op_sample = 69, op_sqrt = 75, op_dcl_constant_buffer = 89, op_dcl_input = 95, op_dcl_input_ps = 98, op_dcl_input_ps_siv = 100, op_dcl_output = 101, op_dcl_temps = 104, op_rcp = 129 };
+   enum Opcode : uint32_t { op_add = 0, op_and = 1, op_discard = 13, op_div = 14, op_dp2 = 15, op_dp3 = 16, op_dp4 = 17, op_frc = 26, op_ftoi = 27, op_ftou = 28, op_ge = 29, op_if = 31, op_ine = 39, op_ld = 45, op_lt = 49, op_mad = 50, op_min = 51, op_max = 52, op_custom_data = 53, op_mov = 54, op_movc = 55, op_mul = 56, op_rsq = 68, op_sample = 69, op_sample_l = 72, op_sqrt = 75, op_dcl_resource = 88, op_dcl_constant_buffer = 89, op_dcl_input = 95, op_dcl_input_ps = 98, op_dcl_input_ps_siv = 100, op_dcl_output = 101, op_dcl_temps = 104, op_rcp = 129 };
    enum Type : uint32_t { temp = 0, input = 1, output = 2 };
-   constexpr uint32_t mask_x = 1, mask_y = 2, mask_z = 4, mask_w = 8, mask_xy = 3, mask_yz = 6, mask_xyz = 7, mask_yzw = 14, mask_xyzw = 15;
+   constexpr uint32_t mask_x = 1, mask_y = 2, mask_z = 4, mask_w = 8, mask_xy = 3, mask_yz = 6, mask_xyz = 7, mask_zw = 12, mask_yzw = 14, mask_xyzw = 15;
    constexpr uint32_t xyxx = 0x04, xxyx = 0x10, yzxx = 0x09, xyzx = 0x24, xyzw = 0xE4, zwzz = 0xAE, xxxx = 0x00, yyyy = 0x55, zzzz = 0xAA, wwww = 0xFF;
    constexpr uint32_t saturate_bit = 1u << 13;
 
@@ -40,6 +40,7 @@ namespace CharacterPatches
    // Operands
    inline Tokens Write(Type type, uint32_t index, uint32_t mask) { return { 0x00100002u | (type << 12) | (mask << 4), index }; }
    inline Tokens Read(Type type, uint32_t index, uint32_t swizzle) { return { 0x00100006u | (type << 12) | (swizzle << 4), index }; }
+   inline Tokens ReadNegate(Type type, uint32_t index, uint32_t swizzle) { return { 0x80100006u | (type << 12) | (swizzle << 4), 0x00000041u, index }; }
    inline Tokens ReadAbsolute(uint32_t index, uint32_t swizzle) { return { 0x80100006u | (swizzle << 4), 0x00000081u, index }; }
    inline Tokens ReadOne(Type type, uint32_t index, uint32_t component) { return { 0x0010000Au | (type << 12) | (component << 4), index }; }
    inline Tokens ReadOneNegate(Type type, uint32_t index, uint32_t component) { return { 0x8010000Au | (type << 12) | (component << 4), 0x00000041u, index }; }
@@ -86,17 +87,50 @@ namespace CharacterPatches
       return out;
    }
 
-   // One more temporary register. Returns its index
-   inline bool AddTemp(const uint32_t* tokens, const std::vector<Instruction>& code, std::vector<Edit>& edits, uint32_t& index)
+   // Allocates "extra" new temporary registers. Returns the first new index
+   inline bool AddTemps(const uint32_t* tokens, const std::vector<Instruction>& code, std::vector<Edit>& edits, uint32_t extra, uint32_t& index)
    {
       for (const Instruction& i : code)
       {
          if (i.opcode != op_dcl_temps) continue;
          index = tokens[i.start + 1];
-         edits.push_back({ i.start + 1, 1, { index + 1 } });
+         edits.push_back({ i.start + 1, 1, { index + extra } });
          return true;
       }
       return false;
+   }
+
+   // One more temporary register. Returns its index
+   inline bool AddTemp(const uint32_t* tokens, const std::vector<Instruction>& code, std::vector<Edit>& edits, uint32_t& index)
+   {
+      return AddTemps(tokens, code, edits, 1u, index);
+   }
+
+   // Helpers for arbitrary 3-component register packings (.xyz, .xyw, .xzw, .yzw)
+   inline bool Is3Mask(uint32_t m) { return m == 0x7u || m == 0xBu || m == 0xDu || m == 0xEu; }
+   inline bool Is1Mask(uint32_t m) { return m == 1u || m == 2u || m == 4u || m == 8u; }
+   inline uint32_t MaskToComp(uint32_t m) { return m == 1u ? 0u : m == 2u ? 1u : m == 4u ? 2u : 3u; }
+   inline uint32_t ReplicateComp(uint32_t c) { return c | (c << 2) | (c << 4) | (c << 6); }
+   inline uint32_t UnpackSwizzle(uint32_t m)
+   {
+      uint32_t c[3] = {}, k = 0;
+      for (uint32_t b = 0; b < 4 && k < 3; b++)
+         if ((m >> b) & 1u) c[k++] = b;
+      return c[0] | (c[1] << 2) | (c[2] << 4) | (c[0] << 6);
+   }
+   inline uint32_t PackSwizzle(uint32_t m)
+   {
+      uint32_t lane[4] = {}, k = 0;
+      for (uint32_t b = 0; b < 4 && k < 3; b++)
+         if ((m >> b) & 1u) lane[b] = k++;
+      return lane[0] | (lane[1] << 2) | (lane[2] << 4) | (lane[3] << 6);
+   }
+   inline uint32_t ExtractLogicalSwizzle(uint32_t src_swiz, uint32_t write_mask)
+   {
+      uint32_t c[3] = {}, k = 0;
+      for (uint32_t b = 0; b < 4 && k < 3; b++)
+         if ((write_mask >> b) & 1u) c[k++] = (src_swiz >> (2u * b)) & 3u;
+      return c[0] | (c[1] << 2) | (c[2] << 4) | (c[0] << 6);
    }
 
    // Outlines, vertex shader (packages "outline" and "outlinec", all 12). The line is a copy of the mesh, moved outwards on the screen by "add o0.xy, offset, position".
@@ -245,15 +279,10 @@ namespace CharacterPatches
       return Apply(tokens, count, edits);
    }
 
-   // Hair (all shaders with "sHairHighlight"):
-   // 1. Fixes Gust's missing shader-parameter authoring bug on Yuzu's symmetrical ear-tuft submesh (Sub[24], sp=8 in both school and reflector models):
-   //    every authored hair material in the game sets vHDifCtl.x >= 0.35 (sum >= 0.65), whereas sp=8 omits all hair params leaving vHDifCtl == (0,0,0,0).
-   //    When vHDifCtl == (0,0,0,0), skips the broken Kajiya-Kay specular branch (regardless of KTGL's runtime default for v2ndRefColor) and scales
-   //    pre-fog diffuse radiance by 0.72 to match neighboring sp[5]/sp[6] hair's vHDifCtl diffuse darkening seamlessly on both sides of Yuzu's face.
-   // 2. Keeps a soft highlight roll-off ("knee" -> "top") on the final hair radiance before fog for any remaining extreme glints.
-   inline Tokens HairLimit(const uint32_t* tokens, size_t count, float knee, float top, int bspec_reg = -1, int vhdif_reg = -1, int v2nd_reg = -1)
+   // Hair (all shaders with "sHairHighlight"): a soft highlight roll-off ("knee" -> "top") on the final hair radiance before fog, for extreme glints.
+   // The bright patch in front of Yuzu's ears is not fixed here: it is wrong data in the models, see hair_material_fix.h.
+   inline Tokens HairLimit(const uint32_t* tokens, size_t count, float knee, float top)
    {
-      (void)v2nd_reg;
       std::vector<Instruction> code;
       if (!Parse(tokens, count, code) || code.size() < 7) return {};
       size_t last = code.size() - 1; // "add r0.xyz, r0, -vFog", "mad color.xyz, fog, r0, vFog", "add_sat c, ...", "mov_sat b, ...", "mad o0, color, b, c", then "ret" or the second output
@@ -270,51 +299,14 @@ namespace CharacterPatches
       if ((fog[7] & 0xFFFFF000u) != 0x00101000u || b == c || b == color || c == color) return {};
       // Verify pre-fog subtraction "add rC.xyz, rC.xyzx, -vFog.xyzx" right before "mad rColor.xyz, vTrans, rC, vFog":
       // vFog (v11/v13) is the UNATTENUATED sky + Mie forward-scattering color (up to 30..127 facing the sun), NOT (1-trans)*sky!
-      // Operating directly on pre-fog rC.xyz before code[last - 5] avoids leaking +0.28*vFog onto Yuzu's Sub[24] ear-tuft
-      // and keeps the highlight knee/top invariant to atmospheric Mie scattering.
+      // Operating directly on pre-fog rC.xyz before code[last - 5] keeps the highlight knee/top invariant to atmospheric Mie scattering.
       if (code[last - 5].opcode != op_add || code[last - 5].length != 8 || !IsWrite(sub + 1, temp, mask_xyz) || sub[2] != c || !IsTemp(sub + 3) || sub[4] != c) return {};
       if (!IsTemp(fog + 5) || fog[6] != c) return {};
 
       std::vector<Edit> edits;
-      bool has_yuzu_guard = false;
-      uint32_t guard_temp = 0;
-      // Optional Yuzu sp=8 missing-parameter guard on "if_nz cb0[bspec_reg].x"
-      if (bspec_reg >= 0 && vhdif_reg >= 0)
-      {
-         size_t if_idx = 0;
-         for (size_t i = 0; i < code.size(); i++)
-         {
-            const uint32_t* t = tokens + code[i].start;
-            if (code[i].opcode == op_if && code[i].length == 4 && (t[0] & 0x00040000u) != 0
-                && t[1] == 0x0020800Au && t[2] == 0 && t[3] == uint32_t(bspec_reg))
-            {
-               if_idx = i;
-               break;
-            }
-         }
-         if (if_idx > 0 && code[if_idx].start < code[last - 5].start && AddTemp(tokens, code, edits, guard_temp))
-         {
-            has_yuzu_guard = true;
-            Tokens guard;
-            Add(guard, op_dp4, { Write(temp, guard_temp, mask_x), BufferAbsolute(0, uint32_t(vhdif_reg), xyzw), Vec4(1.f, 1.f, 1.f, 1.f) });
-            Add(guard, op_lt, { Write(temp, guard_temp, mask_w), ReadOne(temp, guard_temp, 0), Number(0.001f) }); // guard_temp.w = true iff broken sp=8 (vHDifCtl == 0)
-            Add(guard, op_lt, { Write(temp, guard_temp, mask_x), Number(0.001f), ReadOne(temp, guard_temp, 0) }); // guard_temp.x = true iff normal hair
-            Add(guard, op_ine, { Write(temp, guard_temp, mask_y), BufferOne(0, uint32_t(bspec_reg), 0), IntNumber(0) });
-            Add(guard, op_and, { Write(temp, guard_temp, mask_x), ReadOne(temp, guard_temp, 0), ReadOne(temp, guard_temp, 1) });
-            Add(guard, op_if | 0x00040000u, { ReadOne(temp, guard_temp, 0) });
-            edits.push_back({ code[if_idx].start, code[if_idx].length, std::move(guard) });
-         }
-      }
-
       // Directly before code[last - 5]: rC.xyz holds exact pre-fog hair radiance, and rB.xyzw is dead (overwritten at code[last - 2]).
       Tokens added;
       const float range = top - knee;
-      if (has_yuzu_guard)
-      {
-         // Match neighboring hair's vHDifCtl diffuse darkening on broken sp=8 submesh directly on pre-fog radiance
-         Add(added, op_mul, { Write(temp, b, mask_xyz), Read(temp, c, xyzx), Vec4(0.72f, 0.72f, 0.72f, 0.f) });
-         Add(added, op_movc, { Write(temp, c, mask_xyz), Read(temp, guard_temp, wwww), Read(temp, b, xyzx), Read(temp, c, xyzx) });
-      }
       Add(added, op_max, { Write(temp, b, mask_x), ReadOne(temp, c, 1), ReadOne(temp, c, 0) });
       Add(added, op_max, { Write(temp, b, mask_x), ReadOne(temp, b, 0), ReadOne(temp, c, 2) });
       Add(added, op_lt, { Write(temp, b, mask_w), Number(knee), ReadOne(temp, b, 0) });
@@ -777,13 +769,695 @@ namespace CharacterPatches
       return Apply(tokens, count, edits);
    }
 
+   // Softly tames extreme "colored oil" rim radiance in rS.xyz while leaving subtle rim (peak <= knee) 100% untouched.
+   // Exact algebraic identity: when over = max(peak - knee, 0),
+   //   scale = (knee + over / (1 + over * rate)) / (knee + over)
+   //   -> equals EXACT 1.0 whenever peak <= knee (over == 0), and equals softPeak / peak whenever peak > knee!
+   // Uses ONLY rS.w and rT.w as scratch (leaves rT.xyz untouched!).
+   inline void EmitSoftDeOilRim(Tokens& out, uint32_t rS, uint32_t rT, float knee, float compress_rate, float desat_slope, float desat_max)
+   {
+      // rS.w = peak = max(rS.r, max(rS.g, rS.b))
+      Add(out, op_max, { Write(temp, rS, mask_w), ReadOne(temp, rS, 0), ReadOne(temp, rS, 1) });
+      Add(out, op_max, { Write(temp, rS, mask_w), ReadOne(temp, rS, 3), ReadOne(temp, rS, 2) });
+      // rT.w = over = max(peak - knee, 0.0)
+      Add(out, op_add, { Write(temp, rT, mask_w), ReadOne(temp, rS, 3), Number(-knee) });
+      Add(out, op_max, { Write(temp, rT, mask_w), ReadOne(temp, rT, 3), Number(0.f) });
+      // rS.w = softPeak = knee + over / (1.0 + over * compress_rate)
+      Add(out, op_mad, { Write(temp, rS, mask_w), ReadOne(temp, rT, 3), Number(compress_rate), Number(1.f) });
+      Add(out, op_div, { Write(temp, rS, mask_w), ReadOne(temp, rT, 3), ReadOne(temp, rS, 3) });
+      Add(out, op_add, { Write(temp, rS, mask_w), ReadOne(temp, rS, 3), Number(knee) });
+      // rS.xyz = rS.xyz * softPeak / (knee + over)
+      Add(out, op_mul, { Write(temp, rS, mask_xyz), Read(temp, rS, xyzx), Read(temp, rS, wwww) });
+      Add(out, op_add, { Write(temp, rS, mask_w), ReadOne(temp, rT, 3), Number(knee) });
+      Add(out, op_div, { Write(temp, rS, mask_xyz), Read(temp, rS, xyzx), Read(temp, rS, wwww) });
+      // desat = saturate(over * desat_slope) * desat_max -> rT.w (exact 0 when peak <= knee)
+      Add(out, op_mul | saturate_bit, { Write(temp, rT, mask_w), ReadOne(temp, rT, 3), Number(desat_slope) });
+      Add(out, op_mul, { Write(temp, rT, mask_w), ReadOne(temp, rT, 3), Number(desat_max) });
+      // rS.xyz = rS.xyz * (1 - desat) + luma * desat
+      Add(out, op_dp3, { Write(temp, rS, mask_w), Read(temp, rS, xyzx), Vec4(0.299f, 0.587f, 0.114f, 0.f) });
+      Add(out, op_mul, { Write(temp, rS, mask_w), ReadOne(temp, rS, 3), ReadOne(temp, rT, 3) });
+      Add(out, op_add, { Write(temp, rT, mask_w), ReadOneNegate(temp, rT, 3), Number(1.f) });
+      Add(out, op_mad, { Write(temp, rS, mask_xyz), Read(temp, rS, xyzx), Read(temp, rT, wwww), Read(temp, rS, wwww) });
+   }
+
+   // Injects character-only depth-aware dilated RTGI + ambient light removal + directional sculpting into forward character shaders
+   // (sailor blouses 0x76FAB128, Reflector outfits 0x8706CDC6, trim 0x2ABDFFF0, sheer 0x06AA313E, accessories 0xB7F38D03, and all 24 hair shaders).
+   // Must run AFTER RedirectForwardShadows (cb_slot already declared); widens cb_slot to 21 float4s and declares t22/t23.
+   //   cb[cb_slot][19] = (480.0 / targetW, 270.0 / targetH, giStrength, aoStrength)   (gi/ao == 0 -> bit-exact vanilla!)
+   //   cb[cb_slot][20] = (479.0, 269.0, isHair, rimTameEnable)
+   inline Tokens InjectForwardCharaGI(const uint32_t* tokens, size_t count, int amb_lit_reg, int amb_dif_slot, uint32_t cb_slot = 6u, uint32_t tex_gi_slot = 22u, uint32_t tex_dir_slot = 23u)
+   {
+      if (amb_lit_reg < 0 || amb_dif_slot < 0) return {};
+      std::vector<Instruction> code;
+      if (!Parse(tokens, count, code)) return {};
+
+      size_t cb_dcl_idx = SIZE_MAX, first_res_dcl = SIZE_MAX;
+      uint32_t pos_reg = UINT32_MAX;
+      for (size_t i = 0; i < code.size(); i++)
+      {
+         const uint32_t* t = tokens + code[i].start;
+         const uint32_t op = code[i].opcode;
+         if (op == op_dcl_constant_buffer && code[i].length == 4 && t[2] == cb_slot) cb_dcl_idx = i;
+         else if (op == op_dcl_resource && code[i].length >= 4)
+         {
+            if (t[2] == tex_gi_slot || t[2] == tex_dir_slot) return {};
+            if (first_res_dcl == SIZE_MAX) first_res_dcl = i;
+         }
+         else if (op == op_dcl_input_ps_siv && code[i].length == 4 && ((t[1] >> 12) & 0xFFu) == input && t[3] == 1u)
+         {
+            if (((t[1] >> 4) & mask_xy) == mask_xy) pos_reg = t[2];
+         }
+      }
+      if (cb_dcl_idx == SIZE_MAX || first_res_dcl == SIZE_MAX || pos_reg == UINT32_MAX) return {};
+
+      // 1. Find world normal temp register from "sample_indexable(texturecube) rDst, rNorm, t[amb_dif_slot], s..."
+      size_t cub_idx = SIZE_MAX;
+      uint32_t norm_reg = 0, norm_swiz = xyzx;
+      for (size_t i = 0; i < code.size(); i++)
+      {
+         if (code[i].opcode != op_sample) continue;
+         const uint32_t* t = tokens + code[i].start;
+         size_t opnd = 1;
+         while (opnd < code[i].length && (t[opnd - 1] >> 31) != 0) opnd++;
+         if (opnd + 8 != code[i].length) continue;
+         if ((t[opnd + 4] & 0x000FF000u) != 0x00007000u || t[opnd + 5] != uint32_t(amb_dif_slot)) continue;
+         if (!IsTemp(t + opnd + 2)) continue;
+         const uint32_t dst_mask = (t[opnd] >> 4) & 0xFu;
+         if (!Is3Mask(dst_mask)) continue;
+         norm_reg = t[opnd + 3];
+         norm_swiz = ExtractLogicalSwizzle((t[opnd + 2] >> 4) & 0xFFu, dst_mask);
+         cub_idx = i;
+         break;
+      }
+      if (cub_idx == SIZE_MAX) return {};
+
+      // 2. Find the exact ambLit (cb0[amb_lit_reg]) combine right after the cubemap sample
+      auto is_static_cb0 = [](const uint32_t* op, uint32_t reg) {
+         return (op[0] & 0xFFFFF003u) == 0x00208002u && op[1] == 0u && op[2] == reg;
+      };
+      size_t combine_idx = SIZE_MAX;
+      uint32_t amb_reg = 0, amb_mask = mask_xyz;
+      for (size_t i = cub_idx + 1; i < code.size() && i <= cub_idx + 24; i++)
+      {
+         const uint32_t* t = tokens + code[i].start;
+         const uint32_t op = code[i].opcode;
+         // Pattern A (ilaScale): mul rTmp.m3, rScl, cb0[amb_lit_reg] -> mad rAmb.m3, rAmb, rScl2, rTmp
+         if (op == op_mul && code[i].length == 8 && IsTemp(t + 1) && IsTemp(t + 3) && is_static_cb0(t + 5, uint32_t(amb_lit_reg)) && i + 1 < code.size())
+         {
+            const uint32_t m1 = (t[1] >> 4) & 0xFu;
+            const uint32_t rTmp = t[2];
+            const uint32_t* tn = tokens + code[i + 1].start;
+            if (Is3Mask(m1) && code[i + 1].opcode == op_mad && code[i + 1].length == 9 && IsTemp(tn + 1) && IsTemp(tn + 3) && IsTemp(tn + 5) && IsTemp(tn + 7) && tn[4] == tn[2] && tn[8] == rTmp)
+            {
+               const uint32_t m2 = (tn[1] >> 4) & 0xFu;
+               if (Is3Mask(m2))
+               {
+                  amb_reg = tn[2];
+                  amb_mask = m2;
+                  combine_idx = i + 1;
+                  break;
+               }
+            }
+         }
+         // Pattern B (no ilaScale): mad rAmb.m3, rAmb, cb0[any], cb0[amb_lit_reg]
+         if (op == op_mad && code[i].length == 11 && IsTemp(t + 1) && IsTemp(t + 3) && t[4] == t[2] && (t[5] & 0xFFFFF003u) == 0x00208002u && t[6] == 0u && is_static_cb0(t + 8, uint32_t(amb_lit_reg)))
+         {
+            const uint32_t m = (t[1] >> 4) & 0xFu;
+            if (Is3Mask(m))
+            {
+               amb_reg = t[2];
+               amb_mask = m;
+               combine_idx = i;
+               break;
+            }
+         }
+         // Pattern C (plain add): add rAmb.m3, rAmb, cb0[amb_lit_reg]
+         if (op == op_add && code[i].length == 8 && IsTemp(t + 1) && IsTemp(t + 3) && t[4] == t[2] && is_static_cb0(t + 5, uint32_t(amb_lit_reg)))
+         {
+            const uint32_t m = (t[1] >> 4) & 0xFu;
+            if (Is3Mask(m))
+            {
+               amb_reg = t[2];
+               amb_mask = m;
+               combine_idx = i;
+               break;
+            }
+         }
+      }
+      if (combine_idx == SIZE_MAX) return {};
+
+      std::vector<Edit> edits;
+      const uint32_t cur_cb_elems = tokens[code[cb_dcl_idx].start + 3];
+      if (cur_cb_elems < 21u)
+         edits.push_back({ code[cb_dcl_idx].start + 3, 1, { 21u } });
+      Tokens res_dcls = {
+         0x04001858u, 0x00107000u, tex_gi_slot,  0x00005555u,
+         0x04001858u, 0x00107000u, tex_dir_slot, 0x00005555u
+      };
+      edits.push_back({ code[first_res_dcl].start, 0, std::move(res_dcls) });
+
+      uint32_t rA = 0;
+      if (!AddTemps(tokens, code, edits, 3u, rA)) return {};
+      const uint32_t rB = rA + 1u, rC = rA + 2u;
+
+      Tokens gi;
+      // 1. Clamped integer coords into 480x270 character-only dilated GI/Dir field
+      Add(gi, op_mul, { Write(temp, rA, mask_xy), Read(input, pos_reg, xyxx), Buffer(cb_slot, 19u, xyxx) });
+      Add(gi, op_max, { Write(temp, rA, mask_xy), Read(temp, rA, xyxx), Zeros() });
+      Add(gi, op_min, { Write(temp, rA, mask_xy), Read(temp, rA, xyxx), Buffer(cb_slot, 20u, xyxx) });
+      Add(gi, op_ftoi, { Write(temp, rA, mask_xy), Read(temp, rA, xyxx) });
+      Add(gi, op_mov, { Write(temp, rA, mask_zw), Zeros() });
+      // 2. Load t22 (gi.rgb, effAO) -> rB, t23 (domDir.xyz, validDepth) -> rA
+      Add(gi, op_ld | 0x80000000u, { { 0x800000C2u, 0x00155543u }, Write(temp, rB, mask_xyzw), Read(temp, rA, xyzw), { 0x00107E46u, tex_gi_slot } });
+      Add(gi, op_ld | 0x80000000u, { { 0x800000C2u, 0x00155543u }, Write(temp, rA, mask_xyzw), Read(temp, rA, xyzw), { 0x00107E46u, tex_dir_slot } });
+      // 3. valid = (rA.w > 0) ? 1.0 : 0.0 -> rA.w
+      Add(gi, op_lt, { Write(temp, rA, mask_w), Number(0.f), ReadOne(temp, rA, 3) });
+      Add(gi, op_movc, { Write(temp, rA, mask_w), ReadOne(temp, rA, 3), Number(1.f), Number(0.f) });
+      // 4. Directional shading from domDir (rA.xyz) vs world normal (norm_reg.<norm_swiz>)
+      Add(gi, op_dp3, { Write(temp, rC, mask_x), Read(temp, rA, xyzx), Read(temp, rA, xyzx) });          // dirLenSq
+      Add(gi, op_sqrt | saturate_bit, { Write(temp, rC, mask_y), ReadOne(temp, rC, 0) });                 // aniso = saturate(dirLen)
+      Add(gi, op_max, { Write(temp, rC, mask_x), ReadOne(temp, rC, 0), Number(1e-6f) });
+      Add(gi, op_rsq, { Write(temp, rC, mask_x), ReadOne(temp, rC, 0) });                                 // invLen
+      Add(gi, op_dp3, { Write(temp, rC, mask_z), Read(temp, norm_reg, norm_swiz), Read(temp, rA, xyzx) });
+      Add(gi, op_mul, { Write(temp, rC, mask_z), ReadOne(temp, rC, 2), ReadOne(temp, rC, 0) });           // domNdotL
+      Add(gi, op_mad | saturate_bit, { Write(temp, rC, mask_z), ReadOne(temp, rC, 2), Number(0.5f), Number(0.5f) }); // lobe in [0,1]
+      Add(gi, op_mad, { Write(temp, rC, mask_z), ReadOne(temp, rC, 2), Number(0.72f), Number(0.66f) });   // clothLobe in [0.66, 1.38]
+      // activeGI = valid * saturate(cb6[19].z) -> rC.w
+      Add(gi, op_mov | saturate_bit, { Write(temp, rC, mask_w), BufferOne(cb_slot, 19u, 2) });
+      Add(gi, op_mul, { Write(temp, rC, mask_w), ReadOne(temp, rC, 3), ReadOne(temp, rA, 3) });
+      // dirAmb = 1 + (clothLobe - 1) * (aniso * 0.38 * activeGI) -> rA.x
+      // dirBounce = 1 + (clothLobe - 1) * (aniso * 0.55) -> rA.y
+      Add(gi, op_add, { Write(temp, rC, mask_z), ReadOne(temp, rC, 2), Number(-1.f) });
+      Add(gi, op_mul, { Write(temp, rA, mask_y), ReadOne(temp, rC, 1), Number(0.55f) });
+      Add(gi, op_mad, { Write(temp, rA, mask_y), ReadOne(temp, rC, 2), ReadOne(temp, rA, 1), Number(1.f) });
+      Add(gi, op_mul, { Write(temp, rA, mask_x), ReadOne(temp, rC, 1), Number(0.38f) });
+      Add(gi, op_mul, { Write(temp, rA, mask_x), ReadOne(temp, rA, 0), ReadOne(temp, rC, 3) });
+      Add(gi, op_mad, { Write(temp, rA, mask_x), ReadOne(temp, rC, 2), ReadOne(temp, rA, 0), Number(1.f) });
+      // 5. Ambient light removal from visibility effAO (rB.w: 1=open/bright, 0=occluded):
+      //    occ = saturate(1.0 - effAO), aoOccEff = occ * saturate(aoStr * 0.72) * valid
+      Add(gi, op_add | saturate_bit, { Write(temp, rC, mask_x), ReadOneNegate(temp, rB, 3), Number(1.f) });
+      Add(gi, op_mul | saturate_bit, { Write(temp, rC, mask_y), BufferOne(cb_slot, 19u, 3), Number(0.72f) });
+      Add(gi, op_mul, { Write(temp, rC, mask_x), ReadOne(temp, rC, 0), ReadOne(temp, rC, 1) });
+      Add(gi, op_mul, { Write(temp, rC, mask_x), ReadOne(temp, rC, 0), ReadOne(temp, rA, 3) });
+      Add(gi, op_mad, { Write(temp, rC, mask_y), BufferOne(cb_slot, 20u, 2), Number(0.04f), Number(0.54f) }); // ambFloor (0.54 cloth / 0.58 hair)
+      Add(gi, op_mad, { Write(temp, rC, mask_z), ReadOne(temp, rC, 3), Number(-0.06f), Number(1.f) });        // baseAmb (1.0 off, 0.94 active)
+      // Hair uses gentler AO removal (-0.36 vs -0.50 on cloth) so white sailor blouses & hair stay luminous and never turn dark gray
+      Add(gi, op_mad, { Write(temp, rB, mask_w), BufferOne(cb_slot, 20u, 2), Number(0.14f), Number(-0.50f) });
+      Add(gi, op_mad, { Write(temp, rC, mask_x), ReadOne(temp, rC, 0), ReadOne(temp, rB, 3), Number(1.f) });  // 1 - aoOccEff * (0.50 cloth / 0.36 hair)
+      Add(gi, op_mul, { Write(temp, rC, mask_x), ReadOne(temp, rC, 0), ReadOne(temp, rC, 2) });
+      Add(gi, op_max, { Write(temp, rC, mask_x), ReadOne(temp, rC, 0), ReadOne(temp, rC, 1) });               // ambScale
+      Add(gi, op_mul, { Write(temp, rA, mask_x), ReadOne(temp, rC, 0), ReadOne(temp, rA, 0) });               // totalAmbMul
+      // 6. Directional colored RTGI bounce (rB.xyz): 82% chroma + soft-knee cap at 0.38
+      Add(gi, op_dp3, { Write(temp, rC, mask_x), Read(temp, rB, xyzx), Vec4(0.299f, 0.587f, 0.114f, 0.f) });
+      Add(gi, op_mul, { Write(temp, rC, mask_x), ReadOne(temp, rC, 0), Number(0.18f) });
+      Add(gi, op_mad, { Write(temp, rB, mask_xyz), Read(temp, rB, xyzx), Vec4(0.82f, 0.82f, 0.82f, 0.f), Read(temp, rC, xxxx) });
+      Add(gi, op_mul, { Write(temp, rC, mask_y), BufferOne(cb_slot, 19u, 2), Number(0.85f) });
+      Add(gi, op_mul, { Write(temp, rC, mask_y), ReadOne(temp, rC, 1), ReadOne(temp, rA, 3) });
+      Add(gi, op_mul, { Write(temp, rC, mask_y), ReadOne(temp, rC, 1), ReadOne(temp, rA, 1) });
+      Add(gi, op_mul, { Write(temp, rB, mask_xyz), Read(temp, rB, xyzx), Read(temp, rC, yyyy) });
+      Add(gi, op_dp3, { Write(temp, rC, mask_x), Read(temp, rB, xyzx), Vec4(0.299f, 0.587f, 0.114f, 0.f) });
+      Add(gi, op_add, { Write(temp, rC, mask_y), ReadOne(temp, rC, 0), Number(-0.38f) });
+      Add(gi, op_max, { Write(temp, rC, mask_y), ReadOne(temp, rC, 1), Number(0.f) });
+      Add(gi, op_mad, { Write(temp, rC, mask_z), ReadOne(temp, rC, 1), Number(1.6f), Number(1.f) });
+      Add(gi, op_div, { Write(temp, rC, mask_z), ReadOne(temp, rC, 1), ReadOne(temp, rC, 2) });
+      Add(gi, op_add, { Write(temp, rC, mask_z), ReadOne(temp, rC, 2), Number(0.38f) });
+      Add(gi, op_mul, { Write(temp, rB, mask_xyz), Read(temp, rB, xyzx), Read(temp, rC, zzzz) });
+      Add(gi, op_add, { Write(temp, rC, mask_z), ReadOne(temp, rC, 1), Number(0.38f) });
+      Add(gi, op_div, { Write(temp, rB, mask_xyz), Read(temp, rB, xyzx), Read(temp, rC, zzzz) });
+      // 7. Apply to ambient register: rAmb = rAmb * totalAmbMul + bounce (preserves exact 3-channel write mask)
+      Add(gi, op_mov, { Write(temp, rC, mask_xyz), Read(temp, amb_reg, UnpackSwizzle(amb_mask)) });
+      Add(gi, op_mad, { Write(temp, rC, mask_xyz), Read(temp, rC, xyzx), Read(temp, rA, xxxx), Read(temp, rB, xyzx) });
+      Add(gi, op_mov, { Write(temp, amb_reg, amb_mask), Read(temp, rC, PackSwizzle(amb_mask)) });
+
+      edits.push_back({ code[combine_idx].start + code[combine_idx].length, 0, std::move(gi) });
+      std::stable_sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.start < b.start; });
+      return Apply(tokens, count, edits);
+   }
+
+   // Tames extreme "colored oil" rim blowups from ALR (alrPrms[3] screen-blended grazing rim) and RampRim (rampRimPackedParams[1]
+   // hard-stepped Y=0.5 saturated rim) across deferred _dsgb and forward _cll character shaders, preserving subtle tasteful rims intact.
+   // When cb_slot == UINT32_MAX (deferred _dsgb), applies unconditionally (toggled via PS swap).
+   // When cb_slot != UINT32_MAX (forward _cll), blends cleanly via cb[cb_slot][enable_elem][enable_comp] (0 = bit-exact vanilla, 1 = tamed).
+   inline Tokens TameAlrAndRampRim(const uint32_t* tokens, size_t count, int alr_reg, int ramp_rim_reg, int ramp_rim_thres_reg, int ramp_rim_thres_comp, uint32_t cb_slot = UINT32_MAX, uint32_t enable_elem = 20u, uint32_t enable_comp = 3u)
+   {
+      if (alr_reg < 0 && (ramp_rim_reg < 0 || ramp_rim_thres_reg < 0)) return {};
+      std::vector<Instruction> code;
+      if (!Parse(tokens, count, code)) return {};
+
+      auto is_static_cb0 = [](const uint32_t* op, uint32_t reg) {
+         return (op[0] & 0xFFFFF003u) == 0x00208002u && op[1] == 0u && op[2] == reg;
+      };
+      auto is_cb0_one = [](const uint32_t* op, uint32_t reg, uint32_t comp) {
+         return op[0] == (0x0020800Au | (comp << 4)) && op[1] == 0u && op[2] == reg;
+      };
+      auto is_neg_temp = [](const uint32_t* op) {
+         return (op[0] & 0xFFFFF00Fu) == 0x80100006u && op[1] == 0x00000041u;
+      };
+      auto is_input_op = [](const uint32_t* op) {
+         return (op[0] & 0xFFFFF000u) == 0x00101000u;
+      };
+
+      size_t cb_dcl_idx = SIZE_MAX;
+      if (cb_slot != UINT32_MAX)
+      {
+         for (size_t i = 0; i < code.size(); i++)
+         {
+            const uint32_t* t = tokens + code[i].start;
+            if (code[i].opcode == op_dcl_constant_buffer && code[i].length == 4 && t[2] == cb_slot)
+            {
+               cb_dcl_idx = i;
+               break;
+            }
+         }
+         if (cb_dcl_idx == SIZE_MAX) return {};
+      }
+
+      // 1. Locate ALR 3-instruction screen-blend sequence at cb0[alr_reg + 3]
+      size_t alr_idx = SIZE_MAX;
+      uint32_t alr_tmp_reg = 0, alr_tmp_mask = 0, alr_rim_reg = 0, alr_rim_swiz = 0;
+      uint32_t alr_out_reg = 0, alr_out_mask = 0, alr_base_reg = 0, alr_base_swiz = 0;
+      uint32_t alr_sat_bit = 0;
+      if (alr_reg >= 0)
+      {
+         const uint32_t reg3 = uint32_t(alr_reg + 3);
+         for (size_t i = 0; i + 2 < code.size(); i++)
+         {
+            if (code[i].opcode != op_mul || code[i].length != 8) continue;
+            if (code[i + 1].opcode != op_mad || code[i + 1].length != 10) continue;
+            if (code[i + 2].opcode != op_mad || code[i + 2].length != 10) continue;
+            const uint32_t* t1 = tokens + code[i].start;
+            const uint32_t* t2 = tokens + code[i + 1].start;
+            const uint32_t* t3 = tokens + code[i + 2].start;
+            if (!IsTemp(t1 + 1) || !IsTemp(t1 + 3) || !is_static_cb0(t1 + 5, reg3)) continue;
+            const uint32_t m1 = (t1[1] >> 4) & 0xFu;
+            if (!Is3Mask(m1)) continue;
+            if (!IsTemp(t2 + 1) || !is_neg_temp(t2 + 3) || !IsTemp(t2 + 6) || !IsTemp(t2 + 8)) continue;
+            if (t2[7] != t1[2] || t2[5] != t2[9]) continue;
+            if (!IsTemp(t3 + 1) || !IsTemp(t3 + 3) || t3[4] != t1[4] || !is_static_cb0(t3 + 5, reg3) || !IsTemp(t3 + 8) || t3[9] != t2[2]) continue;
+            const uint32_t m3 = (t3[1] >> 4) & 0xFu;
+            if (!Is3Mask(m3)) continue;
+            alr_idx = i;
+            alr_tmp_reg = t1[2];
+            alr_tmp_mask = m1;
+            alr_rim_reg = t1[4];
+            alr_rim_swiz = ExtractLogicalSwizzle((t1[3] >> 4) & 0xFFu, m1);
+            alr_out_reg = t3[2];
+            alr_out_mask = m3;
+            alr_base_reg = t3[9];
+            alr_base_swiz = (t3[8] >> 4) & 0xFFu;
+            alr_sat_bit = t3[0] & saturate_bit;
+            break;
+         }
+      }
+
+      // 2. Locate RampRim sequence (ge -> lt -> and ... mul cb0[rr1] -> mad -> [opt mad] -> movc)
+      size_t rr_ge_idx = SIZE_MAX, rr_mul_idx = SIZE_MAX, rr_movc_idx = SIZE_MAX;
+      uint32_t rr_cond_reg = 0, rr_cond_comp = 0, rr_val_reg = 0, rr_val_comp = 0;
+      uint32_t rr_mask_reg = 0, rr_mask_comp = 0;
+      uint32_t rr_vin_reg = 0, rr_vin_comp = 0;
+      uint32_t rr_tint_reg = 0, rr_tint_mask = 0;
+      uint32_t rr_base_reg = 0, rr_base_swiz = 0, rr_base_log_swiz = 0;
+      uint32_t rr_dst_reg = 0, rr_dst_mask = 0;
+      uint32_t rr_movc_t_swiz = 0, rr_false_reg = 0, rr_false_swiz = 0;
+      if (ramp_rim_reg >= 0 && ramp_rim_thres_reg >= 0 && ramp_rim_thres_comp >= 0)
+      {
+         const uint32_t rr1 = uint32_t(ramp_rim_reg + 1);
+         const uint32_t th_reg = uint32_t(ramp_rim_thres_reg);
+         const uint32_t th_comp = uint32_t(ramp_rim_thres_comp);
+         for (size_t i = 0; i + 8 < code.size(); i++)
+         {
+            if (code[i].opcode != op_ge || code[i].length != 8) continue;
+            const uint32_t* tge = tokens + code[i].start;
+            if (!IsTemp(tge + 1) || !IsTemp(tge + 3) || !is_cb0_one(tge + 5, th_reg, th_comp)) continue;
+            const uint32_t cm = (tge[1] >> 4) & 0xFu;
+            if (!Is1Mask(cm)) continue;
+            const uint32_t cond_r = tge[2], cond_c = MaskToComp(cm);
+            if (code[i + 1].opcode != op_lt || code[i + 1].length != 7) continue;
+            if (code[i + 2].opcode != op_and || code[i + 2].length != 7) continue;
+            const uint32_t* tlt = tokens + code[i + 1].start;
+            const uint32_t* tand = tokens + code[i + 2].start;
+            if (!IsTemp(tlt + 1) || tlt[3] != 0x00004001u || tlt[4] != 0u || !is_input_op(tlt + 5)) continue;
+            const uint32_t mm = (tlt[1] >> 4) & 0xFu;
+            if (!Is1Mask(mm)) continue;
+            const uint32_t mask_r = tlt[2], mask_c = MaskToComp(mm);
+            if (!IsTemp(tand + 1) || tand[2] != cond_r || ((tand[1] >> 4) & 0xFu) != cm) continue;
+            const bool a_is_cond = IsTemp(tand + 3) && tand[4] == cond_r && (((tand[3] >> 4) & 3u) == cond_c);
+            const bool b_is_mask = IsTemp(tand + 5) && tand[6] == mask_r && (((tand[5] >> 4) & 3u) == mask_c);
+            const bool a_is_mask = IsTemp(tand + 3) && tand[4] == mask_r && (((tand[3] >> 4) & 3u) == mask_c);
+            const bool b_is_cond = IsTemp(tand + 5) && tand[6] == cond_r && (((tand[5] >> 4) & 3u) == cond_c);
+            if (!((a_is_cond && b_is_mask) || (a_is_mask && b_is_cond))) continue;
+
+            bool found_tail = false;
+            for (size_t j = i + 4; j + 2 < code.size() && j <= i + 15; j++)
+            {
+               if (code[j].opcode != op_mul || code[j].length != 8) continue;
+               const uint32_t* tmul = tokens + code[j].start;
+               if (!IsTemp(tmul + 1) || !IsTemp(tmul + 3) || !is_static_cb0(tmul + 5, rr1)) continue;
+               const uint32_t tm = (tmul[1] >> 4) & 0xFu;
+               if (!Is3Mask(tm)) continue;
+               if (code[j + 1].opcode != op_mad || code[j + 1].length != 9) continue;
+               const uint32_t* tmad = tokens + code[j + 1].start;
+               if (!IsTemp(tmad + 1) || tmad[2] != tmul[2] || ((tmad[1] >> 4) & 0xFu) != tm) continue;
+               if (!is_input_op(tmad + 3) || tmad[4] != tlt[6] || !IsTemp(tmad + 5) || tmad[6] != tmul[2] || !IsTemp(tmad + 7)) continue;
+               for (size_t k = j + 2; k <= j + 3 && k < code.size(); k++)
+               {
+                  if (code[k].opcode != op_movc || code[k].length != 9) continue;
+                  const uint32_t* tmc = tokens + code[k].start;
+                  if (!IsTemp(tmc + 1) || !IsTemp(tmc + 3) || tmc[4] != cond_r || ((tmc[3] >> 4) & 0xFFu) != ReplicateComp(cond_c)) continue;
+                  if (!IsTemp(tmc + 5) || tmc[6] != tmul[2] || !IsTemp(tmc + 7)) continue;
+                  const uint32_t dm = (tmc[1] >> 4) & 0xFu;
+                  if (!Is3Mask(dm)) continue;
+                  rr_ge_idx = i;
+                  rr_mul_idx = j;
+                  rr_movc_idx = k;
+                  rr_cond_reg = cond_r;
+                  rr_cond_comp = cond_c;
+                  rr_val_reg = tge[4];
+                  rr_val_comp = (tge[3] >> 4) & 3u;
+                  rr_mask_reg = mask_r;
+                  rr_mask_comp = mask_c;
+                  rr_vin_reg = tlt[6];
+                  rr_vin_comp = (tlt[5] >> 4) & 3u;
+                  rr_tint_reg = tmul[2];
+                  rr_tint_mask = tm;
+                  rr_base_reg = tmad[8];
+                  rr_base_swiz = (tmad[7] >> 4) & 0xFFu;
+                  rr_base_log_swiz = ExtractLogicalSwizzle(rr_base_swiz, tm);
+                  rr_dst_reg = tmc[2];
+                  rr_dst_mask = dm;
+                  rr_movc_t_swiz = (tmc[5] >> 4) & 0xFFu;
+                  rr_false_reg = tmc[8];
+                  rr_false_swiz = (tmc[7] >> 4) & 0xFFu;
+                  found_tail = true;
+                  break;
+               }
+               if (found_tail) break;
+            }
+            if (found_tail) break;
+         }
+      }
+
+      if (alr_idx == SIZE_MAX && rr_ge_idx == SIZE_MAX) return {};
+
+      std::vector<Edit> edits;
+      if (cb_slot != UINT32_MAX && cb_dcl_idx != SIZE_MAX)
+      {
+         const uint32_t cur_cb_elems = tokens[code[cb_dcl_idx].start + 3];
+         if (cur_cb_elems < enable_elem + 1u)
+            edits.push_back({ code[cb_dcl_idx].start + 3, 1, { enable_elem + 1u } });
+      }
+      uint32_t rS = 0;
+      const uint32_t need_temps = (rr_ge_idx != SIZE_MAX) ? 3u : 2u;
+      if (!AddTemps(tokens, code, edits, need_temps, rS)) return {};
+      const uint32_t rT = rS + 1u, rW = rS + 2u;
+
+      if (alr_idx != SIZE_MAX)
+      {
+         Tokens alr_tame;
+         Add(alr_tame, op_mul, { Write(temp, rS, mask_xyz), Read(temp, alr_rim_reg, alr_rim_swiz), Buffer(0u, uint32_t(alr_reg + 3), xyzx) });
+         if (cb_slot != UINT32_MAX)
+            Add(alr_tame, op_mov, { Write(temp, rT, mask_xyz), Read(temp, rS, xyzx) });
+         EmitSoftDeOilRim(alr_tame, rS, rT, 0.06f, 6.5f, 2.2f, 0.50f);
+         if (cb_slot != UINT32_MAX)
+         {
+            Add(alr_tame, op_add, { Write(temp, rS, mask_xyz), Read(temp, rS, xyzx), ReadNegate(temp, rT, xyzx) });
+            Add(alr_tame, op_mad, { Write(temp, rS, mask_xyz), Read(temp, rS, xyzx), Buffer(cb_slot, enable_elem, ReplicateComp(enable_comp)), Read(temp, rT, xyzx) });
+         }
+         Add(alr_tame, op_mov, { Write(temp, alr_tmp_reg, alr_tmp_mask), Read(temp, rS, PackSwizzle(alr_tmp_mask)) });
+         edits.push_back({ code[alr_idx].start, code[alr_idx].length, std::move(alr_tame) });
+
+         Tokens alr_add;
+         Add(alr_add, op_add | alr_sat_bit, { Write(temp, alr_out_reg, alr_out_mask), Read(temp, rS, PackSwizzle(alr_out_mask)), Read(temp, alr_base_reg, alr_base_swiz) });
+         edits.push_back({ code[alr_idx + 2].start, code[alr_idx + 2].length, std::move(alr_add) });
+      }
+
+      if (rr_ge_idx != SIZE_MAX)
+      {
+         // Before ge: compute smooth weight rW.w = saturate((rVal - (th - 0.04)) * 5.0)
+         Tokens pre_ge;
+         Add(pre_ge, op_add, { Write(temp, rW, mask_w), ReadOne(temp, rr_val_reg, rr_val_comp), BufferOneNegate(0u, uint32_t(ramp_rim_thres_reg), uint32_t(ramp_rim_thres_comp)) });
+         Add(pre_ge, op_mad | saturate_bit, { Write(temp, rW, mask_w), ReadOne(temp, rW, 3), Number(5.f), Number(0.20f) });
+         edits.push_back({ code[rr_ge_idx].start, 0, std::move(pre_ge) });
+
+         // After and (rr_ge_idx + 2): gate smooth weight by vIn > 0 (rr_mask), and lerp with hard vanilla rCond if cb-gated
+         Tokens post_and;
+         Add(post_and, op_movc, { Write(temp, rW, mask_w), ReadOne(temp, rr_mask_reg, rr_mask_comp), ReadOne(temp, rW, 3), Number(0.f) });
+         if (cb_slot != UINT32_MAX)
+         {
+            Add(post_and, op_movc, { Write(temp, rW, mask_x), ReadOne(temp, rr_cond_reg, rr_cond_comp), Number(1.f), Number(0.f) });
+            Add(post_and, op_add, { Write(temp, rW, mask_w), ReadOne(temp, rW, 3), ReadOneNegate(temp, rW, 0) });
+            Add(post_and, op_mad, { Write(temp, rW, mask_w), ReadOne(temp, rW, 3), BufferOne(cb_slot, enable_elem, enable_comp), ReadOne(temp, rW, 0) });
+         }
+         edits.push_back({ code[rr_ge_idx + 2].start + code[rr_ge_idx + 2].length, 0, std::move(post_and) });
+
+         // Replace rr_mul_idx + 1 (mad rTint, vIn, rTint, rBase): tame vIn * rTint (soft knee + dark-albedo guard + de-oil desat) then add rBase
+         Tokens rr_tame;
+         Add(rr_tame, op_mul, { Write(temp, rS, mask_xyz), Read(input, rr_vin_reg, ReplicateComp(rr_vin_comp)), Read(temp, rr_tint_reg, UnpackSwizzle(rr_tint_mask)) });
+         if (cb_slot != UINT32_MAX)
+            Add(rr_tame, op_mov, { Write(temp, rT, mask_xyz), Read(temp, rS, xyzx) });
+         // Gently damp forced Y=0.5 rim on very dark albedos so dark navy skirts don't turn neon (lerp(0.55, 1.0, saturate(baseLuma * 2.5)))
+         Add(rr_tame, op_dp3, { Write(temp, rS, mask_w), Read(temp, rr_base_reg, rr_base_log_swiz), Vec4(0.299f, 0.587f, 0.114f, 0.f) });
+         Add(rr_tame, op_mul | saturate_bit, { Write(temp, rS, mask_w), ReadOne(temp, rS, 3), Number(2.5f) });
+         Add(rr_tame, op_mad, { Write(temp, rS, mask_w), ReadOne(temp, rS, 3), Number(0.45f), Number(0.55f) });
+         Add(rr_tame, op_mul, { Write(temp, rS, mask_xyz), Read(temp, rS, xyzx), Read(temp, rS, wwww) });
+         EmitSoftDeOilRim(rr_tame, rS, rT, 0.06f, 6.5f, 2.4f, 0.52f);
+         if (cb_slot != UINT32_MAX)
+         {
+            Add(rr_tame, op_add, { Write(temp, rS, mask_xyz), Read(temp, rS, xyzx), ReadNegate(temp, rT, xyzx) });
+            Add(rr_tame, op_mad, { Write(temp, rS, mask_xyz), Read(temp, rS, xyzx), Buffer(cb_slot, enable_elem, ReplicateComp(enable_comp)), Read(temp, rT, xyzx) });
+         }
+         Add(rr_tame, op_add, { Write(temp, rr_tint_reg, rr_tint_mask), Read(temp, rS, PackSwizzle(rr_tint_mask)), Read(temp, rr_base_reg, rr_base_swiz) });
+         edits.push_back({ code[rr_mul_idx + 1].start, code[rr_mul_idx + 1].length, std::move(rr_tame) });
+
+         // Replace rr_movc_idx (movc rDst, rCond, rTint, rFalse) with smooth lerp(rFalse, rTint, rW.w)
+         Tokens rr_blend;
+         const uint32_t log_t = ExtractLogicalSwizzle(rr_movc_t_swiz, rr_dst_mask);
+         const uint32_t log_f = ExtractLogicalSwizzle(rr_false_swiz, rr_dst_mask);
+         Add(rr_blend, op_add, { Write(temp, rS, mask_xyz), Read(temp, rr_tint_reg, log_t), ReadNegate(temp, rr_false_reg, log_f) });
+         Add(rr_blend, op_mad, { Write(temp, rr_dst_reg, rr_dst_mask), Read(temp, rW, wwww), Read(temp, rS, PackSwizzle(rr_dst_mask)), Read(temp, rr_false_reg, rr_false_swiz) });
+         edits.push_back({ code[rr_movc_idx].start, code[rr_movc_idx].length, std::move(rr_blend) });
+      }
+
+      std::stable_sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.start < b.start; });
+      return Apply(tokens, count, edits);
+   }
+
+   // Soft-compresses extreme cRimTbl[idx].x backlit rim spikes (> 0.35) in deferred character lighting (0x6BBA544A cloth, 0x7F0FD154 skin)
+   // and all 24 forward hair shaders, leaving subtle backlit rim (<= 0.35) 100% untouched.
+   inline Tokens TameBacklitRim(const uint32_t* tokens, size_t count, int crim_reg, uint32_t cb_slot = UINT32_MAX, uint32_t enable_elem = 20u, uint32_t enable_comp = 3u)
+   {
+      if (crim_reg < 0) return {};
+      std::vector<Instruction> code;
+      if (!Parse(tokens, count, code)) return {};
+
+      size_t cb_dcl_idx = SIZE_MAX;
+      if (cb_slot != UINT32_MAX)
+      {
+         for (size_t i = 0; i < code.size(); i++)
+         {
+            const uint32_t* t = tokens + code[i].start;
+            if (code[i].opcode == op_dcl_constant_buffer && code[i].length == 4 && t[2] == cb_slot)
+            {
+               cb_dcl_idx = i;
+               break;
+            }
+         }
+         if (cb_dcl_idx == SIZE_MAX) return {};
+      }
+
+      // Match: mul rDst.<c>, rPow.<pc>, cb0[rIdx.<ic> + crim_reg].x (exact 10-token indexed cb0 read)
+      size_t mul_idx = SIZE_MAX;
+      uint32_t dst_reg = 0, dst_mask = 0, dst_comp = 0;
+      for (size_t i = 0; i < code.size(); i++)
+      {
+         if (code[i].opcode != op_mul || code[i].length != 10) continue;
+         const uint32_t* t = tokens + code[i].start;
+         if (!IsTemp(t + 1) || !IsTemp(t + 3)) continue;
+         if (t[5] != 0x0620800Au || t[6] != 0u || t[7] != uint32_t(crim_reg)) continue;
+         const uint32_t dm = (t[1] >> 4) & 0xFu;
+         if (!Is1Mask(dm)) continue;
+         mul_idx = i;
+         dst_reg = t[2];
+         dst_mask = dm;
+         dst_comp = MaskToComp(dm);
+         break;
+      }
+      if (mul_idx == SIZE_MAX) return {};
+
+      std::vector<Edit> edits;
+      if (cb_slot != UINT32_MAX && cb_dcl_idx != SIZE_MAX)
+      {
+         const uint32_t cur_cb_elems = tokens[code[cb_dcl_idx].start + 3];
+         if (cur_cb_elems < enable_elem + 1u)
+            edits.push_back({ code[cb_dcl_idx].start + 3, 1, { enable_elem + 1u } });
+      }
+      uint32_t rS = 0;
+      if (!AddTemp(tokens, code, edits, rS)) return {};
+
+      Tokens tame;
+      // over = max(rDst - 0.18, 0); tamed = min(rDst, 0.18) + over / (1 + over * 3.5)
+      Add(tame, op_add, { Write(temp, rS, mask_x), ReadOne(temp, dst_reg, dst_comp), Number(-0.18f) });
+      Add(tame, op_max, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), Number(0.f) });
+      Add(tame, op_mad, { Write(temp, rS, mask_y), ReadOne(temp, rS, 0), Number(3.5f), Number(1.f) });
+      Add(tame, op_div, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), ReadOne(temp, rS, 1) });
+      Add(tame, op_min, { Write(temp, rS, mask_y), ReadOne(temp, dst_reg, dst_comp), Number(0.18f) });
+      Add(tame, op_add, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), ReadOne(temp, rS, 1) });
+      if (cb_slot != UINT32_MAX)
+      {
+         Add(tame, op_add, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), ReadOneNegate(temp, dst_reg, dst_comp) });
+         Add(tame, op_mad, { Write(temp, dst_reg, dst_mask), ReadOne(temp, rS, 0), BufferOne(cb_slot, enable_elem, enable_comp), ReadOne(temp, dst_reg, dst_comp) });
+      }
+      else
+      {
+         Add(tame, op_mov, { Write(temp, dst_reg, dst_mask), ReadOne(temp, rS, 0) });
+      }
+      edits.push_back({ code[mul_idx].start + code[mul_idx].length, 0, std::move(tame) });
+      std::stable_sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.start < b.start; });
+      return Apply(tokens, count, edits);
+   }
+
+   // Refines hair specular (all 24 "pbs-*hh2*_cll" shaders) to integrate into RTGI & balanced character rim lighting
+   // without altering Blue Reflection's iconic Kajiya-Kay hair sheen:
+   //  1. Attenuates ambient cubemap specular (sAmbSpc0) on the camera-facing hair body/bulk/core (0.40x) while smoothly
+   //     restoring it to 1.0x along the grazing rim (smoothstep(0.30, 0.82, 1 - NdotV)).
+   //  2. Applies a hue-preserving C1 soft-knee roll-off to combined specular + ambient rim (knee 0.38, rate 1.6 -> ~1.0 ceiling)
+   //     so low and medium specular remain 100% identical while extreme specular/rim peaks become milder.
+   // When cb_slot != UINT32_MAX, blends via cb[cb_slot][enable_elem][enable_comp] (0 = bit-exact vanilla, 1 = active).
+   inline Tokens RefineHairSpecular(const uint32_t* tokens, size_t count, int vamb_param_reg, int vamb_spc_wgt_reg, int vamb_spc_scl_reg, uint32_t cb_slot = UINT32_MAX, uint32_t enable_elem = 20u, uint32_t enable_comp = 3u, float core_amb_scale = 0.40f, float spec_knee = 0.38f, float spec_rate = 1.60f)
+   {
+      if (vamb_param_reg < 0 || vamb_spc_wgt_reg < 0 || vamb_spc_scl_reg < 0) return {};
+      std::vector<Instruction> code;
+      if (!Parse(tokens, count, code) || code.size() < 20) return {};
+
+      size_t cb_dcl_idx = SIZE_MAX;
+      if (cb_slot != UINT32_MAX)
+      {
+         for (size_t i = 0; i < code.size(); i++)
+         {
+            const uint32_t* t = tokens + code[i].start;
+            if (code[i].opcode == op_dcl_constant_buffer && code[i].length == 4 && t[2] == cb_slot)
+            {
+               cb_dcl_idx = i;
+               break;
+            }
+         }
+         if (cb_dcl_idx == SIZE_MAX) return {};
+      }
+
+      auto is_cb0_swiz = [](const uint32_t* op, uint32_t reg, uint32_t swiz) {
+         return op[0] == (0x00208006u | (swiz << 4)) && op[1] == 0u && op[2] == reg;
+      };
+
+      size_t cube_idx = SIZE_MAX;
+      uint32_t spec_reg = 0, fres_reg = 0, fres_comp = 0;
+      for (size_t i = 8; i + 10 < code.size(); i++)
+      {
+         if (code[i].opcode != op_sample_l) continue;
+         if (code[i + 1].opcode != op_mul || code[i + 1].length != 8) continue;
+         if (code[i + 2].opcode != op_mul || code[i + 2].length != 8) continue;
+         if (code[i + 3].opcode != op_mul || code[i + 3].length != 8) continue;
+         const uint32_t* tm1 = tokens + code[i + 1].start;
+         const uint32_t* tm2 = tokens + code[i + 2].start;
+         const uint32_t* tm3 = tokens + code[i + 3].start;
+         if (!IsWrite(tm1 + 1, temp, mask_xyz) || !IsTemp(tm1 + 3) || tm1[4] != tm1[2] || !is_cb0_swiz(tm1 + 5, uint32_t(vamb_spc_wgt_reg), xxxx)) continue;
+         const uint32_t rSpec = tm1[2];
+         if (!IsWrite(tm2 + 1, temp, mask_xyz) || tm2[2] != rSpec || !IsTemp(tm2 + 3) || tm2[4] != rSpec || !is_cb0_swiz(tm2 + 5, uint32_t(vamb_param_reg), yyyy)) continue;
+         if (!IsWrite(tm3 + 1, temp, mask_xyz) || tm3[2] != rSpec || !IsTemp(tm3 + 3) || tm3[4] != rSpec || !is_cb0_swiz(tm3 + 5, uint32_t(vamb_spc_scl_reg), xyzx)) continue;
+
+         // Verify Fresnel (1 - NdotV)^5 chain at [i - 8 .. i - 6] and recover (fres_reg, fres_comp) = (1 - NdotV)
+         if (code[i - 8].opcode != op_mul || code[i - 8].length != 7 || code[i - 6].opcode != op_mul || code[i - 6].length != 7) continue;
+         const uint32_t* tf1 = tokens + code[i - 8].start;
+         const uint32_t* tf3 = tokens + code[i - 6].start;
+         if (!IsTemp(tf1 + 1) || !IsTemp(tf1 + 3) || !IsTemp(tf1 + 5)) continue;
+         const uint32_t fm = (tf1[1] >> 4) & 0xFu;
+         if (!Is1Mask(fm) || tf1[3] != tf1[5] || tf1[4] != tf1[6]) continue;
+         const uint32_t ftmp_r = tf1[2], ftmp_c = MaskToComp(fm);
+         const uint32_t fr_r = tf1[4], fr_c = (tf1[3] >> 4) & 3u;
+         if (!IsTemp(tf3 + 1) || tf3[2] != ftmp_r || ((tf3[1] >> 4) & 0xFu) != fm) continue;
+         if (!IsTemp(tf3 + 3) || tf3[4] != ftmp_r || ((tf3[3] >> 4) & 3u) != ftmp_c) continue;
+         if (!IsTemp(tf3 + 5) || tf3[6] != fr_r || ((tf3[5] >> 4) & 3u) != fr_c) continue;
+
+         // Verify ambSpec combine [i + 8], totalSpec combine [i + 9], and final diffuse+spec combine [i + 10]
+         if (code[i + 8].opcode != op_mad || code[i + 8].length != 9) continue;
+         if (code[i + 9].opcode != op_mad || code[i + 9].length != 9) continue;
+         if (code[i + 10].opcode != op_mad || code[i + 10].length != 9) continue;
+         const uint32_t* ta8 = tokens + code[i + 8].start;
+         const uint32_t* ta9 = tokens + code[i + 9].start;
+         const uint32_t* ta10 = tokens + code[i + 10].start;
+         if (!IsWrite(ta8 + 1, temp, mask_xyz) || ta8[2] != rSpec) continue;
+         if (!IsWrite(ta9 + 1, temp, mask_xyz) || ta9[2] != rSpec || !IsTemp(ta9 + 3) || ta9[4] != rSpec) continue;
+         if (!IsWrite(ta10 + 1, temp, mask_xyz) || !IsTemp(ta10 + 7) || ta10[8] != rSpec) continue;
+
+         cube_idx = i;
+         spec_reg = rSpec;
+         fres_reg = fr_r;
+         fres_comp = fr_c;
+         break;
+      }
+      if (cube_idx == SIZE_MAX) return {};
+
+      std::vector<Edit> edits;
+      if (cb_slot != UINT32_MAX && cb_dcl_idx != SIZE_MAX)
+      {
+         const uint32_t cur_cb_elems = tokens[code[cb_dcl_idx].start + 3];
+         if (cur_cb_elems < enable_elem + 1u)
+            edits.push_back({ code[cb_dcl_idx].start + 3, 1, { enable_elem + 1u } });
+      }
+      uint32_t rS = 0;
+      if (!AddTemp(tokens, code, edits, rS)) return {};
+
+      // 1. After code[cube_idx + 8] (on ambSpec_pre, before occSpec * ambSpec + directSpec):
+      //    rimMask = smoothstep(0.30, 0.82, 1 - NdotV)
+      //    ambMul  = lerp(1.0, lerp(core_amb_scale, 1.0, rimMask), enable)
+      constexpr float rim_lo = 0.30f, rim_hi = 0.82f;
+      constexpr float rim_inv_span = 1.f / (rim_hi - rim_lo);
+      constexpr float rim_bias = -rim_lo * rim_inv_span;
+      Tokens amb_edit;
+      Add(amb_edit, op_mad | saturate_bit, { Write(temp, rS, mask_x), ReadOne(temp, fres_reg, fres_comp), Number(rim_inv_span), Number(rim_bias) });
+      Add(amb_edit, op_mad, { Write(temp, rS, mask_y), ReadOne(temp, rS, 0), Number(-2.f), Number(3.f) });
+      Add(amb_edit, op_mul, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), ReadOne(temp, rS, 0) });
+      Add(amb_edit, op_mul, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), ReadOne(temp, rS, 1) });
+      Add(amb_edit, op_mad, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), Number(1.f - core_amb_scale), Number(core_amb_scale - 1.f) });
+      if (cb_slot != UINT32_MAX)
+         Add(amb_edit, op_mad, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), BufferOne(cb_slot, enable_elem, enable_comp), Number(1.f) });
+      else
+         Add(amb_edit, op_add, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), Number(1.f) });
+      Add(amb_edit, op_mul, { Write(temp, spec_reg, mask_xyz), Read(temp, spec_reg, xyzx), Read(temp, rS, xxxx) });
+      edits.push_back({ code[cube_idx + 8].start + code[cube_idx + 8].length, 0, std::move(amb_edit) });
+
+      // 2. After code[cube_idx + 9] (on totalSpec = ambSpec + directSpec, before adding to diffuse * albedo):
+      //    Hue-preserving C1 soft-knee compression: exact 1.0 for peak <= spec_knee, smooth mild shoulder above.
+      Tokens spec_edit;
+      Add(spec_edit, op_max, { Write(temp, rS, mask_x), ReadOne(temp, spec_reg, 0), ReadOne(temp, spec_reg, 1) });
+      Add(spec_edit, op_max, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), ReadOne(temp, spec_reg, 2) });
+      Add(spec_edit, op_add, { Write(temp, rS, mask_y), ReadOne(temp, rS, 0), Number(-spec_knee) });
+      Add(spec_edit, op_max, { Write(temp, rS, mask_y), ReadOne(temp, rS, 1), Number(0.f) });
+      Add(spec_edit, op_mad, { Write(temp, rS, mask_z), ReadOne(temp, rS, 1), Number(spec_rate), Number(1.f) });
+      Add(spec_edit, op_div, { Write(temp, rS, mask_z), ReadOne(temp, rS, 1), ReadOne(temp, rS, 2) });
+      Add(spec_edit, op_add, { Write(temp, rS, mask_z), ReadOne(temp, rS, 2), Number(spec_knee) });
+      Add(spec_edit, op_add, { Write(temp, rS, mask_w), ReadOne(temp, rS, 1), Number(spec_knee) });
+      Add(spec_edit, op_div, { Write(temp, rS, mask_x), ReadOne(temp, rS, 2), ReadOne(temp, rS, 3) });
+      if (cb_slot != UINT32_MAX)
+      {
+         Add(spec_edit, op_add, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), Number(-1.f) });
+         Add(spec_edit, op_mad, { Write(temp, rS, mask_x), ReadOne(temp, rS, 0), BufferOne(cb_slot, enable_elem, enable_comp), Number(1.f) });
+      }
+      Add(spec_edit, op_mul, { Write(temp, spec_reg, mask_xyz), Read(temp, spec_reg, xyzx), Read(temp, rS, xxxx) });
+      edits.push_back({ code[cube_idx + 9].start + code[cube_idx + 9].length, 0, std::move(spec_edit) });
+
+      std::stable_sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.start < b.start; });
+      return Apply(tokens, count, edits);
+   }
+
    // Lightweight zero-dependency DXBC RDEF chunk reader (avoids importing d3dcompiler_47.dll for D3DReflect)
    struct RdefInfo
    {
-      int bspec_reg = -1, vhdif_reg = -1, v2nd_reg = -1;
       int vsmof_reg = -1, scsmd_reg = -1, scsm2d_reg = -1;
-      int vamb_param_reg = -1, vamb_spc_wgt_reg = -1, vamb_spc_scl_reg = -1, ramp_index_reg = -1;
-      int veye_reg = -1, atcolor_reg = -1;
+      int vamb_param_reg = -1, vamb_spc_wgt_reg = -1, vamb_spc_scl_reg = -1, ramp_index_reg = -1, rm_index_reg = -1;
+      int veye_reg = -1, atcolor_reg = -1, amb_lit_reg = -1;
+      int alr_reg = -1, ramp_rim_reg = -1, ramp_rim_thres_reg = -1, ramp_rim_thres_comp = -1, crim_reg = -1;
+      int amb_dif_slot = -1;
+      bool has_hair_highlight = false;
       int shadow_slots[4] = { -1, -1, -1, -1 };
    };
 
@@ -828,20 +1502,25 @@ namespace CharacterPatches
                const size_t name_off = body + read(v);
                const uint32_t start = read(v + 4);
                const uint32_t bytes = read(v + 8);
-               if ((start & 15u) != 0) continue;
                const int reg = int(start / 16u);
-               if (eq_name(name_off, "bSpec")) info.bspec_reg = reg;
-               else if (eq_name(name_off, "vHDifCtl")) info.vhdif_reg = reg;
-               else if (eq_name(name_off, "v2ndRefColor")) info.v2nd_reg = reg;
-               else if (eq_name(name_off, "vAmbParam")) info.vamb_param_reg = reg;
+               const int comp = int((start & 15u) / 4u);
+               // Scalar / sub-vector fields may sit at any 4-byte lane inside a cb0 float4
+               if (eq_name(name_off, "rampIndex")) { info.ramp_index_reg = reg; continue; }
+               if (eq_name(name_off, "rmIndex")) { info.rm_index_reg = reg; continue; }
+               if (eq_name(name_off, "rampRimThres")) { info.ramp_rim_thres_reg = reg; info.ramp_rim_thres_comp = comp; continue; }
+               if ((start & 15u) != 0) continue;
+               if (eq_name(name_off, "vAmbParam")) info.vamb_param_reg = reg;
                else if (eq_name(name_off, "vAmbSpcWgt")) info.vamb_spc_wgt_reg = reg;
                else if (eq_name(name_off, "vAmbSpcScl")) info.vamb_spc_scl_reg = reg;
-               else if (eq_name(name_off, "rampIndex")) info.ramp_index_reg = reg;
                else if (eq_name(name_off, "vEye")) info.veye_reg = reg;
                else if (eq_name(name_off, "atColor")) info.atcolor_reg = reg;
+               else if (eq_name(name_off, "ambLit")) info.amb_lit_reg = reg;
                else if (bytes >= 64u && eq_name(name_off, "vSMOf")) info.vsmof_reg = reg;
                else if (bytes >= 64u && eq_name(name_off, "scSMD")) info.scsmd_reg = reg;
                else if (bytes >= 64u && eq_name(name_off, "scSM2D")) info.scsm2d_reg = reg;
+               else if (bytes >= 64u && eq_name(name_off, "alrPrms")) info.alr_reg = reg;
+               else if (bytes >= 32u && eq_name(name_off, "rampRimPackedParams")) info.ramp_rim_reg = reg;
+               else if (bytes >= 256u && eq_name(name_off, "cRimTbl")) info.crim_reg = reg;
             }
          }
          static constexpr const char* s_names[4] = { "sShadow", "sShadow2", "sShadow3", "sShadow4" };
@@ -851,9 +1530,12 @@ namespace CharacterPatches
             if (r + 32 > size) break;
             const uint32_t type = read(r + 4);
             const uint32_t dim = read(r + 12);
-            if (type != 2u || dim != 4u) continue; // D3D_SIT_TEXTURE && D3D_SRV_DIMENSION_TEXTURE2D
+            if (type != 2u) continue; // D3D_SIT_TEXTURE
             const size_t name_off = body + read(r);
             const int slot = int(read(r + 20));
+            if (dim == 9u && eq_name(name_off, "sAmbDif")) { info.amb_dif_slot = slot; continue; } // D3D_SRV_DIMENSION_TEXTURECUBE
+            if (dim != 4u) continue; // D3D_SRV_DIMENSION_TEXTURE2D
+            if (eq_name(name_off, "sHairHighlight")) info.has_hair_highlight = true;
             for (int m = 0; m < 4; m++)
                if (eq_name(name_off, s_names[m])) info.shadow_slots[m] = slot;
          }

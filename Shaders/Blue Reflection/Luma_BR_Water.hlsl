@@ -377,6 +377,14 @@ float4 main(
 		waterBody = lerp(waterBody, shallowTint, trans);
 	}
 
+	// Energy-conserving Fresnel transmission: grazing water reflects the world (added in mrlr) rather than staying
+	// 100% opaque bright blue, allowing distant buildings, arches, and sky reflections to read cleanly across the lake.
+	const float wOm = 1.0 - ndotv;
+	const float wOm2 = wOm * wOm;
+	const float3 wFMax = max(gloss.xxx, f0);
+	const float3 waterF = saturate(lerp(max(f0, float3(0.055, 0.06, 0.065)), wFMax, wOm2 * wOm));
+	waterBody *= (1.0 - waterF * (0.95 * shoreEdgeBlend));
+
 	// Feather water specular & body seamlessly into the wet bank at the exact waterline (0..4 world units)
 	float3 outRgb = waterBody + specAccum * (0.25 + 0.75 * shoreEdgeBlend);
 	if (gb3.x > 0.0 && gb3.y > 0.0)

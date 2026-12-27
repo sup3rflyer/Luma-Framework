@@ -41,7 +41,9 @@ float4 main(float4 input : TEXCOORD0, float4 pos : SV_Position0, float2 uv : TEX
 	const float spark = saturate(VideoHighlight(smooth_video, 0.05) * 1.5); // Solid in the middle
 	const float highlight = lerp(smooth_highlight, max(smooth_highlight, spark), map.z) * smoothstep(FirstLevel, FirstLevel + 0.1, level);
 	const float gain = 1.0 + (VideoGain(State.Load(int3(0, 0, 0)).x) - 1.0) * highlight;
-	float3 light = lerp(video, smooth_video, saturate(highlight * 8.0)) * pow(max(gain, 1.0), 1.0 / 2.2) - video; // The same as a multiplication of the linear color
+	const float sceneScale = SceneToUIScale > 0.0 ? SceneToUIScale : 1.0;
+	const float totalGain = PeakScale > 0.0 ? min(gain * sceneScale, PeakScale) : (gain * sceneScale);
+	float3 light = lerp(video, smooth_video, saturate(highlight * 8.0)) * pow(max(totalGain, 0.0), 1.0 / 2.2) - video; // The same as a multiplication of the linear color
 	// Half a step of a 10 bit display, so that the smooth gain stays smooth
 	light += (frac(52.9829189 * frac(dot(pos.xy, float2(0.06711056, 0.00583715)))) - 0.5) / 1023.0 * saturate(highlight * 8.0);
 	return float4(light * color.rgb * lerp(saturate(alpha), 1.0, IgnoreAlpha), 0.0);

@@ -75,6 +75,13 @@ namespace UIPolish
    inline std::atomic<uint32_t> tilted_aa_draws = 0;
    inline std::atomic<uint32_t> window_pane_tagged = 0;
    inline std::atomic<uint32_t> window_pane_aa_skips = 0;
+   inline std::atomic<uint32_t> crt_spec_upgrades = 0;
+   inline std::atomic<uint32_t> wp_cache_gen = 1;
+
+   inline void ResetFrame() noexcept
+   {
+      wp_cache_gen.fetch_add(1u, std::memory_order_relaxed);
+   }
 
    // {B14E8C2A-61D3-4B0F-9D72-3A5F91C8E401}: cached full-mip ID3D11ShaderResourceView on original ID3D11Resource
    inline constexpr GUID mip_srv_guid = { 0xb14e8c2a, 0x61d3, 0x4b0f, { 0x9d, 0x72, 0x3a, 0x5f, 0x91, 0xc8, 0xe4, 0x01 } };
@@ -143,25 +150,93 @@ namespace UIPolish
       safetyhook::MidHook hook_win_9slice;
    };
 
+   __declspec(noinline) inline bool TryReadWindowPaneTexInfo(uintptr_t renderer, uintptr_t& out_tex_info) noexcept
+   {
+      out_tex_info = 0;
+      if (renderer < 0x10000u) return false;
+      __try
+      {
+         const uintptr_t shader = *reinterpret_cast<const uintptr_t*>(renderer + 0x20u);
+         if (shader < 0x10000u) return false;
+         const uintptr_t tex_info = *reinterpret_cast<const uintptr_t*>(shader + 0x88u);
+         if (tex_info < 0x10000u) return false;
+         out_tex_info = tex_info;
+         return true;
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+   }
+
+   __declspec(noinline) inline bool TryReadTexInfoSrv(uintptr_t tex_info, uintptr_t& out_srv) noexcept
+   {
+      out_srv = 0;
+      if (tex_info < 0x10000u) return false;
+      __try
+      {
+         // Mirrors 0x006F3650: bit 15 of [tex_info + 0x36] selects sRGB SRV (+0x10) vs linear SRV (+0x08)
+         const uint16_t flags = *reinterpret_cast<const uint16_t*>(tex_info + 0x36u);
+         uintptr_t srv_addr = *reinterpret_cast<const uintptr_t*>(tex_info + ((flags & 0x8000u) ? 0x10u : 0x08u));
+         if (srv_addr < 0x10000u)
+            srv_addr = *reinterpret_cast<const uintptr_t*>(tex_info + ((flags & 0x8000u) ? 0x08u : 0x10u));
+         if (srv_addr < 0x10000u) return false;
+         if (*reinterpret_cast<const uintptr_t*>(srv_addr) < 0x10000u) return false;
+         out_srv = srv_addr;
+         return true;
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+   }
+
+   __declspec(noinline) inline bool TryIsMultiTileNineSlice(uintptr_t proxy, uintptr_t expected_vt) noexcept
+   {
+      if (proxy < 0x10000u || !expected_vt) return false;
+      __try
+      {
+         if (*reinterpret_cast<const uintptr_t*>(proxy) != expected_vt) return false;
+         const uintptr_t tile = *reinterpret_cast<const uintptr_t*>(proxy + 0x08u);
+         if (tile < 0x10000u) return false;
+         const uintptr_t parent = *reinterpret_cast<const uintptr_t*>(tile + 0x50u);
+         if (parent >= 0x10000u)
+         {
+            uint32_t populated = 0;
+            for (uint32_t k = 0; k < 9u; k++)
+            {
+               const uintptr_t peer = *reinterpret_cast<const uintptr_t*>(parent + 0x120u + k * sizeof(uintptr_t));
+               if (peer >= 0x10000u && *reinterpret_cast<const uint8_t*>(peer + 0x78u) != 0u)
+               {
+                  if (++populated >= 2u) return true;
+               }
+            }
+            return false;
+         }
+         const uint32_t tile_idx = *reinterpret_cast<const uint32_t*>(tile + 0x74u);
+         return tile_idx < 9u && tile_idx != 4u;
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+   }
+
    inline void TagTexInfoAsWindowPane(uintptr_t tex_info) noexcept
    {
-      if (tex_info < 0x10000u || !IsReadableRange(tex_info, 0x38u)) return;
-      // Mirrors 0x006F3650: bit 15 of [tex_info + 0x36] selects sRGB SRV (+0x10) vs linear SRV (+0x08)
-      const uint16_t flags = *reinterpret_cast<const uint16_t*>(tex_info + 0x36u);
-      uintptr_t srv_addr = *reinterpret_cast<const uintptr_t*>(tex_info + ((flags & 0x8000u) ? 0x10u : 0x08u));
-      if (srv_addr < 0x10000u)
-         srv_addr = *reinterpret_cast<const uintptr_t*>(tex_info + ((flags & 0x8000u) ? 0x08u : 0x10u));
-      if (!IsReadableRange(srv_addr, 8u)) return;
+      uintptr_t srv_addr = 0;
+      if (!TryReadTexInfoSrv(tex_info, srv_addr)) return;
+      // Per-frame direct-mapped cache eliminates repeated COM GetResource + GetPrivateData calls on battle HUD bursts
+      struct SrvTagSlot { uintptr_t srv = 0; uint32_t gen = 0; };
+      thread_local SrvTagSlot tls_cache[64] = {};
+      const uint32_t cur_gen = wp_cache_gen.load(std::memory_order_relaxed);
+      const size_t idx = ((srv_addr >> 4) ^ (srv_addr >> 13)) & 63u;
+      if (tls_cache[idx].srv == srv_addr && tls_cache[idx].gen == cur_gen) return;
+
       auto* const srv = reinterpret_cast<ID3D11ShaderResourceView*>(srv_addr);
       com_ptr<ID3D11Resource> res;
       srv->GetResource(&res);
       if (!res) return;
       uint8_t marker = 0;
       UINT sz = sizeof(marker);
-      if (SUCCEEDED(res->GetPrivateData(window_pane_guid, &sz, &marker)) && sz >= 1u && marker != 0u) return;
-      marker = 1u;
-      if (SUCCEEDED(res->SetPrivateData(window_pane_guid, 1u, &marker)))
-         window_pane_tagged.fetch_add(1u, std::memory_order_relaxed);
+      if (FAILED(res->GetPrivateData(window_pane_guid, &sz, &marker)) || sz < 1u || marker == 0u)
+      {
+         marker = 1u;
+         if (SUCCEEDED(res->SetPrivateData(window_pane_guid, 1u, &marker)))
+            window_pane_tagged.fetch_add(1u, std::memory_order_relaxed);
+      }
+      tls_cache[idx] = { srv_addr, cur_gen };
    }
 
    // MidHook right after CLayoutShader::Apply (+0xB8) inside CLayoutRenderer::DrawWindowPane (0x00D8A780):
@@ -169,12 +244,10 @@ namespace UIPolish
    // Tags the underlying ID3D11Resource* once with window_pane_guid so DrawScope skips tilted-edge-AA on legacy CWindowPane tiles.
    inline void OnWindowPaneApplyHook(safetyhook::Context& ctx)
    {
+      if (!enabled || !tilted_edge_aa_enabled) return;
       const HookCallGuard guard;
-      const uintptr_t renderer = ctx.rbx;
-      if (!IsReadableRange(renderer + 0x20u, 8u)) return;
-      const uintptr_t shader = *reinterpret_cast<const uintptr_t*>(renderer + 0x20u);
-      if (!IsReadableRange(shader + 0x88u, 8u)) return;
-      const uintptr_t tex_info = *reinterpret_cast<const uintptr_t*>(shader + 0x88u);
+      uintptr_t tex_info = 0;
+      if (!TryReadWindowPaneTexInfo(ctx.rbx, tex_info)) return;
       TagTexInfoAsWindowPane(tex_info);
    }
 
@@ -186,38 +259,11 @@ namespace UIPolish
    // feathering, while single-tile CWindowPanes (e.g. tilted TABLE CHAT cap_bg ribbon) keep smooth silhouette edge AA.
    inline void OnNineSliceTileHook(safetyhook::Context& ctx)
    {
+      if (!enabled || !tilted_edge_aa_enabled) return;
       const HookCallGuard guard;
       constexpr uintptr_t kVtNineSliceTileProxy = 0x01437C08u;
       const uintptr_t base = g_exe_base.load(std::memory_order_relaxed);
-      const uintptr_t proxy = ctx.rbx;
-      if (!base || proxy < 0x10000u || !IsReadableRange(proxy, 0x10u)) return;
-      if (*reinterpret_cast<const uintptr_t*>(proxy) != base + kVtNineSliceTileProxy) return;
-      const uintptr_t tile = *reinterpret_cast<const uintptr_t*>(proxy + 0x08u);
-      if (tile < 0x10000u || !IsReadableRange(tile, 0x80u)) return;
-      const uintptr_t parent = *reinterpret_cast<const uintptr_t*>(tile + 0x50u);
-      bool is_multi_tile = false;
-      if (parent >= 0x10000u && IsReadableRange(parent + 0x120u, 9u * sizeof(uintptr_t)))
-      {
-         uint32_t populated = 0;
-         for (uint32_t k = 0; k < 9u; k++)
-         {
-            const uintptr_t peer = *reinterpret_cast<const uintptr_t*>(parent + 0x120u + k * sizeof(uintptr_t));
-            if (peer >= 0x10000u && IsReadableRange(peer + 0x78u, 1u) && *reinterpret_cast<const uint8_t*>(peer + 0x78u) != 0u)
-            {
-               if (++populated >= 2u)
-               {
-                  is_multi_tile = true;
-                  break;
-               }
-            }
-         }
-      }
-      else
-      {
-         const uint32_t tile_idx = *reinterpret_cast<const uint32_t*>(tile + 0x74u);
-         is_multi_tile = (tile_idx < 9u && tile_idx != 4u);
-      }
-      if (!is_multi_tile) return;
+      if (!base || !TryIsMultiTileNineSlice(ctx.rbx, base + kVtNineSliceTileProxy)) return;
       TagTexInfoAsWindowPane(ctx.rax);
    }
 
@@ -354,6 +400,7 @@ namespace UIPolish
       hs.attempted = false;
       hooks_installed.store(0u, std::memory_order_release);
       window_pane_hooks.store(0u, std::memory_order_release);
+      wp_cache_gen.fetch_add(1u, std::memory_order_relaxed);
    }
 
    // =========================================================================
@@ -366,11 +413,42 @@ namespace UIPolish
       bool is_clamped = false;
    };
 
+   struct CachedUIBlend
+   {
+      com_ptr<ID3D11BlendState> original; // Keeps key pointer alive against reuse
+      bool alpha_blended = false;
+   };
+
    struct DeviceState
    {
       std::mutex mutex;
       std::unordered_map<ID3D11SamplerState*, CachedUISampler> samplers;
+      std::unordered_map<ID3D11BlendState*, CachedUIBlend> blends;
    };
+
+   inline bool QueryBlendAlphaBlended(DeviceState& state, ID3D11BlendState* blend)
+   {
+      if (!blend) return false;
+      {
+         const std::lock_guard lock(state.mutex);
+         if (const auto it = state.blends.find(blend); it != state.blends.end())
+            return it->second.alpha_blended;
+      }
+      D3D11_BLEND_DESC bdesc = {};
+      blend->GetDesc(&bdesc);
+      const auto& rt0 = bdesc.RenderTarget[0];
+      const bool alpha_blended = rt0.BlendEnable && rt0.BlendOp == D3D11_BLEND_OP_ADD &&
+         rt0.SrcBlend == D3D11_BLEND_SRC_ALPHA &&
+         (rt0.DestBlend == D3D11_BLEND_INV_SRC_ALPHA || rt0.DestBlend == D3D11_BLEND_ONE);
+      const std::lock_guard lock(state.mutex);
+      auto [it, inserted] = state.blends.try_emplace(blend);
+      if (inserted)
+      {
+         it->second.original = blend;
+         it->second.alpha_blended = alpha_blended;
+      }
+      return it->second.alpha_blended;
+   }
 
    inline void RegisterShaders()
    {
@@ -431,8 +509,138 @@ namespace UIPolish
       return false;
    }
 
+   // Replaces Student Council Room CRT TV specular/F0 map (S67_CLUBROOM_01.g1t #96, unique 8x8 BC3_UNORM texture
+   // whose coarse 8x8 grid produces a jagged M-shaped reflection blob across the CRT glass) with a crisp 256x256
+   // BC3_UNORM specular map matching its companion 1024x1024 gloss rectangle (#94: x=[114..716], y=[29..469]).
+   struct CrtSpecReplacement
+   {
+      static constexpr uint32_t kBaseSize = 256u;
+      static constexpr uint32_t kMaxMips = 4u; // 256, 128, 64, 32 (original 8x8 has 2 mips)
+      std::vector<uint8_t> mips[kMaxMips];
+      uint32_t row_pitch[kMaxMips] = {};
+      uint32_t slice_pitch[kMaxMips] = {};
+
+      static void EncodeBc3AlphaBlock(uint8_t* dst, const uint8_t alpha[16])
+      {
+         uint8_t a_min = 255u, a_max = 0u;
+         for (int i = 0; i < 16; i++)
+         {
+            if (alpha[i] < a_min) a_min = alpha[i];
+            if (alpha[i] > a_max) a_max = alpha[i];
+         }
+         std::memset(dst, 0, 16);
+         dst[0] = a_max;
+         dst[1] = a_min;
+         if (a_max == a_min) return; // All 16 texels decode to exact a_max with 0 indices
+
+         int lut[8] = {
+            int(a_max), int(a_min),
+            (6 * int(a_max) + 1 * int(a_min) + 3) / 7,
+            (5 * int(a_max) + 2 * int(a_min) + 3) / 7,
+            (4 * int(a_max) + 3 * int(a_min) + 3) / 7,
+            (3 * int(a_max) + 4 * int(a_min) + 3) / 7,
+            (2 * int(a_max) + 5 * int(a_min) + 3) / 7,
+            (1 * int(a_max) + 6 * int(a_min) + 3) / 7
+         };
+         uint64_t bits = 0;
+         for (int i = 0; i < 16; i++)
+         {
+            int best_idx = 0, best_err = 999;
+            for (int k = 0; k < 8; k++)
+            {
+               const int err = std::abs(int(alpha[i]) - lut[k]);
+               if (err < best_err) { best_err = err; best_idx = k; }
+            }
+            bits |= uint64_t(best_idx) << (3 * i);
+         }
+         for (int b = 0; b < 6; b++)
+            dst[2 + b] = uint8_t((bits >> (8 * b)) & 0xFFu);
+      }
+
+      CrtSpecReplacement()
+      {
+         // Exact CRT glass rectangle from S67_CLUBROOM_01.g1t #94 (1024x1024 gloss map: x=114..716, y=29..469)
+         constexpr float u0 = 114.0f / 1024.0f;
+         constexpr float u1 = 717.0f / 1024.0f;
+         constexpr float v0 = 29.0f / 1024.0f;
+         constexpr float v1 = 470.0f / 1024.0f;
+         constexpr float a_out = 12.0f;  // ~0.047 plastic housing
+         constexpr float a_in = 140.0f;  // ~0.549 CRT glass F0 (matches center of original 8x8)
+
+         for (uint32_t m = 0; m < kMaxMips; m++)
+         {
+            const uint32_t dim = kBaseSize >> m;
+            const uint32_t blocks = dim / 4u;
+            row_pitch[m] = blocks * 16u;
+            slice_pitch[m] = row_pitch[m] * blocks;
+            mips[m].resize(slice_pitch[m], 0u);
+
+            const float fdim = float(dim);
+            const float x0 = u0 * fdim, x1 = u1 * fdim;
+            const float y0 = v0 * fdim, y1 = v1 * fdim;
+            for (uint32_t by = 0; by < blocks; by++)
+            {
+               for (uint32_t bx = 0; bx < blocks; bx++)
+               {
+                  uint8_t a[16];
+                  for (uint32_t py = 0; py < 4u; py++)
+                  {
+                     const float ty = float(by * 4u + py);
+                     const float cy = (std::max)(0.0f, (std::min)(ty + 1.0f, y1) - (std::max)(ty, y0));
+                     for (uint32_t px = 0; px < 4u; px++)
+                     {
+                        const float tx = float(bx * 4u + px);
+                        const float cx = (std::max)(0.0f, (std::min)(tx + 1.0f, x1) - (std::max)(tx, x0));
+                        a[py * 4u + px] = uint8_t(std::clamp(int(std::lround(a_out + (a_in - a_out) * (cx * cy))), 0, 255));
+                     }
+                  }
+                  EncodeBc3AlphaBlock(&mips[m][(by * blocks + bx) * 16u], a);
+               }
+            }
+         }
+      }
+   };
+
+   inline const CrtSpecReplacement& GetCrtSpecReplacement()
+   {
+      static const CrtSpecReplacement instance;
+      return instance;
+   }
+
+   inline bool OnCreateResource(reshade::api::device* device, reshade::api::resource_desc& desc, reshade::api::subresource_data* initial_data, reshade::api::resource_usage)
+   {
+      if (!device || device->get_api() != reshade::api::device_api::d3d11) return false;
+      if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.width != 8u || desc.texture.height != 8u || desc.texture.depth_or_layers != 1u) return false;
+      if (desc.texture.format != reshade::api::format::bc3_unorm && desc.texture.format != reshade::api::format::bc3_unorm_srgb && desc.texture.format != reshade::api::format::bc3_typeless) return false;
+      if (desc.texture.levels < 1u || desc.texture.levels > CrtSpecReplacement::kMaxMips || !initial_data || !initial_data[0].data || initial_data[0].row_pitch < 32u) return false;
+
+      // Exact 64-byte mip 0 of S67_CLUBROOM_01.g1t #96 (verified unique across all 4,976 textures in the game)
+      static constexpr uint8_t kS67CrtSpecMip0[64] = {
+         0x9a, 0x11, 0xe1, 0x18, 0x41, 0x11, 0x94, 0xb6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+         0x96, 0x00, 0x73, 0x82, 0x26, 0x68, 0x42, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+         0x07, 0x0d, 0xb2, 0xcd, 0x61, 0x2c, 0x43, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+         0x02, 0x10, 0x06, 0xd7, 0xb6, 0x49, 0x93, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      };
+      const auto* const src = static_cast<const uint8_t*>(initial_data[0].data);
+      if (std::memcmp(src, kS67CrtSpecMip0, 32u) != 0 || std::memcmp(src + initial_data[0].row_pitch, kS67CrtSpecMip0 + 32u, 32u) != 0)
+         return false;
+
+      const auto& rep = GetCrtSpecReplacement();
+      desc.texture.width = CrtSpecReplacement::kBaseSize;
+      desc.texture.height = CrtSpecReplacement::kBaseSize;
+      for (uint16_t m = 0; m < desc.texture.levels; m++)
+      {
+         initial_data[m].data = const_cast<uint8_t*>(rep.mips[m].data());
+         initial_data[m].row_pitch = rep.row_pitch[m];
+         initial_data[m].slice_pitch = rep.slice_pitch[m];
+      }
+      crt_spec_upgrades.fetch_add(1u, std::memory_order_relaxed);
+      return true;
+   }
+
    inline void RegisterEvents()
    {
+      reshade::register_event<reshade::addon_event::create_resource>(OnCreateResource);
       reshade::register_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
       reshade::register_event<reshade::addon_event::copy_resource>(OnCopyResource);
       reshade::register_event<reshade::addon_event::update_texture_region>(OnUpdateTextureRegion);
@@ -441,6 +649,7 @@ namespace UIPolish
 
    inline void UnregisterEvents()
    {
+      reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateResource);
       reshade::unregister_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
       reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResource);
       reshade::unregister_event<reshade::addon_event::update_texture_region>(OnUpdateTextureRegion);
@@ -677,8 +886,10 @@ namespace UIPolish
       case ps37_hash: id = CompileTimeStringHash("BR Layout PS37 AA"); id_sat = CompileTimeStringHash("BR Layout PS37 AA Sat"); break;
       default: return false;
       }
-      out_ps = FindPixelShader(device_data, id);
-      out_ps_sat = FindPixelShader(device_data, id_sat);
+      const std::shared_lock lock(s_mutex_shader_objects);
+      const auto& ps = device_data.native_pixel_shaders;
+      if (const auto it = ps.find(id); it != ps.end()) out_ps = it->second;
+      if (const auto it = ps.find(id_sat); it != ps.end()) out_ps_sat = it->second;
       return out_ps != nullptr;
    }
 
@@ -741,25 +952,16 @@ namespace UIPolish
                FLOAT factor[4];
                UINT sample_mask = 0;
                ctx->OMGetBlendState(&blend, factor, &sample_mask);
-               if (blend)
+               if (blend && QueryBlendAlphaBlended(state, blend.get()))
                {
-                  D3D11_BLEND_DESC bdesc = {};
-                  blend->GetDesc(&bdesc);
-                  const auto& rt0 = bdesc.RenderTarget[0];
-                  const bool alpha_blended = rt0.BlendEnable && rt0.BlendOp == D3D11_BLEND_OP_ADD &&
-                     rt0.SrcBlend == D3D11_BLEND_SRC_ALPHA &&
-                     (rt0.DestBlend == D3D11_BLEND_INV_SRC_ALPHA || rt0.DestBlend == D3D11_BLEND_ONE);
-                  if (alpha_blended)
+                  com_ptr<ID3D11PixelShader> aa_ps, aa_ps_sat;
+                  if (FindLayoutAAPixelShaders(device_data, ps_hash, aa_ps, aa_ps_sat))
                   {
-                     com_ptr<ID3D11PixelShader> aa_ps, aa_ps_sat;
-                     if (FindLayoutAAPixelShaders(device_data, ps_hash, aa_ps, aa_ps_sat))
-                     {
-                        ctx->PSGetShader(&orig_ps, nullptr, nullptr);
-                        ctx->PSSetShader(aa_ps.get(), nullptr, 0);
-                        limited_ps = aa_ps_sat ? aa_ps_sat : aa_ps;
-                        swapped_ps = true;
-                        tilted_aa_draws.fetch_add(1u, std::memory_order_relaxed);
-                     }
+                     ctx->PSGetShader(&orig_ps, nullptr, nullptr);
+                     ctx->PSSetShader(aa_ps.get(), nullptr, 0);
+                     limited_ps = aa_ps_sat ? aa_ps_sat : aa_ps;
+                     swapped_ps = true;
+                     tilted_aa_draws.fetch_add(1u, std::memory_order_relaxed);
                   }
                }
             }

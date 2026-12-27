@@ -14,6 +14,7 @@ namespace CB
 	{
 		float HDRHighlights; // Strength of the light above SDR white, 0 turns HDR off
 		float HDREffects; // Extra light of effects and glowing surfaces, 0 for none
+		float HDRHighlightDechroma; // MacLeod-Boynton cone-space highlight desaturation (0 = pure chroma, 1 = filmic dechroma)
 	};
 	
 	// Define the game specific cbuffer (instance/pass) data here

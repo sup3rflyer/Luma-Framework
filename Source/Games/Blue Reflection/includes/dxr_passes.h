@@ -23,6 +23,7 @@ namespace DXRPasses
    inline bool rt_reflections = true;
    inline bool rt_shadows = false;
    inline bool rt_gi = true;
+   inline bool chara_env_blend = true; // Character-environment RTGI blending (skin/cloth split, bounce-rim, forward blouse/hair GI)
    inline bool split_screen_ab = false; // Left half = vanilla raster, Right half = DXR (toggle with F8 in development builds)
    inline float sun_softness = 1.f;
    inline float gi_strength = 1.f;
@@ -64,6 +65,9 @@ namespace DXRPasses
       native_shaders_definitions.emplace(CompileTimeStringHash("BR DXR Room Key"), ShaderDefinition{ "Luma_BR_DXR_PackInputs", cs, nullptr, "main", { { "PACK_SKIN", "3" } } });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR DXR Apply PreLight"), ShaderDefinition{ "Luma_BR_DXR_Apply", ps, nullptr, "main", { { "APPLY_REFL", "0" } } });
       native_shaders_definitions.emplace(CompileTimeStringHash("BR DXR Apply Refl"), ShaderDefinition{ "Luma_BR_DXR_Apply", ps, nullptr, "main", { { "APPLY_REFL", "1" } } });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR CharaGI Seed"), ShaderDefinition{ "Luma_BR_CharaGI", ps, nullptr, "main", { { "CHARA_GI_PASS", "0" } } });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR CharaGI Dilate"), ShaderDefinition{ "Luma_BR_CharaGI", ps, nullptr, "main", { { "CHARA_GI_PASS", "1" } } });
+      native_shaders_definitions.emplace(CompileTimeStringHash("BR CharaGI Smooth"), ShaderDefinition{ "Luma_BR_CharaGI", ps, nullptr, "main", { { "CHARA_GI_PASS", "2" } } });
    }
 
    // ReShade resource/pipeline capture hooks (early-out when DXR is off so 512 MB RAM & destroyed queues stay zero-cost!)
@@ -267,6 +271,7 @@ namespace DXRPasses
       bool do_shadows = false;
       bool do_gi = false;
       bool wait_immediately = false;
+      bool scene_changed = false;
    };
 
    struct ReflJob
@@ -430,6 +435,10 @@ namespace DXRPasses
       float exec_prev_eye[3] = {};
       float exec_prev_fwd[3] = {};
       bool has_exec_prev_cam = false;
+      bool exec_was_tlas_streaming = false;
+      uint32_t exec_frames_since_gi_reset = 0;
+      uint32_t prelight_miss_streak = 0;
+      uint32_t refl_miss_streak = 0;
 
       // D3D12 constant upload ring (14 CB slots per batch: 0=unpack, 1=shadows, 2=gi, 3..5=shadow denoise, 6..9=gi denoise 4-pass, 10..12=gi_dir fallback, 13=cam_collide)
       DXR::Buffer12 cb_ring[DXR::kFramesInFlight][14];
@@ -442,11 +451,21 @@ namespace DXRPasses
       uint64_t cam_collide_last_read = 0;
 
       // D3D11 helper buffers & states
-      com_ptr<ID3D11Buffer> skin_so_buf, hair_so_buf, pack_cb, apply_cb;
+      com_ptr<ID3D11Buffer> skin_so_buf, hair_so_buf, pack_cb, apply_cb, chara_gi_cb;
       com_ptr<ID3D11ShaderResourceView> skin_so_srv, hair_so_srv;
       com_ptr<ID3D11Texture2D> room_key_tex;
       com_ptr<ID3D11ShaderResourceView> room_key_srv;
       com_ptr<ID3D11UnorderedAccessView> room_key_uav;
+      struct CharaGITarget
+      {
+         com_ptr<ID3D11Texture2D> tex;
+         com_ptr<ID3D11RenderTargetView> rtv;
+         com_ptr<ID3D11ShaderResourceView> srv;
+      };
+      static constexpr UINT kCharaGIW = 480u, kCharaGIH = 270u;
+      CharaGITarget chara_gi[2], chara_dir[2];
+      bool chara_gi_valid = false;
+      int chara_gi_slot = 0;
       com_ptr<ID3D11ShaderResourceView> last_gi_dyn_srv; // Record-thread handle to current frame's accumulated sh_gi_dyn_raw
       bool room_key_reset = true;
       com_ptr<ID3D11ComputeShader> cs_downsample_scene, cs_room_key;
@@ -464,6 +483,10 @@ namespace DXRPasses
       std::vector<SharedSOCopySlice> shared_so_slices;      // DLAA -> skin_so_buf, copied right before the skin pack
       std::vector<SharedSOCopySlice> shared_hair_so_slices; // DLAA -> hair_so_buf, copied right before the hair pack
       std::unordered_set<uint64_t> oversized_so_logged;     // Vertex shader hash, bit 32: hair
+      std::unordered_set<uint64_t> prev_scene_keys;         // Previous frame's static room instance keys (detects floor/map switches even <2.5m apart!)
+      bool has_rec_prev_cam = false;
+      float rec_prev_eye[3] = {};
+      float rec_prev_fwd[3] = {};
       DXR::CrowdBudget crowd;
       uint32_t skin_so_verts = 0;
       uint32_t hair_so_verts = 0;
@@ -637,6 +660,38 @@ namespace DXRPasses
    inline bool IsGIActive(const DeviceState& s) { return rt_gi && IsReady(s) && s.valid_gi.load(std::memory_order_acquire); }
    inline ID3D11ShaderResourceView* GetRoomKeySRV(const DeviceState& s) { return IsGIActive(s) ? s.room_key_srv.get() : nullptr; }
    inline ID3D11ShaderResourceView* GetGIDynSRV(const DeviceState& s) { return IsGIActive(s) ? s.last_gi_dyn_srv.get() : nullptr; }
+   inline bool GetCharaGISRVs(const DeviceState& s, ID3D11ShaderResourceView*& gi_srv, ID3D11ShaderResourceView*& dir_srv)
+   {
+      const int slot = s.chara_gi_slot & 1;
+      if (!chara_env_blend || !IsGIActive(s) || !s.chara_gi_valid || !s.chara_gi[slot].srv || !s.chara_dir[slot].srv)
+      {
+         gi_srv = nullptr;
+         dir_srv = nullptr;
+         return false;
+      }
+      gi_srv = s.chara_gi[slot].srv.get();
+      dir_srv = s.chara_dir[slot].srv.get();
+      return true;
+   }
+
+   inline bool EnsureCharaGITargets(ID3D11Device* dev11, DeviceState& state)
+   {
+      if (!state.chara_gi_cb)
+      {
+         const CD3D11_BUFFER_DESC desc(16u, D3D11_BIND_CONSTANT_BUFFER);
+         if (FAILED(dev11->CreateBuffer(&desc, nullptr, &state.chara_gi_cb))) return false;
+      }
+      auto ensure_pair = [&](DeviceState::CharaGITarget& t) -> bool {
+         if (t.srv && t.rtv) return true;
+         t = {};
+         const CD3D11_TEXTURE2D_DESC td(DXGI_FORMAT_R16G16B16A16_FLOAT, DeviceState::kCharaGIW, DeviceState::kCharaGIH, 1, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+         return SUCCEEDED(dev11->CreateTexture2D(&td, nullptr, &t.tex))
+             && SUCCEEDED(dev11->CreateRenderTargetView(t.tex.get(), nullptr, &t.rtv))
+             && SUCCEEDED(dev11->CreateShaderResourceView(t.tex.get(), nullptr, &t.srv));
+      };
+      return ensure_pair(state.chara_gi[0]) && ensure_pair(state.chara_gi[1])
+          && ensure_pair(state.chara_dir[0]) && ensure_pair(state.chara_dir[1]);
+   }
 
    inline bool Invert4x4(const float m[16], float inv[16])
    {
@@ -1856,53 +1911,37 @@ namespace DXRPasses
          dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 48));
          dev.cmd12->Dispatch(gx, gy, 1);
 
-         // Step 1: A-Trous step 1 (curr_hist -> raw, guided by cur_meta in t8)
+         // Step 1: A-Trous step 1 (curr_hist -> tmp, guided by cur_meta in t8)
          c.jitterAndMisc[3] = 1.f;
          std::memcpy(cb_slots[1].mapped, &c, sizeof(c));
          {
             DXR::BarrierBatch bb(dev.cmd12.Get());
             bb.Transition(curr_hist.tex12.Get(), curr_hist.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (cur_meta) bb.Transition(cur_meta->tex12.Get(), cur_meta->state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
          }
          fillSRVs(desc_base + 12, curr_hist.tex12.Get(), curr_hist.tex12.Get(), cur_meta ? cur_meta->tex12.Get() : nullptr, nullptr);
-         makeTexUAV(desc_base + 50, raw.tex12.Get(), fmt);
+         makeTexUAV(desc_base + 50, tmp.tex12.Get(), fmt);
          makeTexUAV(desc_base + 51, nullptr, meta_fmt);
          dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[1].gpu_va);
          dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 12));
          dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 50));
          dev.cmd12->Dispatch(gx, gy, 1);
 
-         // Step 2: A-Trous step 2 (raw -> tmp, guided by cur_meta in t8)
-         c.jitterAndMisc[3] = 2.f;
+         // Step 2: A-Trous step 3 (tmp -> raw, tiles 3x3 blocks edge-to-edge over 9x9 half-res = 18x18 4K px, final output lives in raw!)
+         c.jitterAndMisc[3] = 3.f;
          std::memcpy(cb_slots[2].mapped, &c, sizeof(c));
-         {
-            DXR::BarrierBatch bb(dev.cmd12.Get());
-            bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-         }
-         fillSRVs(desc_base + 24, raw.tex12.Get(), raw.tex12.Get(), cur_meta ? cur_meta->tex12.Get() : nullptr, nullptr);
-         makeTexUAV(desc_base + 52, tmp.tex12.Get(), fmt);
-         makeTexUAV(desc_base + 53, nullptr, meta_fmt);
-         dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[2].gpu_va);
-         dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 24));
-         dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 52));
-         dev.cmd12->Dispatch(gx, gy, 1);
-
-         // Step 3: A-Trous step 4 (tmp -> raw, final output lives in raw!)
-         c.jitterAndMisc[3] = 4.f;
-         std::memcpy(cb_slots[3].mapped, &c, sizeof(c));
          {
             DXR::BarrierBatch bb(dev.cmd12.Get());
             bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
          }
-         fillSRVs(desc_base + 36, tmp.tex12.Get(), tmp.tex12.Get(), cur_meta ? cur_meta->tex12.Get() : nullptr, nullptr);
-         makeTexUAV(desc_base + 54, raw.tex12.Get(), fmt);
-         makeTexUAV(desc_base + 55, nullptr, meta_fmt);
-         dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[3].gpu_va);
-         dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 36));
-         dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 54));
+         fillSRVs(desc_base + 24, tmp.tex12.Get(), tmp.tex12.Get(), cur_meta ? cur_meta->tex12.Get() : nullptr, nullptr);
+         makeTexUAV(desc_base + 52, raw.tex12.Get(), fmt);
+         makeTexUAV(desc_base + 53, nullptr, meta_fmt);
+         dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[2].gpu_va);
+         dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 24));
+         dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 52));
          dev.cmd12->Dispatch(gx, gy, 1);
          return;
       }
@@ -2034,21 +2073,21 @@ namespace DXRPasses
       dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 48));
       dev.cmd12->Dispatch(gx, gy, 1);
 
-      // Step 1: Joint A-Trous step 1 (curr_hist/curr_hist2 -> raw/raw2, guided by curr_meta + curr_dyn)
+      // Step 1: Joint A-Trous step 1 (3x3 LDS-cached, curr_hist/curr_hist2 -> tmp/tmp2, guided by curr_meta + curr_dyn)
       c.jitterAndMisc[3] = 1.f;
       std::memcpy(cb_slots[1].mapped, &c, sizeof(c));
       {
          DXR::BarrierBatch bb(dev.cmd12.Get());
          bb.Transition(curr_hist.tex12.Get(), curr_hist.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-         bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
          bb.Transition(curr_hist2.tex12.Get(), curr_hist2.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-         bb.Transition(raw2.tex12.Get(), raw2.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         bb.Transition(tmp2.tex12.Get(), tmp2.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
          bb.Transition(curr_meta.tex12.Get(), curr_meta.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
          bb.Transition(curr_dyn.tex12.Get(), curr_dyn.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       }
       fillDualSRVs(desc_base + 12, curr_hist.tex12.Get(), curr_hist.tex12.Get(), curr_hist2.tex12.Get(), curr_hist2.tex12.Get(), curr_meta.tex12.Get(), curr_dyn.tex12.Get(), nullptr);
-      makeTexUAV(desc_base + 52, raw.tex12.Get(), fmt);
-      makeTexUAV(desc_base + 53, raw2.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 52, tmp.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 53, tmp2.tex12.Get(), fmt);
       makeTexUAV(desc_base + 54, nullptr, fmt);
       makeTexUAV(desc_base + 55, nullptr, DXGI_FORMAT_R8G8_UNORM);
       dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[1].gpu_va);
@@ -2056,29 +2095,9 @@ namespace DXRPasses
       dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 52));
       dev.cmd12->Dispatch(gx, gy, 1);
 
-      // Step 2: Joint A-Trous step 2 (raw/raw2 -> tmp/tmp2)
-      c.jitterAndMisc[3] = 2.f;
+      // Step 3: Wide A-Trous step 3 (tiles Step 1's 3x3 blocks edge-to-edge over 9x9 half-res = 18x18 4K px with zero gaps, tmp/tmp2 -> raw/raw2)
+      c.jitterAndMisc[3] = 3.f;
       std::memcpy(cb_slots[2].mapped, &c, sizeof(c));
-      {
-         DXR::BarrierBatch bb(dev.cmd12.Get());
-         bb.Transition(raw.tex12.Get(), raw.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-         bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-         bb.Transition(raw2.tex12.Get(), raw2.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-         bb.Transition(tmp2.tex12.Get(), tmp2.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      }
-      fillDualSRVs(desc_base + 24, raw.tex12.Get(), raw.tex12.Get(), raw2.tex12.Get(), raw2.tex12.Get(), curr_meta.tex12.Get(), curr_dyn.tex12.Get(), nullptr);
-      makeTexUAV(desc_base + 56, tmp.tex12.Get(), fmt);
-      makeTexUAV(desc_base + 57, tmp2.tex12.Get(), fmt);
-      makeTexUAV(desc_base + 58, nullptr, fmt);
-      makeTexUAV(desc_base + 59, nullptr, DXGI_FORMAT_R8G8_UNORM);
-      dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[2].gpu_va);
-      dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 24));
-      dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 56));
-      dev.cmd12->Dispatch(gx, gy, 1);
-
-      // Step 4: Wide A-Trous step 4 (tmp/tmp2 -> raw/raw2)
-      c.jitterAndMisc[3] = 4.f;
-      std::memcpy(cb_slots[3].mapped, &c, sizeof(c));
       {
          DXR::BarrierBatch bb(dev.cmd12.Get());
          bb.Transition(tmp.tex12.Get(), tmp.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2086,14 +2105,14 @@ namespace DXRPasses
          bb.Transition(tmp2.tex12.Get(), tmp2.state12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
          bb.Transition(raw2.tex12.Get(), raw2.state12, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
-      fillDualSRVs(desc_base + 36, tmp.tex12.Get(), tmp.tex12.Get(), tmp2.tex12.Get(), tmp2.tex12.Get(), curr_meta.tex12.Get(), curr_dyn.tex12.Get(), nullptr);
-      makeTexUAV(desc_base + 60, raw.tex12.Get(), fmt);
-      makeTexUAV(desc_base + 61, raw2.tex12.Get(), fmt);
-      makeTexUAV(desc_base + 62, nullptr, fmt);
-      makeTexUAV(desc_base + 63, nullptr, DXGI_FORMAT_R8G8_UNORM);
-      dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[3].gpu_va);
-      dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 36));
-      dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 60));
+      fillDualSRVs(desc_base + 24, tmp.tex12.Get(), tmp.tex12.Get(), tmp2.tex12.Get(), tmp2.tex12.Get(), curr_meta.tex12.Get(), curr_dyn.tex12.Get(), nullptr);
+      makeTexUAV(desc_base + 56, raw.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 57, raw2.tex12.Get(), fmt);
+      makeTexUAV(desc_base + 58, nullptr, fmt);
+      makeTexUAV(desc_base + 59, nullptr, DXGI_FORMAT_R8G8_UNORM);
+      dev.cmd12->SetComputeRootConstantBufferView(0, cb_slots[2].gpu_va);
+      dev.cmd12->SetComputeRootDescriptorTable(2, dev.GpuHandle(desc_base + 24));
+      dev.cmd12->SetComputeRootDescriptorTable(3, dev.GpuHandle(desc_base + 56));
       dev.cmd12->Dispatch(gx, gy, 1);
 
       // Publish temporally accumulated dyn mask into non-ping-pong raw_dyn so D3D11 Apply & DLAA read the current frame race-free!
@@ -2121,23 +2140,38 @@ namespace DXRPasses
 
       const bool synced = submitted && state.dev.WaitOnD3D11(imm, fence_val);
       if (!synced)
-         GlobalScene().InvalidateAccelerationStructures();
-
-      state.valid_shadows.store(synced && shadows_ok, std::memory_order_release);
-      state.valid_gi.store(synced && gi_ok, std::memory_order_release);
-
-      if (imm && tex)
       {
-         if ((!synced || !shadows_ok) && tex->sh_shadow_raw.uav11) // Not made before RT Shadows are enabled
+         GlobalScene().InvalidateAccelerationStructures();
+         state.prelight_miss_streak = 3u;
+      }
+
+      const bool any_ok = shadows_ok || gi_ok;
+      if (synced && any_ok)
+         state.prelight_miss_streak = 0u;
+      else if (synced && !any_ok)
+         state.prelight_miss_streak++;
+
+      // Hold the last valid GI/Shadow output across a single transient empty-TLAS miss (<=2 frames) instead of flashing neutral for 1 frame!
+      const bool hold_last = synced && !any_ok && state.prelight_miss_streak < 3u && tex != nullptr &&
+                             (state.valid_gi.load(std::memory_order_relaxed) || state.valid_shadows.load(std::memory_order_relaxed));
+      if (!hold_last)
+      {
+         state.valid_shadows.store(synced && shadows_ok, std::memory_order_release);
+         state.valid_gi.store(synced && gi_ok, std::memory_order_release);
+
+         if (imm && tex)
          {
-            const float neutral_shadow[4] = { 1.f, 1.f, 1.f, 1.f };
-            imm->ClearUnorderedAccessViewFloat(tex->sh_shadow_raw.uav11.Get(), neutral_shadow);
-         }
-         if (!synced || !gi_ok)
-         {
-            const float neutral_gi[4] = { 0.f, 0.f, 0.f, 1.f };
-            imm->ClearUnorderedAccessViewFloat(tex->sh_gi_raw.uav11.Get(), neutral_gi);
-            imm->ClearUnorderedAccessViewFloat(tex->sh_gi_dir_raw.uav11.Get(), neutral_gi);
+            if ((!synced || !shadows_ok) && tex->sh_shadow_raw.uav11) // Not made before RT Shadows are enabled
+            {
+               const float neutral_shadow[4] = { 1.f, 1.f, 1.f, 1.f };
+               imm->ClearUnorderedAccessViewFloat(tex->sh_shadow_raw.uav11.Get(), neutral_shadow);
+            }
+            if (!synced || !gi_ok)
+            {
+               const float neutral_gi[4] = { 0.f, 0.f, 0.f, 1.f };
+               imm->ClearUnorderedAccessViewFloat(tex->sh_gi_raw.uav11.Get(), neutral_gi);
+               imm->ClearUnorderedAccessViewFloat(tex->sh_gi_dir_raw.uav11.Get(), neutral_gi);
+            }
          }
       }
    }
@@ -2188,7 +2222,7 @@ namespace DXRPasses
       const uint32_t fslot = state.dev.frame_slot;
 
       // Clear deferred trash & keep shared textures alive for kFramesInFlight GPU slots (P1-1 resize safety!)
-      scene.BeginBuildFrame(job.frame_index); // PreLight and Reflections share one streaming budget per frame
+      scene.BeginBuildFrame(job.frame_index, job.scene_changed); // PreLight and Reflections share one streaming budget per frame
       scene.CollectGarbage(fslot);
       state.tex_keepalive[fslot].clear();
       state.tex_keepalive[fslot].push_back(job.tex);
@@ -2199,12 +2233,22 @@ namespace DXRPasses
          state.exec_refl_hist_valid = false;
          state.exec_prev_gi_guides_valid = false;
          state.exec_prev_refl_guides_valid = false;
+         state.exec_was_tlas_streaming = false;
+         state.exec_frames_since_gi_reset = 0;
+         state.prelight_miss_streak = 3u;
+         state.refl_miss_streak = 3u;
          state.exec_prev_jx = state.exec_prev_jy = state.exec_cur_jx = state.exec_cur_jy = 0.f;
          state.last_exec_tex = job.tex.get();
       }
 
-      // Advance temporal history ping-pong cleanly on new frames; invalidate history across skipped frames OR cutscene camera cuts
-      bool camera_cut = false;
+      // Advance temporal history ping-pong cleanly on new frames; invalidate history across skipped frames, scene/floor changes, OR camera cuts
+      bool camera_cut = job.scene_changed;
+      if (job.scene_changed)
+      {
+         state.prelight_miss_streak = 3u;
+         state.refl_miss_streak = 3u;
+         state.exec_was_tlas_streaming = false;
+      }
       const float cur_eye[3] = { job.constants.vEye[0], job.constants.vEye[1], job.constants.vEye[2] };
       const float cur_fwd[3] = { job.constants.mV2W[8], job.constants.mV2W[9], job.constants.mV2W[10] };
       if (state.has_exec_prev_cam)
@@ -2274,10 +2318,22 @@ namespace DXRPasses
       uint32_t skin_sub_start = 0, skin_sub_count = 0, hair_sub_start = 0, hair_sub_count = 0;
       const std::vector<DXR::RecordedDynamicSubmesh> no_hair_subs;
       scene.BuildSubmeshTable(state.dev, job.skin_submeshes, no_hair_subs, skin_sub_start, skin_sub_count, hair_sub_start, hair_sub_count);
-      const bool tlas_ok = scene.BuildTLAS(state.dev, job.frame_index, cb.vEye, job.instances, cb.mW2P);
+      const bool tlas_ok = scene.BuildTLAS(state.dev, job.frame_index, cb.vEye, job.instances, cb.mW2P, job.scene_changed);
       GpuProfiler::MarkD3D12(state.dev.cmd12.Get(), fslot, GpuProfiler::M12_TlasEnd);
       lap(&timers.tlas);
       state.last_meta_slot = fslot;
+
+      // Detect ongoing static BLAS streaming (e.g. first 2-4 frames after a floor change): cap GI N<=4 while streaming
+      // and perform ONE clean history reset on the frame streaming completes so partial-room GI never locks in or darkens in steps!
+      const uint32_t missing_now = scene.stat_missing_blas.load(std::memory_order_relaxed);
+      const bool tlas_streaming = (job.instances.size() >= 8 && missing_now > (std::max)(2u, uint32_t(job.instances.size() / 32u)));
+      if (state.exec_was_tlas_streaming && !tlas_streaming)
+      {
+         state.exec_gi_hist_valid = false;
+         state.exec_refl_hist_valid = false;
+         state.exec_frames_since_gi_reset = 0;
+      }
+      state.exec_was_tlas_streaming = tlas_streaming;
 
       bool shadows_ok = false;
       bool gi_ok = false;
@@ -2361,8 +2417,12 @@ namespace DXRPasses
 
          if (job.do_gi)
          {
-            cb.jitterAndMisc[2] = (state.exec_gi_hist_valid && state.exec_prev_gi_guides_valid) ? 1.f : 0.f;
-            cb.jitterAndMisc[3] = 2.f; // 2 stratified R2+IGN rays + joint temporal/A-Trous denoise -> silky directional RTGI with 60 FPS headroom everywhere!
+            const bool gi_hist_ok = state.exec_gi_hist_valid && state.exec_prev_gi_guides_valid;
+            if (!gi_hist_ok) state.exec_frames_since_gi_reset = 0;
+            cb.jitterAndMisc[2] = gi_hist_ok ? 1.f : 0.f;
+            cb.jitterAndMisc[3] = gi_hist_ok ? 2.f : 4.f; // 4 spp on reset frame -> clean frame 0 with zero steady-state cost; 2 spp steady-state!
+            cb.prevJitterMisc[2] = (!gi_hist_ok) ? 0.f : ((state.exec_frames_since_gi_reset < 6u) ? std::clamp(float(state.exec_frames_since_gi_reset) / 6.f, 0.05f, 1.f) : 0.f);
+            cb.prevJitterMisc[3] = tlas_streaming ? 4.f : 0.f;
             std::memcpy(state.cb_ring[fslot][2].mapped, &cb, sizeof(cb));
             {
                DXR::BarrierBatch bb(state.dev.cmd12.Get());
@@ -2410,7 +2470,10 @@ namespace DXRPasses
                RunDenoiseChain(state.dev, state.pso_denoise.Get(), t.sh_gi_dir_raw, t.sh_gi_dir_tmp, t.sh_gi_dir_hist[prev_h], t.sh_gi_dir_hist[cur_h], t.sh_half_depth, t.sh_half_normal, t.sh_prev_gi_depth, t.sh_prev_gi_normal, &state.cb_ring[fslot][10], cb, DXGI_FORMAT_R16G16B16A16_FLOAT, 202, 0.14f, false, nullptr, nullptr, nullptr, state.exec_prev_jx, state.exec_prev_jy);
             }
             GpuProfiler::MarkD3D12(state.dev.cmd12.Get(), fslot, GpuProfiler::M12_GiDenoiseEnd);
+            cb.prevJitterMisc[2] = 0.f;
+            cb.prevJitterMisc[3] = 0.f;
             state.exec_gi_hist_valid = true;
+            if (state.exec_frames_since_gi_reset < 16u) state.exec_frames_since_gi_reset++;
             gi_ok = true;
          }
          else
@@ -2570,12 +2633,17 @@ namespace DXRPasses
       auto& scene = GlobalScene();
       if (!IsReady(state) || !scene.has_tlas || !job.tex || !job.tex->sh_scene.tex12)
       {
-         state.exec_refl_hist_valid = false;
-         state.valid_refl.store(false, std::memory_order_release);
-         if (job.tex)
+         state.refl_miss_streak++;
+         const bool hold_refl = IsReady(state) && job.tex && state.refl_miss_streak < 3u && state.valid_refl.load(std::memory_order_relaxed);
+         if (!hold_refl)
          {
-            const float z[4] = { 0.f, 0.f, 0.f, 0.f };
-            imm->ClearUnorderedAccessViewFloat(job.tex->sh_refl_raw.uav11.Get(), z);
+            state.exec_refl_hist_valid = false;
+            state.valid_refl.store(false, std::memory_order_release);
+            if (job.tex)
+            {
+               const float z[4] = { 0.f, 0.f, 0.f, 0.f };
+               imm->ClearUnorderedAccessViewFloat(job.tex->sh_refl_raw.uav11.Get(), z);
+            }
          }
          return;
       }
@@ -2776,29 +2844,37 @@ namespace DXRPasses
       const auto cpu_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - cpu_start).count();
       state.stat_refl_cpu_us = uint32_t((state.stat_refl_cpu_us.load(std::memory_order_relaxed) * 7ull + uint64_t((std::min)(cpu_us, decltype(cpu_us)(1000000)))) / 8ull);
       GpuProfiler::SetReflCpuUs(state.stat_refl_cpu_us.load(std::memory_order_relaxed));
-      if (!synced) scene.InvalidateAccelerationStructures();
+      if (!synced)
+      {
+         scene.InvalidateAccelerationStructures();
+         state.refl_miss_streak = 3u;
+      }
+      else
+      {
+         state.refl_miss_streak = 0u;
+      }
       state.valid_refl.store(synced, std::memory_order_release);
       if (synced) state.stat_refl_runs++;
    }
 
    // Merged half-res quad-pack CS helper: writes "full_depth" (4K, only for snapshots, else null) + half-res sh_half_depth + half-res packed sh_half_normal in ONE dispatch!
    inline void PackHalfResInputs(ID3D11DeviceContext* ctx, DeviceState& state, ID3D11ComputeShader* cs_pack_ds, SharedTextureSet& tex,
-      ID3D11ShaderResourceView* depth_srv, ID3D11ShaderResourceView* stencil_srv, ID3D11ShaderResourceView* normal_srv, ID3D11ShaderResourceView* gbuf1_srv, ID3D11UnorderedAccessView* full_depth = nullptr)
+      ID3D11ShaderResourceView* depth_srv, ID3D11ShaderResourceView* stencil_srv, ID3D11ShaderResourceView* normal_srv, ID3D11ShaderResourceView* gbuf1_srv, ID3D11ShaderResourceView* gbuf0_srv = nullptr, ID3D11UnorderedAccessView* full_depth = nullptr)
    {
       const UINT pack_params[4] = { tex.full_w, tex.full_h, tex.half_w, tex.half_h | (full_depth ? 0u : 0x80000000u) };
       ctx->UpdateSubresource(state.pack_cb.get(), 0, nullptr, pack_params, 0, 0);
       ID3D11Buffer* pcb = state.pack_cb.get();
-      ID3D11ShaderResourceView* srvs[4] = { depth_srv, stencil_srv, normal_srv, gbuf1_srv };
+      ID3D11ShaderResourceView* srvs[5] = { depth_srv, stencil_srv, normal_srv, gbuf1_srv, gbuf0_srv };
       ID3D11UnorderedAccessView* uavs[3] = { full_depth, tex.sh_half_depth.uav11.Get(), tex.sh_half_normal.uav11.Get() };
       ID3D11UnorderedAccessView* no_uavs[3] = {};
-      ID3D11ShaderResourceView* no_srvs[4] = {};
+      ID3D11ShaderResourceView* no_srvs[5] = {};
       ctx->CSSetConstantBuffers(0, 1, &pcb);
-      ctx->CSSetShaderResources(0, 4, srvs);
+      ctx->CSSetShaderResources(0, 5, srvs);
       ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
       ctx->CSSetShader(cs_pack_ds, nullptr, 0);
       ctx->Dispatch((tex.half_w + 7) / 8, (tex.half_h + 7) / 8, 1);
       ctx->CSSetUnorderedAccessViews(0, 3, no_uavs, nullptr);
-      ctx->CSSetShaderResources(0, 4, no_srvs);
+      ctx->CSSetShaderResources(0, 5, no_srvs);
    }
 
    // 2x2 box-downsample CS into half-res R11G11B10_FLOAT sh_prev_scene (8x smaller in L2 for incoherent diffuse RTGI rays!)
@@ -2824,9 +2900,10 @@ namespace DXRPasses
 
    // Phase 1 of DXR Pre-Lighting: packs half-res guides & skinned vertices and kicks D3D12 Async Compute WITHOUT blocking D3D11!
    // Call Contact Shadows between BeginPreLighting and EndPreLighting so 4K Contact Shadows overlaps D3D12 RTGI + Denoise!
-   inline void BeginPreLighting(ID3D11Device* dev11, ID3D11DeviceContext* ctx, DeviceData& device_data, DeviceState& state, AmbientOcclusion::DeviceState& ao_state, DLAA::DeviceState& dlaa_state, float jitter_x, float jitter_y, bool split_for_overlap = true, const float* amb_spc_scl = nullptr)
+   // Returns true when a scene/floor change or hard camera cut occurred so VfxLights/LightShafts reset their temporal history in lockstep.
+   inline bool BeginPreLighting(ID3D11Device* dev11, ID3D11DeviceContext* ctx, DeviceData& device_data, DeviceState& state, AmbientOcclusion::DeviceState& ao_state, DLAA::DeviceState& dlaa_state, float jitter_x, float jitter_y, bool split_for_overlap = true, const float* amb_spc_scl = nullptr)
    {
-      if (!AnyEnabled() || state.prelight_done_this_frame) return;
+      if (!AnyEnabled() || state.prelight_done_this_frame) return false;
       state.prelight_done_this_frame = true;
       state.prelight_scheduled = false;
       state.pending_apply.Reset();
@@ -2845,40 +2922,40 @@ namespace DXRPasses
       state.frame_want_gi = want_gi;
       state.frame_want_refl = want_refl;
 
-      if (!IsReady(state)) { fail_early(); return; } // Also while it still loads: the frame is that of the game
+      if (!IsReady(state)) { fail_early(); return false; } // Also while it still loads: the frame is that of the game
 
       com_ptr<ID3D11ShaderResourceView> inputs[6];
       ctx->PSGetShaderResources(4, 6, &inputs[0]);
       com_ptr<ID3D11Buffer> cb0;
       ctx->PSGetConstantBuffers(0, 1, &cb0);
-      if (!inputs[0] || !inputs[1] || !inputs[2] || !inputs[3] || !inputs[5] || !cb0) { fail_early(); return; }
+      if (!inputs[0] || !inputs[1] || !inputs[2] || !inputs[3] || !inputs[5] || !cb0) { fail_early(); return false; }
 
       com_ptr<ID3D11Resource> depth_res, gbuf1_res, normal_res;
       inputs[0]->GetResource(&depth_res);
       inputs[2]->GetResource(&gbuf1_res);
       inputs[3]->GetResource(&normal_res);
       com_ptr<ID3D11Texture2D> depth_tex, normal_tex, gbuf1_tex;
-      if (!depth_res || FAILED(depth_res->QueryInterface(&depth_tex))) { fail_early(); return; }
+      if (!depth_res || FAILED(depth_res->QueryInterface(&depth_tex))) { fail_early(); return false; }
       if (normal_res) normal_res->QueryInterface(&normal_tex);
       if (gbuf1_res) gbuf1_res->QueryInterface(&gbuf1_tex);
       D3D11_TEXTURE2D_DESC dd = {};
       depth_tex->GetDesc(&dd);
-      if (dd.Width < 64 || dd.Height < 64) { fail_early(); return; }
+      if (dd.Width < 64 || dd.Height < 64) { fail_early(); return false; }
 
       auto tex = EnsureTextures(dev11, ctx, state, dd.Width, dd.Height);
-      if (!tex) { fail_early(); return; }
+      if (!tex) { fail_early(); return false; }
       if (want_shadows && !EnsureShadowTextures(dev11, ctx, state, *tex)) state.frame_want_shadows = want_shadows = false;
       state.last_gi_dyn_srv = tex->sh_gi_dyn_raw.srv11.Get();
 
       float ds_cb[72] = {};
-      if (!ConstantWatch::Get(cb0.get(), sizeof(ds_cb), ds_cb)) { fail_early(); return; }
+      if (!ConstantWatch::Get(cb0.get(), sizeof(ds_cb), ds_cb)) { fail_early(); return false; }
 
       if (!AmbientOcclusion::GetTarget(dev11, inputs[0].get(), ao_state.depth, true, dd.Width, dd.Height) ||
           !AmbientOcclusion::GetTarget(dev11, inputs[1].get(), ao_state.albedo, false, dd.Width, dd.Height) ||
           !AmbientOcclusion::GetTarget(dev11, inputs[5].get(), ao_state.ambient, false, dd.Width, dd.Height))
       {
          fail_early();
-         return;
+         return false;
       }
 
       com_ptr<ID3D11ComputeShader> cs_pack_ds = FindComputeShader(device_data, CompileTimeStringHash("BR DXR Pack DepthStencil"));
@@ -2894,12 +2971,12 @@ namespace DXRPasses
          if (auto it = device_data.native_vertex_shaders.find(CompileTimeStringHash("Copy VS")); it != device_data.native_vertex_shaders.end())
             vs_copy = it->second;
       }
-      if (!cs_pack_ds || !cs_pack_skin || !ps_apply || !vs_copy) { fail_early(); return; }
+      if (!cs_pack_ds || !cs_pack_skin || !ps_apply || !vs_copy) { fail_early(); return false; }
 
       DXR::ConstantsCPU c = {};
       std::memcpy(c.mV2W, &ds_cb[36], 64);
       std::memcpy(c.mP2W, &ds_cb[52], 64);
-      if (!Invert4x4(c.mP2W, c.mW2P)) { fail_early(); return; }
+      if (!Invert4x4(c.mP2W, c.mW2P)) { fail_early(); return false; }
       std::memcpy(c.mPrevW2P, state.has_prev_w2p ? state.prev_w2p : c.mW2P, 64);
       std::memcpy(c.mPrevP2W, state.has_prev_w2p ? state.prev_p2w : c.mP2W, 64);
       std::memcpy(c.mPrevV2W, state.has_prev_w2p ? state.prev_v2w : c.mV2W, 64);
@@ -2938,6 +3015,41 @@ namespace DXRPasses
       c.jitterAndMisc[0] = jitter_x; c.jitterAndMisc[1] = jitter_y;
       state.frame_constants = c;
 
+      // Detect floor/map switches even across loading pauses or <2.5 m room-to-room hops (e.g. Writers' Room <-> Festival Committee = 1.59 m!)
+      // by comparing static rigid instance keys against the previous 3D scene frame (menus keep ~100% match; new floors drop <25%!).
+      bool scene_changed = false;
+      {
+         std::unordered_set<uint64_t> cur_keys;
+         cur_keys.reserve(state.recorded_instances.size() + 8);
+         size_t matched = 0;
+         for (const auto& inst : state.recorded_instances)
+         {
+            const uint64_t rkey = DXR::BlasKeyHash{}(inst.key) ^ (inst.transform_hash * 0x9E3779B97F4A7C15ull);
+            if (cur_keys.insert(rkey).second && state.prev_scene_keys.find(rkey) != state.prev_scene_keys.end())
+               matched++;
+         }
+         const size_t min_n = (std::min)(cur_keys.size(), state.prev_scene_keys.size());
+         if (min_n >= 16 && matched * 4 < min_n)
+            scene_changed = true;
+         state.prev_scene_keys.swap(cur_keys);
+      }
+      bool rec_camera_cut = scene_changed;
+      {
+         const float re[3] = { c.vEye[0], c.vEye[1], c.vEye[2] };
+         const float rf[3] = { c.mV2W[8], c.mV2W[9], c.mV2W[10] };
+         if (state.has_rec_prev_cam)
+         {
+            const float dx = re[0] - state.rec_prev_eye[0], dy = re[1] - state.rec_prev_eye[1], dz = re[2] - state.rec_prev_eye[2];
+            const float fdot = rf[0] * state.rec_prev_fwd[0] + rf[1] * state.rec_prev_fwd[1] + rf[2] * state.rec_prev_fwd[2];
+            if (dx * dx + dy * dy + dz * dz > 250.f * 250.f || fdot < 0.766f)
+               rec_camera_cut = true;
+         }
+         std::memcpy(state.rec_prev_eye, re, sizeof(re));
+         std::memcpy(state.rec_prev_fwd, rf, sizeof(rf));
+         state.has_rec_prev_cam = true;
+      }
+      if (rec_camera_cut) state.room_key_reset = true;
+
       DrawStateStack<DrawStateStackType::FullGraphics> gstack;
       DrawStateStack<DrawStateStackType::Compute> cstack;
       gstack.Cache(ctx, device_data.uav_max_count);
@@ -2951,7 +3063,7 @@ namespace DXRPasses
 #if DEVELOPMENT
       if (FrameSnapshot::IsRecording() && EnsureSnapshotDepth(dev11, state, *tex)) full_depth = tex->sh_depth.uav11.Get();
 #endif
-      PackHalfResInputs(ctx, state, cs_pack_ds.get(), *tex, inputs[0].get(), ao_state.depth.stencil.get(), inputs[3].get(), inputs[2].get(), full_depth);
+      PackHalfResInputs(ctx, state, cs_pack_ds.get(), *tex, inputs[0].get(), ao_state.depth.stencil.get(), inputs[3].get(), inputs[2].get(), inputs[1].get(), full_depth);
 
       // Low-ambient room key (1 threadgroup of 64 threads over untouched ds-cll_t9 ambient -> 1x1 R32F key)
       if (state.cs_room_key && state.room_key_uav)
@@ -3010,6 +3122,7 @@ namespace DXRPasses
       job.do_shadows = want_shadows;
       job.do_gi = want_gi;
       job.wait_immediately = !split_for_overlap;
+      job.scene_changed = scene_changed;
       state.stat_recorded_draws = uint32_t(job.instances.size());
 
       bool scheduled = false;
@@ -3038,7 +3151,7 @@ namespace DXRPasses
       }
 
       state.prelight_scheduled = scheduled;
-      if (!scheduled) { fail_early(); return; }
+      if (!scheduled) { fail_early(); return rec_camera_cut; }
 
       state.pending_apply.active = true;
       state.pending_apply.split_for_overlap = split_for_overlap;
@@ -3055,6 +3168,7 @@ namespace DXRPasses
       state.pending_apply.gbuf1_tex = gbuf1_tex;
       state.pending_apply.ps_apply = ps_apply;
       state.pending_apply.vs_copy = vs_copy;
+      return rec_camera_cut;
    }
 
    // Phase 2 of DXR Pre-Lighting: inserts D3D11 fence wait on async D3D12 PreLight and composites RT Shadows + RTGI/RTAO!
@@ -3141,6 +3255,7 @@ namespace DXRPasses
             std::memcpy(&out_params[12], &ap.constants.mV2W[4], 16);
             std::memcpy(&out_params[16], &ap.constants.mV2W[8], 16);
             std::memcpy(&out_params[20], ap.constants.vEye, 16);
+            out_params[23] = chara_env_blend ? 1.f : -1.f;
             std::memcpy(&out_params[24], ap.constants.mP2W, 64);
             out_params[40] = ap.constants.jitterAndMisc[0];
             out_params[41] = ap.constants.jitterAndMisc[1];
@@ -3169,6 +3284,76 @@ namespace DXRPasses
          }
          ctx->PSSetShaderResources(0, 10, no_srvs10);
          ctx->OMSetRenderTargets(0, nullptr, nullptr);
+
+         // Build character-only depth-aware dilated RTGI/Dir field (480x270) for forward character blouses, Reflector cloth, and hair
+         state.chara_gi_valid = false;
+         if (apply_gi && chara_env_blend && ap.tex->sh_half_depth.srv11 && ap.tex->sh_half_normal.srv11 && EnsureCharaGITargets(dev11, state))
+         {
+            const com_ptr<ID3D11PixelShader> ps_seed = FindPixelShader(device_data, CompileTimeStringHash("BR CharaGI Seed"));
+            const com_ptr<ID3D11PixelShader> ps_dilate = FindPixelShader(device_data, CompileTimeStringHash("BR CharaGI Dilate"));
+            const com_ptr<ID3D11PixelShader> ps_smooth = FindPixelShader(device_data, CompileTimeStringHash("BR CharaGI Smooth"));
+            if (ps_seed && ps_dilate && ps_smooth)
+            {
+               const D3D11_VIEWPORT cvp = { 0.f, 0.f, float(DeviceState::kCharaGIW), float(DeviceState::kCharaGIH), 0.f, 1.f };
+               ctx->RSSetViewports(1, &cvp);
+               ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+               ID3D11Buffer* ccb = state.chara_gi_cb.get();
+               ctx->PSSetConstantBuffers(0, 1, &ccb);
+
+               // Pass 0: Seed from half-res DXR GI/Dir using strictly isChara pixels (tHalfNormal.z >= 0.5)
+               ID3D11RenderTargetView* seed_rtvs[2] = { state.chara_gi[0].rtv.get(), state.chara_dir[0].rtv.get() };
+               ID3D11ShaderResourceView* seed_srvs[4] = {
+                  ap.tex->sh_gi_raw.srv11.Get(),
+                  ap.tex->sh_gi_dir_raw.srv11.Get(),
+                  ap.tex->sh_half_depth.srv11.Get(),
+                  ap.tex->sh_half_normal.srv11.Get()
+               };
+               const float seed_p[4] = { float(ap.tex->half_w), float(ap.tex->half_h), float(DeviceState::kCharaGIW), float(DeviceState::kCharaGIH) };
+               ctx->UpdateSubresource(ccb, 0, nullptr, seed_p, 0, 0);
+               ctx->OMSetRenderTargets(2, seed_rtvs, nullptr);
+               ctx->PSSetShader(ps_seed.get(), nullptr, 0);
+               ctx->PSSetShaderResources(0, 4, seed_srvs);
+               ctx->Draw(4, 0);
+               ctx->PSSetShaderResources(0, 4, no_srvs10);
+
+               // Passes 1..6: Contiguous power-of-2 wavefront dilate (1, 2, 4, 8, 16, 32 -> covers +/-504 4K px = full close-up blouses/hair!)
+               ctx->PSSetShader(ps_dilate.get(), nullptr, 0);
+               int src = 0;
+               static constexpr int kDilSteps[6] = { 1, 2, 4, 8, 16, 32 };
+               for (int p = 0; p < 6; p++)
+               {
+                  const int dst = 1 - src;
+                  ID3D11RenderTargetView* d_rtvs[2] = { state.chara_gi[dst].rtv.get(), state.chara_dir[dst].rtv.get() };
+                  ID3D11ShaderResourceView* d_srvs[2] = { state.chara_gi[src].srv.get(), state.chara_dir[src].srv.get() };
+                  const float dil_p[4] = { float(kDilSteps[p]), float(DeviceState::kCharaGIW - 1u), float(DeviceState::kCharaGIH - 1u), float(p) };
+                  ctx->UpdateSubresource(ccb, 0, nullptr, dil_p, 0, 0);
+                  ctx->OMSetRenderTargets(2, d_rtvs, nullptr);
+                  ctx->PSSetShaderResources(0, 2, d_srvs);
+                  ctx->Draw(4, 0);
+                  ctx->PSSetShaderResources(0, 2, no_srvs10);
+                  src = dst;
+               }
+               // Passes 6..7: 2 depth-aware spatial smooth passes (2, 1 -> silky-smooth irradiance, 8 total passes instead of 11!)
+               ctx->PSSetShader(ps_smooth.get(), nullptr, 0);
+               static constexpr int kSmSteps[2] = { 2, 1 };
+               for (int p = 0; p < 2; p++)
+               {
+                  const int dst = 1 - src;
+                  ID3D11RenderTargetView* d_rtvs[2] = { state.chara_gi[dst].rtv.get(), state.chara_dir[dst].rtv.get() };
+                  ID3D11ShaderResourceView* d_srvs[2] = { state.chara_gi[src].srv.get(), state.chara_dir[src].srv.get() };
+                  const float sm_p[4] = { float(kSmSteps[p]), float(DeviceState::kCharaGIW - 1u), float(DeviceState::kCharaGIH - 1u), float(p) };
+                  ctx->UpdateSubresource(ccb, 0, nullptr, sm_p, 0, 0);
+                  ctx->OMSetRenderTargets(2, d_rtvs, nullptr);
+                  ctx->PSSetShaderResources(0, 2, d_srvs);
+                  ctx->Draw(4, 0);
+                  ctx->PSSetShaderResources(0, 2, no_srvs10);
+                  src = dst;
+               }
+               ctx->OMSetRenderTargets(0, nullptr, nullptr);
+               state.chara_gi_slot = src;
+               state.chara_gi_valid = true;
+            }
+         }
          gstack.Restore(ctx);
       }
 
@@ -3236,7 +3421,7 @@ namespace DXRPasses
 
       DrawStateStack<DrawStateStackType::Compute> cstack;
       cstack.Cache(ctx, device_data.uav_max_count);
-      PackHalfResInputs(ctx, state, cs_pack_ds.get(), *tex, wsrvs[0].get(), ao_state.depth.stencil.get(), wsrvs[3].get(), wsrvs[2].get());
+      PackHalfResInputs(ctx, state, cs_pack_ds.get(), *tex, wsrvs[0].get(), ao_state.depth.stencil.get(), wsrvs[3].get(), wsrvs[2].get(), wsrvs[1].get());
       cstack.Restore(ctx);
       state.water_gbuf_copied_this_frame = true;
    }
@@ -3396,7 +3581,8 @@ namespace DXRPasses
             cstack.Restore(ctx);
             (*original_draw)();
          }
-         float refl_params[44] = { 1.f / float((std::max)(rlr_w, 1u)), 1.f / float((std::max)(rlr_h, 1u)), refl_strength, split_screen_ab ? 1.f : 0.f };
+         const float hdr_refl_ceiling = (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR && cb_luma_global_settings.GameSettings.HDRHighlights > 0.f) ? 3.5f : 0.45f;
+         float refl_params[44] = { 1.f / float((std::max)(rlr_w, 1u)), 1.f / float((std::max)(rlr_h, 1u)), refl_strength, split_screen_ab ? 1.f : 0.f, hdr_refl_ceiling };
          ctx->UpdateSubresource(state.apply_cb.get(), 0, nullptr, refl_params, 0, 0);
          ID3D11Buffer* acb = state.apply_cb.get();
          ID3D11RenderTargetView* rt = rlr_rtv.get();
@@ -3706,6 +3892,7 @@ namespace DXRPasses
       state.seen_water_gb_this_frame = false;
       state.water_gbuf_copied_this_frame = false;
       state.refl_done_this_frame = false;
+      state.chara_gi_valid = false;
       if (had_scene)
       {
          state.post_vfx_copied_prev_frame = state.post_vfx_copied_this_frame;

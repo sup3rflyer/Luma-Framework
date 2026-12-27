@@ -16,6 +16,7 @@ namespace CharacterShading
    constexpr uint32_t heightfog_a_hash = 0xF6D20502, heightfog_b_hash = 0xFCBACB51;
    constexpr float outline_fog_blend = 0.50f; // 50% scene height-fog & atmospheric scattering on distant cel outlines
    constexpr uint32_t faded_outline_key = 0x00000001; // The second version of "outline_hash"
+   constexpr uint32_t cloth_rim_key = 0x00000002, skin_rim_key = 0x00000003; // RampByPixel + TameBacklitRim variants of cloth_hash / skin_hash
    constexpr uint32_t cloth_ramp_slot = 0, skin_ramp_slot = 4;
    constexpr UINT cloth_normal_slot = 4; // And gloss. Skin has none
    constexpr UINT coordinate_slot = 22, ramp_settings_slot = 2, outline_settings_slot = 11; // Free in the game's shaders
@@ -26,6 +27,7 @@ namespace CharacterShading
    inline bool soft_skin_edges = true;
    inline bool smooth_toon_edges = true;
    inline bool limit_hair_glints = true;
+   inline bool tame_character_rim = true;
    inline bool continuous_outlines = true;
    inline bool steady_outlines = true;
    inline bool outline_fog_blend_enabled = true;
@@ -57,11 +59,12 @@ namespace CharacterShading
    // Entries of these are never changed or removed
    inline std::shared_mutex code_mutex;
    inline std::unordered_map<uint32_t, std::vector<uint8_t>> patched_code;
-   inline std::unordered_map<uint32_t, std::vector<uint8_t>> hair_shadow_code; // Hair shaders with BOTH Yuzu/HairLimit AND 4K ForwardShadow redirect
+   inline std::unordered_map<uint32_t, std::vector<uint8_t>> rim_tamed_code;   // Deferred character _dsgb ALR+RampRim & standalone cloth/skin backlit rim
+   inline std::unordered_map<uint32_t, std::vector<uint8_t>> hair_shadow_code; // Hair shaders with BOTH HairLimit AND 4K ForwardShadow redirect + CharaGI + BacklitRim
    inline std::unordered_map<uint32_t, HairSplitCode> hair_split_code;          // Hair shaders split into opaque (depth-write) & sheer (read-only depth) for DoF
 
    // Patched, but not created on the device yet, see "WarmupPendingShaders()". The lowest key goes first: those that the current settings need, then by kind and hash
-   enum class PendingKind : uint32_t { Pixel, Vertex, HairShadow, HairSplit /* + variant */ };
+   enum class PendingKind : uint32_t { Pixel, Vertex, HairShadow, RimTamed, HairSplit /* + variant */ };
    inline std::mutex pending_mutex;
    inline std::set<uint64_t> pending_shaders;
    inline std::atomic<uint32_t> frame_shaders_created = 0;
@@ -106,6 +109,7 @@ namespace CharacterShading
       // The thread that records the draws and the one that presents both use these. Null if the driver rejected it. Entries are never replaced or removed, so the shaders can be used without the lock
       std::shared_mutex shader_mutex;
       std::unordered_map<uint64_t, com_ptr<ID3D11PixelShader>> pixel_shaders;
+      std::unordered_map<uint64_t, com_ptr<ID3D11PixelShader>> rim_tamed_shaders;
       std::unordered_map<uint64_t, com_ptr<ID3D11PixelShader>> hair_shadow_shaders;
       std::unordered_map<uint64_t, com_ptr<ID3D11PixelShader>> hair_split_shaders; // Variant in the upper half of the key
       std::unordered_map<uint64_t, com_ptr<ID3D11VertexShader>> vertex_shaders;
@@ -143,7 +147,31 @@ namespace CharacterShading
       // Per-frame cached native outline shader lookups (cleared in ResetFrameOnRecordThread so live reload works)
       com_ptr<ID3D11PixelShader> cached_fog_opaque, cached_fog_faded;
       bool cached_outline_checked = false, cached_outline_blend_ready = false;
+      bool lines_blended_this_frame = false;
    };
+
+   struct BlendedLines
+   {
+      ID3D11ShaderResourceView* depth = nullptr;
+      ID3D11ShaderResourceView* stencil = nullptr;
+      ID3D11ShaderResourceView* color = nullptr;
+      UINT width = 0;
+      UINT height = 0;
+      bool has_stencil = false;
+   };
+
+   inline BlendedLines GetBlendedLines(const DeviceState& state)
+   {
+      if (!state.lines_blended_this_frame || !state.line_depth_srv || !state.lines.srv) return {};
+      return {
+         state.line_depth_srv.get(),
+         state.line_depth_has_stencil ? state.line_stencil_srv.get() : nullptr,
+         state.lines.srv.get(),
+         UINT(state.outline_size[0] + 0.5f),
+         UINT(state.outline_size[1] + 0.5f),
+         state.line_depth_has_stencil && state.line_stencil_srv != nullptr
+      };
+   }
 
    inline void RegisterShaders()
    {
@@ -165,6 +193,9 @@ namespace CharacterShading
       const uint32_t* const tokens = reinterpret_cast<const uint32_t*>(code);
       const size_t count = size / sizeof(uint32_t);
       CharacterPatches::Tokens patched;
+      CharacterPatches::RdefInfo rdef;
+      const bool has_rdef = (type == reshade::api::pipeline_subobject_type::pixel_shader) && CharacterPatches::ParseRdef(shader_object, shader_object_size, rdef);
+      const auto build = [&](const CharacterPatches::Tokens& program) { return program.empty() ? std::vector<uint8_t>() : Patch::BuildPatchedContainer(shader_object, shader_object_size, size_t(code - shader_object), program.data(), program.size() * sizeof(uint32_t)); };
       if (type == reshade::api::pipeline_subobject_type::vertex_shader && Contains(outline_vertex_hashes, shader_hash)) patched = CharacterPatches::OutlineVertex(tokens, count);
       else if (type != reshade::api::pipeline_subobject_type::pixel_shader) return;
       else if (shader_hash == cloth_hash) patched = CharacterPatches::RampByPixel(tokens, count, cloth_ramp_slot);
@@ -172,13 +203,34 @@ namespace CharacterShading
       else if (shader_hash == outline_hash) patched = CharacterPatches::OutlinePixel(tokens, count, false);
       else if (Contains(hair_hashes, shader_hash))
       {
-         CharacterPatches::RdefInfo rdef;
-         CharacterPatches::ParseRdef(shader_object, shader_object_size, rdef);
-         patched = CharacterPatches::HairLimit(tokens, count, hair_knee, hair_top, rdef.bspec_reg, rdef.vhdif_reg, rdef.v2nd_reg);
+         patched = CharacterPatches::HairLimit(tokens, count, hair_knee, hair_top);
       }
-      else return;
-      const auto build = [&](const CharacterPatches::Tokens& program) { return program.empty() ? std::vector<uint8_t>() : Patch::BuildPatchedContainer(shader_object, shader_object_size, size_t(code - shader_object), program.data(), program.size() * sizeof(uint32_t)); };
-      std::vector<uint8_t> object = build(patched), faded, hair_with_shadows;
+      else
+      {
+         // Deferred character _dsgb shaders (ALR + RampRim colored-oil rim taming, toggled via PS swap)
+         if (has_rdef && rdef.vsmof_reg < 0 && !Shadows::IsStageGBuffer(shader_hash, shader_object, shader_object_size)
+             && (rdef.alr_reg >= 0 || (rdef.ramp_rim_reg >= 0 && rdef.ramp_rim_thres_reg >= 0)))
+         {
+            const auto rim_tok = CharacterPatches::TameAlrAndRampRim(tokens, count, rdef.alr_reg, rdef.ramp_rim_reg, rdef.ramp_rim_thres_reg, rdef.ramp_rim_thres_comp);
+            std::vector<uint8_t> rim_obj = build(rim_tok);
+            if (!rim_obj.empty())
+            {
+               {
+                  const std::unique_lock lock(code_mutex);
+                  if (rim_tamed_code.emplace(shader_hash, std::move(rim_obj)).second) patched_shaders++;
+               }
+               const std::lock_guard lock(pending_mutex);
+               pending_shaders.insert(PendingKey(PendingKind::RimTamed, shader_hash, tame_character_rim));
+            }
+         }
+         return;
+      }
+      std::vector<uint8_t> object = build(patched), faded, hair_with_shadows, ramp_with_rim, standalone_rim;
+      if ((shader_hash == cloth_hash || shader_hash == skin_hash) && has_rdef && rdef.crim_reg >= 0)
+      {
+         if (!patched.empty()) ramp_with_rim = build(CharacterPatches::TameBacklitRim(patched.data(), patched.size(), rdef.crim_reg));
+         standalone_rim = build(CharacterPatches::TameBacklitRim(tokens, count, rdef.crim_reg));
+      }
       HairSplitCode hair_split;
       if (shader_hash == outline_hash) faded = build(CharacterPatches::OutlinePixel(tokens, count, true));
       if (Contains(hair_hashes, shader_hash))
@@ -196,9 +248,28 @@ namespace CharacterShading
          uint8_t fs = 2, cc = 4;
          if (Shadows::ReflectForwardShadow(shader_object, shader_object_size, vsmof, scsmd, scsm2d, fs, cc))
          {
+            auto chain_hair_extras = [&](CharacterPatches::Tokens& prog) {
+               if (prog.empty() || !has_rdef) return;
+               if (rdef.amb_lit_reg >= 0 && rdef.amb_dif_slot >= 0)
+               {
+                  auto gi_tok = CharacterPatches::InjectForwardCharaGI(prog.data(), prog.size(), rdef.amb_lit_reg, rdef.amb_dif_slot, Shadows::forward_cb_slot, Shadows::chara_gi_tex_slot, Shadows::chara_dir_tex_slot);
+                  if (!gi_tok.empty()) prog = std::move(gi_tok);
+               }
+               if (rdef.crim_reg >= 0)
+               {
+                  auto rim_tok = CharacterPatches::TameBacklitRim(prog.data(), prog.size(), rdef.crim_reg, Shadows::forward_cb_slot, 20u, 3u);
+                  if (!rim_tok.empty()) prog = std::move(rim_tok);
+               }
+               if (rdef.vamb_param_reg >= 0 && rdef.vamb_spc_wgt_reg >= 0 && rdef.vamb_spc_scl_reg >= 0)
+               {
+                  auto hair_tok = CharacterPatches::RefineHairSpecular(prog.data(), prog.size(), rdef.vamb_param_reg, rdef.vamb_spc_wgt_reg, rdef.vamb_spc_scl_reg, Shadows::forward_cb_slot, 20u, 3u);
+                  if (!hair_tok.empty()) prog = std::move(hair_tok);
+               }
+            };
             if (!patched.empty())
             {
-               const auto combined = CharacterPatches::RedirectForwardShadows(patched.data(), patched.size(), vsmof, scsmd, scsm2d, Shadows::forward_cb_slot);
+               auto combined = CharacterPatches::RedirectForwardShadows(patched.data(), patched.size(), vsmof, scsmd, scsm2d, Shadows::forward_cb_slot);
+               chain_hair_extras(combined);
                if (!combined.empty())
                {
                   hair_with_shadows = build(combined);
@@ -206,7 +277,8 @@ namespace CharacterShading
                   hair_split.sheer_shadow = build(CharacterPatches::AlphaSplit(combined.data(), combined.size(), hair_alpha_threshold, false, hair_near_alpha_threshold, hair_near_cb_slot));
                }
             }
-            const auto raw_combined = CharacterPatches::RedirectForwardShadows(tokens, count, vsmof, scsmd, scsm2d, Shadows::forward_cb_slot);
+            auto raw_combined = CharacterPatches::RedirectForwardShadows(tokens, count, vsmof, scsmd, scsm2d, Shadows::forward_cb_slot);
+            chain_hair_extras(raw_combined);
             if (!raw_combined.empty())
             {
                hair_split.raw_opaque_shadow = build(CharacterPatches::AlphaSplit(raw_combined.data(), raw_combined.size(), hair_alpha_threshold, true, hair_near_alpha_threshold, hair_near_cb_slot));
@@ -224,6 +296,8 @@ namespace CharacterShading
       std::vector<uint64_t> pending;
       if (type == reshade::api::pipeline_subobject_type::vertex_shader) pending.push_back(PendingKey(PendingKind::Vertex, shader_hash, true));
       else if (shader_hash != outline_hash && (!is_hair || limit_hair_glints)) pending.push_back(PendingKey(PendingKind::Pixel, shader_hash, true)); // Fallback outline PS and alternate-setting variants compile on demand
+      if (!ramp_with_rim.empty()) pending.push_back(PendingKey(PendingKind::Pixel, shader_hash == skin_hash ? skin_rim_key : cloth_rim_key, tame_character_rim));
+      if (!standalone_rim.empty()) pending.push_back(PendingKey(PendingKind::RimTamed, shader_hash, false));
       if (!hair_with_shadows.empty() && limit_hair_glints) pending.push_back(PendingKey(PendingKind::HairShadow, shader_hash, true));
       if (has_split)
          for (uint32_t variant = 0; variant < std::size(hair_split_variants); variant++)
@@ -233,6 +307,8 @@ namespace CharacterShading
          const std::unique_lock lock(code_mutex);
          if (patched_code.emplace(shader_hash, std::move(object)).second) patched_shaders++;
          if (!faded.empty()) patched_code.emplace(faded_outline_key, std::move(faded));
+         if (!ramp_with_rim.empty()) patched_code.emplace(shader_hash == skin_hash ? skin_rim_key : cloth_rim_key, std::move(ramp_with_rim));
+         if (!standalone_rim.empty()) rim_tamed_code.emplace(shader_hash, std::move(standalone_rim));
          if (!hair_with_shadows.empty()) hair_shadow_code.emplace(shader_hash, std::move(hair_with_shadows));
          if (has_split) hair_split_code.emplace(shader_hash, std::move(hair_split));
       }
@@ -272,6 +348,11 @@ namespace CharacterShading
    inline ID3D11PixelShader* GetPixelShader(ID3D11Device* device, DeviceState& state, uint32_t shader_hash, bool* created = nullptr)
    {
       return GetPatched(state, state.pixel_shaders, shader_hash, [&] { return FindCode(patched_code, shader_hash); },
+         [&](const std::vector<uint8_t>& code, ID3D11PixelShader** shader) { return device->CreatePixelShader(code.data(), code.size(), nullptr, shader); }, created);
+   }
+   inline ID3D11PixelShader* GetRimTamedPixelShader(ID3D11Device* device, DeviceState& state, uint32_t shader_hash, bool* created = nullptr)
+   {
+      return GetPatched(state, state.rim_tamed_shaders, shader_hash, [&] { return FindCode(rim_tamed_code, shader_hash); },
          [&](const std::vector<uint8_t>& code, ID3D11PixelShader** shader) { return device->CreatePixelShader(code.data(), code.size(), nullptr, shader); }, created);
    }
    inline ID3D11PixelShader* GetHairShadowPixelShader(ID3D11Device* device, DeviceState& state, uint32_t shader_hash, bool* created = nullptr)
@@ -314,6 +395,7 @@ namespace CharacterShading
          if (kind == uint32_t(PendingKind::Pixel)) GetPixelShader(device, state, shader_hash, &created);
          else if (kind == uint32_t(PendingKind::Vertex)) GetVertexShader(device, state, shader_hash, &created);
          else if (kind == uint32_t(PendingKind::HairShadow)) GetHairShadowPixelShader(device, state, shader_hash, &created);
+         else if (kind == uint32_t(PendingKind::RimTamed)) GetRimTamedPixelShader(device, state, shader_hash, &created);
          else GetHairSplitPixelShader(device, state, shader_hash, kind - uint32_t(PendingKind::HairSplit), &created);
          if (created) count++;
       }
@@ -565,6 +647,7 @@ namespace CharacterShading
       if (orig_gs) context->GSSetShader(orig_gs.get(), nullptr, 0);
       original.Restore(context);
       if (compute) original_compute.Restore(context);
+      state.lines_blended_this_frame = true;
       line_blends++;
    }
 
@@ -631,6 +714,7 @@ namespace CharacterShading
       state.cached_fog_faded = nullptr;
       state.cached_outline_checked = false;
       state.cached_outline_blend_ready = false;
+      state.lines_blended_this_frame = false;
    }
 
    inline void OnPresent(DeviceState& state)
@@ -641,18 +725,26 @@ namespace CharacterShading
    // Changes the state of a draw as long as it exists
    struct Scope
    {
-      Scope(ID3D11Device* device, ID3D11DeviceContext* new_context, const DeviceData& device_data, DeviceState& state, const ShaderHashesList<OneShaderPerPipeline>& hashes, std::function<void()>* original_draw, bool use_shadow_hair = false, float jitter_x = 0.f, float jitter_y = 0.f)
+      Scope(ID3D11Device* device, ID3D11DeviceContext* new_context, const DeviceData& device_data, DeviceState& state, const ShaderHashesList<OneShaderPerPipeline>& hashes, std::function<void()>* original_draw, bool use_shadow_hair = false, float jitter_x = 0.f, float jitter_y = 0.f, bool allow_steady = true)
       {
          const uint32_t shader_hash = uint32_t(hashes.pixel_shaders[0]);
          if (shader_hash == cloth_hash || shader_hash == skin_hash)
          {
             const bool skin = shader_hash == skin_hash;
             if (smooth_toon_edges || (skin && soft_skin_edges)) BlendLight(device, new_context, device_data, state, skin, original_draw);
+            else if (tame_character_rim)
+            {
+               if (ID3D11PixelShader* const shader = GetRimTamedPixelShader(device, state, shader_hash))
+               {
+                  Begin(new_context);
+                  context->PSSetShader(shader, nullptr, 0);
+               }
+            }
          }
          else if (shader_hash == outline_hash)
          {
             if (continuous_outlines || steady_outlines || outline_fog_blend_enabled)
-               KeepOutline(device, new_context, device_data, state, uint32_t(hashes.vertex_shaders[0]), original_draw, jitter_x, jitter_y);
+               KeepOutline(device, new_context, device_data, state, uint32_t(hashes.vertex_shaders[0]), original_draw, jitter_x, jitter_y, allow_steady);
          }
          else if (limit_hair_glints && Contains(hair_hashes, shader_hash))
          {
@@ -661,6 +753,14 @@ namespace CharacterShading
             Begin(new_context);
             context->PSSetShader(shader, nullptr, 0);
             hair_draws++;
+         }
+         else if (tame_character_rim)
+         {
+            if (ID3D11PixelShader* const shader = GetRimTamedPixelShader(device, state, shader_hash))
+            {
+               Begin(new_context);
+               context->PSSetShader(shader, nullptr, 0);
+            }
          }
       }
       ~Scope()
@@ -701,7 +801,7 @@ namespace CharacterShading
          context->PSGetShader(&pixel_shader, nullptr, nullptr);
       }
 
-      void KeepOutline(ID3D11Device* device, ID3D11DeviceContext* new_context, const DeviceData& device_data, DeviceState& state, uint32_t vertex_hash, std::function<void()>* original_draw, float jitter_x, float jitter_y)
+      void KeepOutline(ID3D11Device* device, ID3D11DeviceContext* new_context, const DeviceData& device_data, DeviceState& state, uint32_t vertex_hash, std::function<void()>* original_draw, float jitter_x, float jitter_y, bool allow_steady = true)
       {
          if (!Contains(outline_vertex_hashes, vertex_hash)) return;
          ID3D11VertexShader* const vertex = GetVertexShader(device, state, vertex_hash);
@@ -713,7 +813,7 @@ namespace CharacterShading
             state.cached_outline_blend_ready = FindPixelShader(device_data, CompileTimeStringHash("BR Outline Blend")) && FindVertexShader(device_data, CompileTimeStringHash("Copy VS"));
             state.cached_outline_checked = true;
          }
-         const bool want_steady = steady_outlines && state.cached_outline_blend_ready;
+         const bool want_steady = allow_steady && steady_outlines && state.cached_outline_blend_ready;
          const bool use_fog_hlsl = state.cached_fog_opaque && (!want_steady || state.cached_fog_faded);
          ID3D11PixelShader* const opaque = use_fog_hlsl ? state.cached_fog_opaque.get() : GetPixelShader(device, state, outline_hash);
          ID3D11PixelShader* const faded = want_steady ? (use_fog_hlsl ? state.cached_fog_faded.get() : GetPixelShader(device, state, faded_outline_key)) : nullptr;
@@ -870,7 +970,8 @@ namespace CharacterShading
       {
          const com_ptr<ID3D11PixelShader> amount = FindPixelShader(device_data, skin ? CompileTimeStringHash("BR Skin Light Amount") : CompileTimeStringHash("BR Cloth Light Amount"));
          const com_ptr<ID3D11PixelShader> color = FindPixelShader(device_data, skin ? CompileTimeStringHash("BR Skin Light Color") : CompileTimeStringHash("BR Cloth Light Color"));
-         ID3D11PixelShader* const patched = GetPixelShader(device, state, skin ? skin_hash : cloth_hash);
+         ID3D11PixelShader* patched = tame_character_rim ? GetPixelShader(device, state, skin ? skin_rim_key : cloth_rim_key) : nullptr;
+         if (!patched) patched = GetPixelShader(device, state, skin ? skin_hash : cloth_hash);
          const com_ptr<ID3D11PixelShader> gloss = skin ? com_ptr<ID3D11PixelShader>() : FindPixelShader(device_data, CompileTimeStringHash("BR Cloth Gloss"));
          if (!amount || !color || !patched || (!skin && !gloss)) return;
          com_array<ID3D11RenderTargetView, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> targets;

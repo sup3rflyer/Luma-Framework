@@ -64,7 +64,9 @@ namespace VideoHDR
 
    inline bool IsActive()
    {
-      return enabled && strength > 0.f && HDROutput::enabled && cb_luma_global_settings.DisplayMode == DisplayModeType::HDR;
+      if (!HDROutput::enabled || cb_luma_global_settings.DisplayMode != DisplayModeType::HDR) return false;
+      const bool needs_ui_scale = std::fabs(cb_luma_global_settings.ScenePaperWhite - cb_luma_global_settings.UIPaperWhite) > 0.5f;
+      return (enabled && strength > 0.f) || needs_ui_scale;
    }
 
    // The picture of a video: 8 bits, without mips, large, and filled from outside of the engine. All of the game's videos are 1920x1080
@@ -107,7 +109,7 @@ namespace VideoHDR
       }
       if (!state.settings)
       {
-         const CD3D11_BUFFER_DESC settings_desc(16, D3D11_BIND_CONSTANT_BUFFER);
+         const CD3D11_BUFFER_DESC settings_desc(32, D3D11_BIND_CONSTANT_BUFFER);
          if (FAILED(device->CreateBuffer(&settings_desc, nullptr, &state.settings))) return false;
       }
       if (!state.add)
@@ -238,9 +240,14 @@ namespace VideoHDR
          QueryPerformanceFrequency(&frequency);
          const float seconds = state.last_time.QuadPart ? float(double(now.QuadPart - state.last_time.QuadPart) / frequency.QuadPart) : 1000.f; // Starts anew after a pause or with another video
          state.last_time = now;
-         const float peak = (std::max)(cb_luma_global_settings.ScenePeakWhite / (std::max)(cb_luma_global_settings.ScenePaperWhite, 1.f) * 0.9f, 1.f);
-         const auto gain = [&](float value) { return (std::min)(1.f + (value - 1.f) * strength, peak); };
-         const float values[4] = { seconds, gain(small_gain), gain(large_gain), HDROutput::IsBlending(new_context) ? 0.f : 1.f };
+         const float scene_white = (std::max)(cb_luma_global_settings.ScenePaperWhite, 1.f);
+         const float ui_white = (std::max)(cb_luma_global_settings.UIPaperWhite, 1.f);
+         const float peak = (std::max)(cb_luma_global_settings.ScenePeakWhite / scene_white * 0.9f, 1.f);
+         const float itm_strength = enabled ? (std::max)(strength, 0.f) : 0.f;
+         const auto gain = [&](float value) { return (std::min)(1.f + (value - 1.f) * itm_strength, peak); };
+         const float scene_to_ui = scene_white / ui_white;
+         const float peak_scale = (std::max)(cb_luma_global_settings.ScenePeakWhite / ui_white * 0.9f, scene_to_ui);
+         const float values[8] = { seconds, gain(small_gain), gain(large_gain), HDROutput::IsBlending(new_context) ? 0.f : 1.f, scene_to_ui, peak_scale, 0.f, 0.f };
          new_context->UpdateSubresource(state.settings.get(), 0, nullptr, values, 0, 0);
 
          DrawStateStack<DrawStateStackType::Compute> compute_state;

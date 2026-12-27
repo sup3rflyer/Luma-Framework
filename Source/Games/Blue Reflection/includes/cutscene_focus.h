@@ -58,6 +58,7 @@ namespace CutsceneFocus
    inline std::atomic<uint32_t> gpu_dispatches = 0, gpu_reads = 0;
    inline std::atomic<float> near_cm = 0.f, far_cm = 0.f;
    inline std::atomic<float> near_blur_ndc_z = 0.f; // NDC depth below which foreground pixels have visible near-DoF blur (0 = none)
+   inline std::atomic<float> onscreen_char_center_cm = 0.f; // Midpoint depth (cm) of on-screen cutscene characters for near shadow tile centering (0 = none)
 
    inline float GetNearBlurNdcZ()
    {
@@ -76,9 +77,11 @@ namespace CutsceneFocus
    constexpr float kReferenceHeight = 1080.f;
    constexpr float kHeadHeight = 135.f;                          // Above the ground. The game has no cheap bone to read, its own balloons also use a fixed height
    constexpr float kLowestHead = 95.f, kHighestHead = 150.f;     // Sitting, and standing tall
-   constexpr float kScreenEdge = 0.92f, kMiddle = 0.65f;         // Of the half width
+   constexpr float kScreenEdge = 0.92f, kScreenEdgeY = 0.74f, kMiddle = 0.65f; // X edge + 2.35:1 letterbox Y edge
    constexpr float kNearest = 40.f, kFarthest = 5000.f;
    constexpr float kSharp = 1.5f;                                // Pixels at 1080p that still look sharp
+   constexpr float kMotivatedRackBlur = 2.2f;                    // Pixels at 1080p: only auto-rack to a new speaker when they are genuinely soft
+   constexpr int kAutoMaxRacks = 2;                              // Cap automatic ping-pong racks per shot unless an override sets otherwise
    constexpr float kLowestAperture = 0.15f;                      // Of the protection of the others
    constexpr float kRackTime = 0.14f;
 
@@ -109,15 +112,19 @@ namespace CutsceneFocus
       return names[size_t(source)];
    }
 
-   enum class FocusMode : uint8_t { Auto, CustomCm, Speaker, Center, Look };
+   enum class FocusMode : uint8_t { Auto, CustomCm, Speaker, Center, Look, Deep, Char, Lock };
    struct Override
    {
       std::string event;      // Like "ce02_040"
       int event_id = -1;      // Or the number, if there is no name
       int sequence = -1, shot = -1; // -1: any
+      int min_line = -1, max_line = -1; // Optional dialogue line range inside shot (shot:L, shot:L+, shot:L0-L1)
       FocusMode mode = FocusMode::Auto;
       float focus_cm = 0.f;
+      int char_id = -1;       // For FocusMode::Char
       float aperture = -1.f;  // Negative: as it would be without this
+      int max_racks = -1;     // >= 0: cap focus racks in this shot (-1 = default)
+      float rack_sec = -1.f;  // > 0: custom focus rack time constant in seconds (-1 = default kRackTime)
    };
 
    inline float Dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
@@ -164,12 +171,12 @@ namespace CutsceneFocus
             if (!std::isfinite(depth) || depth <= 1.f) continue;
             const float y = Dot(head, up) / (depth * tan_half_fov);
             if (best.id >= 0 && std::fabs(y) >= std::fabs(best.y)) continue;
-            // A standing head in the picture is the best guess, sitting only explains one that would be outside
-            if (best.id >= 0 && std::fabs(best.y) < kScreenEdge) break;
+            // A standing head inside the 2.35:1 visible frame is the best guess; sitting only explains one outside it
+            if (best.id >= 0 && std::fabs(best.y) < kScreenEdgeY) break;
             best = { characters[i].id, depth, Dot(head, right) / (depth * tan_half_fov * aspect), y, false };
          }
          if (best.id < 0) continue;
-         best.on_screen = std::fabs(best.x) < kScreenEdge && std::fabs(best.y) < kScreenEdge && best.depth > kNearest && best.depth < kFarthest;
+         best.on_screen = std::fabs(best.x) < kScreenEdge && std::fabs(best.y) < kScreenEdgeY && best.depth > kNearest && best.depth < kFarthest;
          out[written++] = best;
       }
       return written;
@@ -216,9 +223,10 @@ namespace CutsceneFocus
    {
       float value = 0.f, speed = 0.f;
       void Snap(float to) { value = to; speed = 0.f; }
-      void Follow(float to, float dt)
+      // Follows a value without ever overshooting, and without a jump of its speed. Exact for any time step
+      void Follow(float to, float dt, float rack_time = kRackTime)
       {
-         const float rate = 1.f / kRackTime, offset = value - to, push = speed + rate * offset, fade = std::exp(-rate * dt);
+         const float rate = 1.f / (std::max)(rack_time, 0.02f), offset = value - to, push = speed + rate * offset, fade = std::exp(-rate * dt);
          value = to + (offset + push * dt) * fade;
          speed = (speed - rate * push * dt) * fade;
       }
@@ -229,6 +237,7 @@ namespace CutsceneFocus
       Damped focus, aperture;    // The focus is the logarithm of the distance: a rack looks the same near and far
       bool has_focus = false;    // In this shot
       int focus_id = -1;         // Who has it
+      int racks_in_shot = 0;     // Focus transitions between distinct subjects in this shot
       Source source = Source::None;
       bool has_camera = false;
       uint32_t cut_serial = 0, cuts = 0;
@@ -239,6 +248,7 @@ namespace CutsceneFocus
          has_focus = false;
          has_camera = false;
          focus_id = -1;
+         racks_in_shot = 0;
          source = Source::None;
       }
 
@@ -300,6 +310,19 @@ namespace CutsceneFocus
       return best;
    }
 
+   // Give unobstructed solo / intimate close-ups shallower painterly bokeh (0.58-0.72 at strength 1.0) while keeping wide/multi-subject shots balanced
+   inline float CloseupBokehScale(float base_aperture, float goal, float tan_half_fov, const Projected* list, int count, int focus_id)
+   {
+      if (focus_id < 0 || goal <= 1.f || tan_half_fov <= 1e-4f) return base_aperture;
+      for (int i = 0; i < count; i++)
+         if (list[i].on_screen && list[i].id != focus_id && std::fabs(list[i].x) < kMiddle)
+            return base_aperture;
+      const float frame_h_cm = 2.f * goal * tan_half_fov;
+      if (frame_h_cm >= 120.f) return base_aperture;
+      const float t = std::clamp((120.f - frame_h_cm) / 55.f, 0.f, 1.f); // 0 at >=120 cm (medium/wide), 1 at <=65 cm (tight close-up)
+      return (std::min)(base_aperture * (1.f + 0.55f * t), 0.72f);
+   }
+
    // Stops down until everybody else in the middle of the picture is sharp enough. A shoulder at the edge may blur
    inline float ProtectOthers(float wanted, float lowest, float focus, float tan_half_fov, const Projected* list, int count, int focus_id)
    {
@@ -329,6 +352,7 @@ namespace CutsceneFocus
             s.cuts++;
             s.has_focus = false;
             s.focus_id = -1;
+            s.racks_in_shot = 0;
             s.source = Source::None;
          }
          const FocusMode mode = in.change ? in.change->mode : FocusMode::Auto;
@@ -338,18 +362,99 @@ namespace CutsceneFocus
          const int count = Project(in.camera, tan_half_fov, in.characters, in.character_count, people);
 
          float goal = 0.f;
+         float deep_aperture = -1.f;
+         const int max_racks = (in.change && in.change->max_racks >= 0) ? in.change->max_racks
+                             : (mode == FocusMode::Lock ? 0 : (mode == FocusMode::Speaker ? 999 : kAutoMaxRacks));
          if (mode == FocusMode::CustomCm) goal = in.change->focus_cm;
          else if (keep_native) goal = in.native_focus;
+         else if (mode == FocusMode::Deep)
+         {
+            // Optical midpoint in 1/depth space across all central on-screen subjects so every subject stays equally sharp
+            float d_min = 1e9f, d_max = 0.f;
+            int central = 0;
+            for (int i = 0; i < count; i++)
+            {
+               if (!people[i].on_screen || std::fabs(people[i].x) >= kScreenEdge) continue;
+               if (std::fabs(people[i].x) < kMiddle)
+               {
+                  d_min = (std::min)(d_min, people[i].depth);
+                  d_max = (std::max)(d_max, people[i].depth);
+                  central++;
+               }
+            }
+            if (central == 0)
+            {
+               for (int i = 0; i < count; i++)
+               {
+                  if (!people[i].on_screen) continue;
+                  d_min = (std::min)(d_min, people[i].depth);
+                  d_max = (std::max)(d_max, people[i].depth);
+                  central++;
+               }
+            }
+            if (central > 0 && d_max > 1.f)
+            {
+               goal = (2.f * d_min * d_max) / (d_min + d_max);
+               const float base_ap = LensAperture(in.fov * 57.29578f) * std::clamp(in.strength, 0.f, 2.f);
+               const float per_ap = (std::max)(Blur(goal, 1.f, tan_half_fov, d_min), Blur(goal, 1.f, tan_half_fov, d_max));
+               deep_aperture = (per_ap > 1e-4f && per_ap * base_ap > kSharp) ? (kSharp / per_ap) : base_ap;
+               s.focus_id = -1;
+               s.source = Source::Override;
+            }
+         }
+         else if (mode == FocusMode::Char)
+         {
+            if (const Projected* target = FindId(people, count, in.change->char_id))
+            {
+               goal = target->depth;
+               s.focus_id = target->id;
+               s.source = Source::Override;
+            }
+         }
          else
          {
-            const Projected* target = mode == FocusMode::Center ? nullptr : FindId(people, count, in.speaker);
-            Source source = Source::Speaker;
-            if (!target && s.focus_id >= 0) // Between two lines, and while somebody outside of the picture speaks
+            const Projected* current_subj = s.focus_id >= 0 ? FindId(people, count, s.focus_id) : nullptr;
+            const Projected* speaker_subj = (mode == FocusMode::Center || (mode == FocusMode::Lock && s.has_focus)) ? nullptr : FindId(people, count, in.speaker);
+            const Projected* target = nullptr;
+            Source source = s.source;
+            if (speaker_subj)
             {
-               target = FindId(people, count, s.focus_id);
+               if (!s.has_focus || speaker_subj->id == s.focus_id || !current_subj)
+               {
+                  target = speaker_subj;
+                  source = Source::Speaker;
+               }
+               else
+               {
+                  // Rack only when motivated: honor rack cap, skip edge shoulders, and don't ping-pong when the new speaker is already sharp
+                  bool allow_rack = s.racks_in_shot < max_racks;
+                  if (allow_rack && mode == FocusMode::Auto)
+                  {
+                     const float cur_focus = std::exp(s.focus.value);
+                     const float cur_ap = (std::max)(s.aperture.value, kLowestAperture);
+                     const float spk_blur = Blur(cur_focus, cur_ap, tan_half_fov, speaker_subj->depth);
+                     allow_rack = std::fabs(speaker_subj->x) < 0.80f && spk_blur > kMotivatedRackBlur;
+                  }
+                  if (allow_rack)
+                  {
+                     s.racks_in_shot++;
+                     target = speaker_subj;
+                     source = Source::Speaker;
+                  }
+                  else
+                  {
+                     target = current_subj;
+                     source = s.source;
+                  }
+               }
+            }
+            if (!target && current_subj)
+            {
+               target = current_subj;
                source = s.source;
             }
-            if (!target && mode == FocusMode::Auto && in.trust_look)
+            const bool dummy_native_focus = !in.graded && std::fabs(in.native_focus - 500.f) < 2.5f;
+            if (!target && (mode == FocusMode::Auto || mode == FocusMode::Lock) && in.trust_look && !dummy_native_focus)
             {
                target = FindLookedAt(people, count, in.native_focus);
                source = Source::LookCharacter;
@@ -379,15 +484,18 @@ namespace CutsceneFocus
          if (goal > 0.f)
          {
             float aperture;
-            const bool authored_aperture = in.graded && in.change->aperture < 0.f;
+            const bool authored_aperture = in.graded && (!in.change || in.change->aperture < 0.f) && mode != FocusMode::Deep;
             if (authored_aperture) aperture = in.native_aperture;
             else if (in.change && in.change->aperture >= 0.f) aperture = in.change->aperture;
+            else if (deep_aperture >= 0.f) aperture = deep_aperture;
             else
             {
                const float amount = std::clamp(in.strength, 0.f, 2.f);
-               aperture = ProtectOthers(LensAperture(in.fov * 57.29578f) * amount, kLowestAperture * (std::min)(amount, 1.f), goal, tan_half_fov, people, count, s.focus_id);
+               const float base_ap = CloseupBokehScale(LensAperture(in.fov * 57.29578f), goal, tan_half_fov, people, count, s.focus_id) * amount;
+               aperture = ProtectOthers(base_ap, kLowestAperture * (std::min)(amount, 1.f), goal, tan_half_fov, people, count, s.focus_id);
             }
             const float distance = std::log(goal);
+            const float rack_time = (in.change && in.change->rack_sec > 0.f) ? in.change->rack_sec : kRackTime;
             if (!s.has_focus)
             {
                s.focus.Snap(distance);
@@ -397,8 +505,8 @@ namespace CutsceneFocus
             else
             {
                const float dt = std::clamp(in.dt, 0.f, 0.1f);
-               s.focus.Follow(distance, dt);
-               s.aperture.Follow(aperture, dt);
+               s.focus.Follow(distance, dt, rack_time);
+               s.aperture.Follow(aperture, dt, rack_time);
             }
             // What the artists animate has its own timing
             out.focus = keep_native && in.graded ? in.native_focus : std::exp(s.focus.value);
@@ -459,13 +567,14 @@ namespace CutsceneFocus
       return list;
    }
 
-   // One change per line, "#" starts a comment:  event sequence shot focus aperture
+   // One change per line, "#" starts a comment:  event sequence shot[:line|line+|l0-l1] focus aperture [racks=N] [rack_ms=M]
    //    event: name (ce02_040) or number.  sequence, shot: number, or * for all. Both are in the status of DevIPC, shots count from 0 in every event
-   //    focus: auto, speaker, center, look (the game's), or a distance in cm.  aperture: auto, or a number (0 is no blur)
+   //    focus: auto, speaker, center, look (the game's), deep (all subjects sharp), lock (hold initial subject), char:<id>, or a distance in cm
+   //    aperture: auto, or a number (0 is no blur).  optional extras: racks=0|1|2, rack_ms=140..1000
    inline bool ParseOverride(std::string line, Override& out)
    {
       if (const size_t comment = line.find('#'); comment != line.npos) line.resize(comment);
-      std::string words[6];
+      std::string words[8];
       int count = 0;
       for (size_t i = 0; i < line.size();)
       {
@@ -474,15 +583,15 @@ namespace CutsceneFocus
          const size_t start = i;
          while (i < line.size() && !blank(line[i])) i++;
          if (i == start) continue;
-         if (count == 6) return false;
+         if (count == 8) return false;
          words[count++] = line.substr(start, i - start);
       }
-      if (count != 5) return false;
+      if (count < 5) return false;
       const auto number = [](const std::string& word, float& value)
       {
          char* end = nullptr;
          value = std::strtof(word.c_str(), &end);
-         return end == word.c_str() + word.size() && std::isfinite(value);
+         return !word.empty() && end == word.c_str() + word.size() && std::isfinite(value);
       };
       const auto index = [&](const std::string& word, int& value)
       {
@@ -492,22 +601,70 @@ namespace CutsceneFocus
          value = int(v);
          return true;
       };
-      for (std::string& word : words)
-         for (char& c : word) c = c >= 'A' && c <= 'Z' ? char(c + 32) : c;
+      for (int i = 0; i < count; i++)
+         for (char& c : words[i]) c = c >= 'A' && c <= 'Z' ? char(c + 32) : c;
       out = {};
       float v;
       if (number(words[0], v)) { if (!index(words[0], out.event_id) || out.event_id < 0) return false; }
       else out.event = ShortEventName(words[0]);
-      if (!index(words[1], out.sequence) || !index(words[2], out.shot)) return false;
+      if (!index(words[1], out.sequence)) return false;
+      if (const size_t colon = words[2].find(':'); colon != std::string::npos)
+      {
+         if (!index(words[2].substr(0, colon), out.shot)) return false;
+         const std::string ls = words[2].substr(colon + 1);
+         if (ls.empty()) return false;
+         if (ls.back() == '+')
+         {
+            if (!index(ls.substr(0, ls.size() - 1), out.min_line) || out.min_line < 0) return false;
+            out.max_line = -1;
+         }
+         else if (const size_t dash = ls.find('-'); dash != std::string::npos)
+         {
+            if (!index(ls.substr(0, dash), out.min_line) || !index(ls.substr(dash + 1), out.max_line) || out.min_line < 0 || out.max_line < out.min_line) return false;
+         }
+         else
+         {
+            if (!index(ls, out.min_line) || out.min_line < 0) return false;
+            out.max_line = out.min_line;
+         }
+      }
+      else if (!index(words[2], out.shot)) return false;
+
       if (words[3] == "auto") out.mode = FocusMode::Auto;
       else if (words[3] == "speaker") out.mode = FocusMode::Speaker;
       else if (words[3] == "center") out.mode = FocusMode::Center;
       else if (words[3] == "look") out.mode = FocusMode::Look;
+      else if (words[3] == "deep") out.mode = FocusMode::Deep;
+      else if (words[3] == "lock") out.mode = FocusMode::Lock;
+      else if (words[3].rfind("char:", 0) == 0)
+      {
+         int cid = -1;
+         if (!index(words[3].substr(5), cid) || cid < 0 || cid > 0x332) return false;
+         out.mode = FocusMode::Char;
+         out.char_id = cid;
+      }
       else if (number(words[3], v) && v >= 1.f && v <= 100000.f) { out.mode = FocusMode::CustomCm; out.focus_cm = v; }
       else return false;
+
       if (words[4] == "auto") out.aperture = -1.f;
       else if (number(words[4], v) && v <= 20.f) out.aperture = v < 0.f ? -1.f : v;
       else return false;
+
+      for (int i = 5; i < count; i++)
+      {
+         if (words[i].rfind("racks=", 0) == 0)
+         {
+            int mr = -1;
+            if (!index(words[i].substr(6), mr) || mr < 0 || mr > 100) return false;
+            out.max_racks = mr;
+         }
+         else if (words[i].rfind("rack_ms=", 0) == 0)
+         {
+            if (!number(words[i].substr(8), v) || v < 20.f || v > 5000.f) return false;
+            out.rack_sec = v * 0.001f;
+         }
+         else return false;
+      }
       return true;
    }
 
@@ -527,8 +684,8 @@ namespace CutsceneFocus
       return list;
    }
 
-   // The one that names the most: a shot counts more than a sequence. Of two that are equal, the later one
-   inline const Override* FindOverride(const std::vector<Override>& list, std::string_view event, int event_id, int sequence, int shot)
+   // The one that names the most: line range > shot > sequence. Of two that are equal, the later one
+   inline const Override* FindOverride(const std::vector<Override>& list, std::string_view event, int event_id, int sequence, int shot, int line = -1)
    {
       const Override* best = nullptr;
       int best_rank = -1;
@@ -536,13 +693,24 @@ namespace CutsceneFocus
       {
          if (change.event.empty() ? change.event_id != event_id : change.event != event) continue;
          if ((change.sequence >= 0 && change.sequence != sequence) || (change.shot >= 0 && change.shot != shot)) continue;
-         const int rank = (change.shot >= 0 ? 2 : 0) + (change.sequence >= 0 ? 1 : 0);
+         if (change.min_line >= 0)
+         {
+            if (line < change.min_line) continue;
+            if (change.max_line >= 0 && line > change.max_line) continue;
+         }
+         const int rank = (change.min_line >= 0 ? (change.max_line >= 0 ? 8 : 4) : 0) + (change.shot >= 0 ? 2 : 0) + (change.sequence >= 0 ? 1 : 0);
          if (rank >= best_rank) { best_rank = rank; best = &change; }
       }
       return best;
    }
 
    // ------------------------------------------------------------------ The running game
+
+   struct TelemetryChar
+   {
+      int id = -1;
+      float x = 0.f, y = 0.f, depth = 0.f, blur_px = 0.f;
+   };
 
    struct TelemetrySnapshot
    {
@@ -556,11 +724,15 @@ namespace CutsceneFocus
       float applied_L = 0.f, applied_aperture = 0.f;
       const char* focus_source = "none";
       int focus_id = -1;
+      int racks_in_shot = 0;
       bool lut_hook_ok = false, event_hook_ok = false;
       uint32_t cut_count = 0;
       int char_count = 0;
       bool same_thread = false;     // The table is made by the thread of the game
       uint32_t override_count = 0, override_errors = 0;
+      float cam_eye[3] = {}, cam_look[3] = {};
+      bool has_cam = false;
+      std::vector<TelemetryChar> onscreen_chars;
    };
 
    constexpr int kEventCount = 0x6DE;
@@ -964,16 +1136,18 @@ namespace CutsceneFocus
       in.live_aperture = live_aperture.load(std::memory_order_relaxed);
       if (in_event)
       {
-         if (overrides) in.change = FindOverride(*overrides, name, g.event_id, g.sequence, g.shot);
-         if (!in.change) in.change = FindOverride(BuiltinOverrides(), name, g.event_id, g.sequence, g.shot);
+         if (overrides) in.change = FindOverride(*overrides, name, g.event_id, g.sequence, g.shot, g.line);
+         if (!in.change) in.change = FindOverride(BuiltinOverrides(), name, g.event_id, g.sequence, g.shot, g.line);
       }
       Output out;
+      int racks_in_shot = 0;
       {
          const std::lock_guard lock(s.solver_mutex);
          in.dt = SecondsSince(s.last_qpc);
          if (gpu_focus_cut.load(std::memory_order_acquire) == s.solver.cuts) in.gpu_focus = gpu_focus_cm.load(std::memory_order_relaxed);
          const uint32_t cuts = s.solver.cuts;
          out = Solve(s.solver, in);
+         racks_in_shot = s.solver.racks_in_shot;
          if (s.solver.cuts != cuts) cut_count.store(s.solver.cuts, std::memory_order_release);
       }
       want_gpu_focus.store(out.want_gpu, std::memory_order_release);
@@ -995,8 +1169,15 @@ namespace CutsceneFocus
       t.applied_aperture = out.aperture;
       t.focus_source = SourceName(out.source);
       t.focus_id = out.focus_id;
+      t.racks_in_shot = racks_in_shot;
       t.char_count = g.character_count;
       t.same_thread = same_thread;
+      t.has_cam = in.camera.valid;
+      if (in.camera.valid)
+      {
+         std::memcpy(t.cam_eye, in.camera.eye, sizeof(t.cam_eye));
+         std::memcpy(t.cam_look, in.camera.look, sizeof(t.cam_look));
+      }
       focus = out.focus;
       aperture = out.aperture;
       // Compute the exact NDC depth where near-field DoF reaches >= 0.65 px blur (at 1080p ref height):
@@ -1016,6 +1197,34 @@ namespace CutsceneFocus
          }
       }
       near_blur_ndc_z.store(z_near, std::memory_order_relaxed);
+      float char_center_cm = 0.f;
+      if (in_event && in.camera.valid && in.character_count > 0 && std::isfinite(fov) && fov > 0.02f && fov < 3.f)
+      {
+         Projected people[kMaxCharacters];
+         const int count = Project(in.camera, tan_half, in.characters, in.character_count, people);
+         float min_d = 1e9f;
+         for (int i = 0; i < count; i++)
+         {
+            if (people[i].on_screen && people[i].depth > 20.f && people[i].depth < 2500.f)
+               min_d = (std::min)(min_d, people[i].depth);
+            if (people[i].on_screen)
+            {
+               const float b = (aperture > 0.001f && focus > 1.f && tan_half > 1e-4f) ? Blur(focus, aperture, tan_half, people[i].depth) : 0.f;
+               t.onscreen_chars.push_back({ people[i].id, people[i].x, people[i].y, people[i].depth, b });
+            }
+         }
+         std::sort(t.onscreen_chars.begin(), t.onscreen_chars.end(), [](const TelemetryChar& a, const TelemetryChar& b) { return a.depth < b.depth; });
+         if (t.onscreen_chars.size() > 8u) t.onscreen_chars.resize(8u);
+         if (min_d < 2500.f)
+         {
+            float max_d = min_d;
+            for (int i = 0; i < count; i++)
+               if (people[i].on_screen && people[i].depth >= min_d && people[i].depth <= min_d + 180.f)
+                  max_d = (std::max)(max_d, people[i].depth);
+            char_center_cm = 0.5f * (min_d + max_d);
+         }
+      }
+      onscreen_char_center_cm.store(char_center_cm, std::memory_order_relaxed);
       const std::lock_guard lock(s.mutex);
       s.telemetry = std::move(t);
    }

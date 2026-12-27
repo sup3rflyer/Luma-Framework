@@ -42,7 +42,7 @@ namespace EventLauncher
       const char* name;
       const char* bytes;
    };
-   enum Address : int { PushEvent, GetCore, TopKind, GetEventManager, CurrentEvent, IsActive, EndCurrent, PopState, ApplySky, FrameUpdate, FetchCommand, MarkExecuted, Achievement, WriteSystem, SaveCheck, AddressCount };
+   enum Address : int { PushEvent, GetCore, TopKind, GetEventManager, CurrentEvent, IsActive, EndCurrent, PopState, ApplySky, IpuSet, FrameUpdate, FetchCommand, MarkExecuted, Achievement, WriteSystem, SaveCheck, AddressCount };
    // Each is found exactly once in the code of the game
    constexpr Signature kSignatures[AddressCount] = {
       { 0x99CD10, "PushEvent", "44 89 4C 24 20 44 88 44 24 18 89 54 24 10 48 89 4C 24 08 48 83 EC 78 48" },
@@ -54,6 +54,7 @@ namespace EventLauncher
       { 0x5DB670, "EndCurrent", "48 89 4C 24 08 48 83 EC 48 C7 44 24 20 FF FF FF FF 48 8B 44 24 50 48 8B" },
       { 0x99BD60, "PopState", "48 89 4C 24 08 48 83 EC 38 48 8B 4C 24 40 E8 03 41 6B FF 48 89 44 24 20 48 8D 4C 24 20 E8 90 7A 68 FF" },
       { 0x4A3FA0, "ApplySky", "89 54 24 10 48 89 4C 24 08 48 83 EC 28 41 B0 01 8B 54 24 38 48 8B 4C 24 30 E8 52 86" },
+      { 0x6F4E80, "IpuSet", "44 88 44 24 18 89 54 24 10 48 89 4C 24 08 48 83 EC 78 48 C7 44 24 58 FE" },
       { 0x6EDD20, "FrameUpdate", "F3 0F 11 4C 24 10 48 89 4C 24 08 48 83 EC 28 E8 3C BD 56 00" },
       { 0x5C9D90, "FetchCommand", "44 88 44 24 18 48 89 54 24 10 48 89 4C 24 08 48 83 EC 48 C6" },
       { 0x8AFCE0, "MarkExecuted", "44 89 44 24 18 88 54 24 10 89 4C 24 08 48 83 EC 58 48 C7 44" },
@@ -65,16 +66,16 @@ namespace EventLauncher
    constexpr uintptr_t kApp = 0x0187F358u, kFieldMap = 0x0187F2A0u, kFrameApp = 0x01B9BCB8u;
    constexpr uintptr_t kDebugPlay = 0x01B70315u; // No event follows by itself. Stays on
    constexpr uintptr_t kDebugPush = 0x01B70B70u; // Only during the push
-   constexpr uint32_t kCommandEnd = 0x7F000000u, kCommandTitle = 0x7500001Bu;
+   constexpr uint32_t kCommandEnd = 0x7F000000u, kCommandTitle = 0x7500001Bu, kCommandTitleWait = 0x7500005Au, kCommandFormation = 0x7500005Bu;
    constexpr int kStateField = 0, kStateEvent = 8;
    constexpr int kSkyCount = 20;                 // Time of the day * 5 + weather
    constexpr int kFullSpeed = 100, kSeekSpeed = 500, kMaxSpeed = 500;
 
    enum class Phase : int { Idle, Playing, Seeking, Settling, Frozen, Stopping };
-   enum class Kind : int { None, Play, GotoShot, GotoLine, Stop };
+   enum class Kind : int { None, Play, GotoShot, GotoShotEnd, GotoLine, Stop };
    inline const char* KindName(Kind kind)
    {
-      static constexpr const char* names[] = { "none", "play_event", "event_goto", "event_goto_line", "stop_event" };
+      static constexpr const char* names[] = { "none", "play_event", "event_goto", "event_goto_end", "event_goto_line", "stop_event" };
       return names[int(kind)];
    }
 
@@ -126,7 +127,9 @@ namespace EventLauncher
       uint64_t play_ms = 0, deadline_ms = 0, progress_ms = 0, tap_ms = 0;
       uint32_t settle_from = 0, settle_begin = 0;
       bool settle_counts = false;
+      bool end_peeking_next = false;   // GotoShotEnd: Fetch peeked the next kCommandShot or kCommandEnd
       bool title_card = false;
+      bool choice_tap_phase = false;   // Alternates down -> confirm so FEELING choices (which start unselected) always pick an option
       int seen_sequence = -1, seen_shot = -1, seen_line = -1;
       bool took_autoplay = false, saved_autoplay = false;
       bool took_fmv = false, saved_fmv = false;
@@ -145,6 +148,7 @@ namespace EventLauncher
       int(__fastcall* end_current)(void* manager) = nullptr;
       void(__fastcall* pop_state)(void* core) = nullptr;
       void(__fastcall* apply_sky)(void* sky, int index) = nullptr;
+      void(__fastcall* ipu_set)(void* ipu_manager, int id, uint8_t force) = nullptr;
       uint8_t(__fastcall* fetch)(void* sequence, uint32_t** command, uint8_t consume) = nullptr; // The original, behind our hook
    };
 
@@ -179,7 +183,7 @@ namespace EventLauncher
    inline std::atomic<bool> watch_script = false;    // The script hook has something to do
    inline std::atomic<int> wanted_speed = -1, wanted_freeze = -1; // From other threads. -1: nothing new. Freeze: speed in percent, or kUnfreeze
    constexpr int kUnfreeze = 1000;
-   inline std::atomic<bool> tap_confirm = false;
+   inline std::atomic<int> tap_action = 0; // 1 = down, 2 = confirm
    inline std::atomic<uint32_t> blocked_marks = 0, blocked_achievements = 0, blocked_system_writes = 0, blocked_saves = 0;
    inline std::atomic<uint32_t> active_calls = 0;
 
@@ -247,6 +251,20 @@ namespace EventLauncher
       debug_push = 0;
       launching.store(false, std::memory_order_seq_cst);
       return ok;
+   }
+
+   // Clears any leftover full-screen 2D IPU overlay (e.g. IPU[2] bg_black.g1t left active by a previous event's 0x75300001(2))
+   __declspec(noinline) inline void ClearIpuOverlay(const State& s, uintptr_t field_map)
+   {
+      __try
+      {
+         using CutsceneFocus::ReadAt;
+         if (!field_map || !s.fn.ipu_set) return;
+         const uintptr_t ipu_mgr = ReadAt<uintptr_t>(field_map + 0xA8);
+         if (ipu_mgr < 0x10000u || ReadAt<uintptr_t>(ipu_mgr) != s.base + 0x013816D8u) return;
+         s.fn.ipu_set(reinterpret_cast<void*>(ipu_mgr), 1, 0);
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) {}
    }
 
    __declspec(noinline) inline bool CallPrepare(const State& s, uintptr_t sky, int index)
@@ -333,6 +351,38 @@ namespace EventLauncher
    {
       __try { return command[0] && command[1] > command[0] ? *command[0] : 0u; }
       __except (EXCEPTION_EXECUTE_HANDLER) { return 0u; }
+   }
+
+   // Blocking interactive UI commands that require player menu navigation and can stall/strand automated event playback:
+   //  - 0x7500001B(20, ...) / 0x7500005A(20): Chapter-Clear Save Menu (16 events, e.g. ce05_130, ce12_010)
+   //  - 0x7500005B()        / 0x7500005A(36): Pre-Boss Formation / Supporters Menu (7-11 events, e.g. ce08_100)
+   __declspec(noinline) inline bool IsBlockingUiCommand(uint32_t* const* command)
+   {
+      __try
+      {
+         if (!command[0] || command[1] <= command[0]) return false;
+         const uint32_t op = command[0][0];
+         if (op == kCommandFormation) return true;
+         if (command[1] - command[0] < 2) return false;
+         const uint32_t arg0 = command[0][1];
+         return (op == kCommandTitle && arg0 == 20u) || (op == kCommandTitleWait && (arg0 == 20u || arg0 == 36u));
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+   }
+
+   // Depth of the event's sequence call stack (std::deque<int> at [sequence+8], _Mysize at +0x20).
+   // 1 = root sub0 (where 0x7F000000 ends the whole event); >1 = child sub-sequence (where 0x7F000000 only returns to sub0).
+   __declspec(noinline) inline uint64_t SequenceDepth(const void* sequence)
+   {
+      __try
+      {
+         using CutsceneFocus::ReadAt;
+         if (!sequence) return 1u;
+         const uintptr_t stk = ReadAt<uintptr_t>(reinterpret_cast<uintptr_t>(sequence) + 8);
+         if (stk < 0x10000u) return 1u;
+         return ReadAt<uint64_t>(stk + 0x20);
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return 1u; }
    }
 
    __declspec(noinline) inline bool IsCurrentSequence(const State& s, const void* sequence)
@@ -427,7 +477,7 @@ namespace EventLauncher
          QoLTools::Get().fmv_skip_pressed.store(false, std::memory_order_release); // Not for the next movie
       }
       r.took_fmv = take;
-      if (!take) tap_confirm.store(false, std::memory_order_relaxed);
+      if (!take) tap_action.store(0, std::memory_order_relaxed);
    }
 
    inline void SetPhase(State& s, Phase phase)
@@ -487,6 +537,8 @@ namespace EventLauncher
       // The shots are counted from the first command on. Left over numbers of the last event would be wrong if it's the same one again.
       // Reset via CutsceneFocus::RequestReset() so it is safe even when OnPoseHook (0xB3320) runs on a different worker thread than 0x6EDD20.
       CutsceneFocus::RequestReset();
+      QoLTools::Get().last_balloon_ms.store(0, std::memory_order_relaxed);
+      ClearIpuOverlay(s, before.field_map);
 
       if (!CallPrepare(s, before.sky, q.sky) || !CallPush(s, before.core, q.id))
       {
@@ -516,7 +568,7 @@ namespace EventLauncher
    {
       Runner& r = s.run;
       r.settle_from = r.settle_begin = s.presents.load(std::memory_order_relaxed);
-      r.settle_counts = r.request.kind == Kind::GotoShot;
+      r.settle_counts = r.request.kind != Kind::GotoLine;
       SetPhase(s, Phase::Settling);
       SetGameSpeed(s, kFullSpeed);
    }
@@ -524,6 +576,7 @@ namespace EventLauncher
    inline bool IsReached(const Runner& r, const Progress& p)
    {
       if (r.request.kind == Kind::GotoLine) return p.line >= r.request.target;
+      if (r.request.kind == Kind::GotoShotEnd) return r.end_peeking_next || (p.event_id == r.launched_id && p.shot > r.request.target);
       return p.event_id == r.launched_id && p.shot >= r.request.target;
    }
 
@@ -537,9 +590,10 @@ namespace EventLauncher
       r.deadline_ms = now + uint64_t(r.request.timeout_sec * 1000.f);
       r.progress_ms = now;
       r.hold = false;
+      r.end_peeking_next = false;
       if (IsReached(r, p)) return StartSettle(s);
       SetPhase(s, Phase::Seeking);
-      SetGameSpeed(s, kSeekSpeed);
+      SetGameSpeed(s, r.request.kind == Kind::GotoShotEnd ? 300 : kSeekSpeed);
    }
 
    inline void Unfreeze(State& s)
@@ -564,13 +618,21 @@ namespace EventLauncher
          Unfreeze(s);
          return Finish(s, false, std::format("timeout at shot {}, line {}", p.shot, r.last_line));
       }
-      // A title card waits for a button. So do choices and movies, which we don't recognise
+      // A title card waits for a button. So do choices (FEELING choices start unselected and need down -> confirm) and movies
+      const bool in_choice = QoLTools::live_in_choice.load(std::memory_order_relaxed);
       const uint64_t stalled = now - r.progress_ms;
-      if (stalled > (r.title_card ? 2000u : 5000u) && now - r.tap_ms > 1500u)
+      if (in_choice && stalled > 400u && now - r.tap_ms > 350u)
+      {
+         r.tap_ms = now;
+         r.choice_tap_phase = !r.choice_tap_phase;
+         tap_action.store(r.choice_tap_phase ? 1 : 2, std::memory_order_release);
+      }
+      else if (stalled > (r.title_card ? 2000u : 5000u) && now - r.tap_ms > 1500u)
       {
          r.tap_ms = now;
          QoLTools::Get().fmv_skip_pressed.store(true, std::memory_order_release);
-         tap_confirm.store(true, std::memory_order_release);
+         r.choice_tap_phase = !r.choice_tap_phase;
+         tap_action.store(r.choice_tap_phase ? 1 : 2, std::memory_order_release);
       }
    }
 
@@ -606,6 +668,7 @@ namespace EventLauncher
          return Finish(s, false, "the game crashed while it ended the event, restart it");
       }
       EndSession(s);
+      ClearIpuOverlay(s, w.field_map);
       r.was_active = left;
       Finish(s, !left, left ? "some event doesn't end" : "stopped");
    }
@@ -659,6 +722,7 @@ namespace EventLauncher
       {
       case Kind::Play: StartPlay(s, w, now); break;
       case Kind::GotoShot:
+      case Kind::GotoShotEnd:
       case Kind::GotoLine: StartGoto(s, w, p, now); break;
       case Kind::Stop:
          if (r.launched_id < 0) Finish(s, !w.active, w.active ? "this event wasn't started by us, it has to end by itself" : "nothing to stop");
@@ -724,17 +788,42 @@ namespace EventLauncher
       if (s.frame_thread.load(std::memory_order_relaxed) != GetCurrentThreadId() || !IsCurrentSequence(s, sequence)) return s.fn.fetch(sequence, command, consume);
       // One frame runs as many commands as it can, so the shot after the one we want could come before the next "Frame"
       if (r.phase == Phase::Seeking && r.request.kind == Kind::GotoShot && IsReached(r, ReadProgress())) StartSettle(s);
-      if (r.phase == Phase::Settling && !r.hold && s.fn.fetch(sequence, command, 0)) // Only looks
+      const auto fetch_skip_save = [&](uint8_t do_consume) -> uint8_t {
+         uint8_t res = s.fn.fetch(sequence, command, do_consume);
+         while (res && r.launched_id >= 0 && IsBlockingUiCommand(command))
+         {
+            if (!do_consume) (void)s.fn.fetch(sequence, command, 1); // advance past blocking UI command even when peeking
+            res = s.fn.fetch(sequence, command, do_consume);
+         }
+         return res;
+      };
+      if (r.phase == Phase::Seeking && r.request.kind == Kind::GotoShotEnd)
+      {
+         const Progress p = ReadProgress();
+         if (p.event_id == r.launched_id && p.shot >= r.request.target && fetch_skip_save(0))
+         {
+            const uint32_t next = FirstWord(command);
+            const bool event_end = next == kCommandEnd && SequenceDepth(sequence) <= 1u;
+            if (event_end || next == CutsceneFocus::kCommandShot)
+            {
+               r.end_peeking_next = true;
+               r.hold = true;
+               StartSettle(s);
+            }
+         }
+      }
+      if (r.phase == Phase::Settling && !r.hold && fetch_skip_save(0)) // Only looks
       {
          const uint32_t next = FirstWord(command);
-         if (next == kCommandEnd || (next == CutsceneFocus::kCommandShot && r.request.kind == Kind::GotoShot)) r.hold = true;
+         const bool event_end = next == kCommandEnd && SequenceDepth(sequence) <= 1u;
+         if (event_end || (next == CutsceneFocus::kCommandShot && (r.request.kind == Kind::GotoShot || r.request.kind == Kind::GotoShotEnd))) r.hold = true;
       }
       if (r.hold)
       {
          command[1] = command[0];
          return 0;
       }
-      const uint8_t result = s.fn.fetch(sequence, command, consume);
+      const uint8_t result = fetch_skip_save(consume);
       if (result && consume)
       {
          r.script_ran = true;
@@ -831,6 +920,7 @@ namespace EventLauncher
       s.fn.end_current = reinterpret_cast<decltype(s.fn.end_current)>(at(EndCurrent));
       s.fn.pop_state = reinterpret_cast<decltype(s.fn.pop_state)>(at(PopState));
       s.fn.apply_sky = reinterpret_cast<decltype(s.fn.apply_sky)>(at(ApplySky));
+      s.fn.ipu_set = reinterpret_cast<decltype(s.fn.ipu_set)>(at(IpuSet));
       bool ok = Create(s.fetch_hook, at(FetchCommand), OnFetchHook) && Create(s.frame_hook, at(FrameUpdate), OnFrameHook);
       if (ok)
       {
@@ -988,7 +1078,7 @@ namespace EventLauncher
    inline bool HandleCommand(const std::string& cmd, std::istringstream& args, bool& ok, std::string& msg, bool& deferred)
    {
       deferred = false;
-      if (cmd != "play_event" && cmd != "event_goto" && cmd != "event_goto_line" && cmd != "stop_event" && cmd != "event_speed" && cmd != "freeze_event" && cmd != "arm_event_launcher") return false;
+      if (cmd != "play_event" && cmd != "event_goto" && cmd != "event_goto_end" && cmd != "event_goto_line" && cmd != "stop_event" && cmd != "event_speed" && cmd != "freeze_event" && cmd != "arm_event_launcher") return false;
       std::string first, word;
       int sky = -1, settle = -1, freeze = 1;
       float timeout = 45.f;
@@ -1025,12 +1115,15 @@ namespace EventLauncher
          if (!understood || first.empty()) return usage("play_event <name|id> [sky=0-19] [dbg=1] [hold=1]");
          ok = deferred = Play(first, sky, debug_flag, hold, msg);
       }
-      else if (cmd == "event_goto" || cmd == "event_goto_line")
+      else if (cmd == "event_goto" || cmd == "event_goto_end" || cmd == "event_goto_line")
       {
          const bool line = cmd == "event_goto_line";
+         const bool shot_end = cmd == "event_goto_end";
          const float target = number(first);
-         if (!understood) return usage("event_goto <shot> | event_goto_line <line> [settle=presents] [timeout=seconds] [freeze=percent]");
-         ok = deferred = Goto(line ? Kind::GotoLine : Kind::GotoShot, int(target), settle >= 0 ? settle : line ? 15 : 30, timeout, freeze, msg);
+         if (!understood) return usage("event_goto <shot> | event_goto_end <shot> | event_goto_line <line> [settle=presents] [timeout=seconds] [freeze=percent]");
+         const Kind kind = line ? Kind::GotoLine : shot_end ? Kind::GotoShotEnd : Kind::GotoShot;
+         const int def_settle = line ? 15 : shot_end ? 12 : 30;
+         ok = deferred = Goto(kind, int(target), settle >= 0 ? settle : def_settle, timeout, freeze, msg);
       }
       else if (cmd == "stop_event")
       {
@@ -1071,7 +1164,7 @@ namespace EventLauncher
          installed.store(true, std::memory_order_release);
          return;
       }
-      if (tap_confirm.exchange(false, std::memory_order_acq_rel)) VirtualPad::SetKeys("confirm", 6);
+      if (const int act = tap_action.exchange(0, std::memory_order_acq_rel); act != 0) VirtualPad::SetKeys(act == 1 ? "down" : "confirm", 6);
    }
 
    // The module goes away, so the guards have to go as well. When the whole game closes they stay to the very end

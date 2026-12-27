@@ -13,6 +13,8 @@ cbuffer ApplyReflParams : register(b0)
    float2 invTargetSize;
    float reflStrength;
    float splitScreen; // > 0.5: left half vanilla SSR, right half DXR RT Reflections
+   float hdrReflCeiling; // 0.45 in SDR, 3.5 in HDR (matches Luma_BR_SSR)
+   float3 _padRefl;
 };
 
 float4 main(float4 pos : SV_Position) : SV_Target0
@@ -32,7 +34,8 @@ float4 main(float4 pos : SV_Position) : SV_Target0
    // (by the brightest channel, so that colored lights keep their hue)
    float peak = max(rgb.r, max(rgb.g, rgb.b));
    float over = max(peak - 1.0, 0.0);
-   rgb *= (min(peak, 1.0) + (over / (1.0 + over)) * 0.45) / max(peak, 1e-6);
+   float ceiling = (hdrReflCeiling > 0.0) ? hdrReflCeiling : 0.45;
+   rgb *= (min(peak, 1.0) + (over / (1.0 + over)) * ceiling) / max(peak, 1e-6);
    return float4(rgb, edgeAlpha);
 }
 
@@ -95,10 +98,18 @@ void main(float4 pos : SV_Position, out float4 outOcc : SV_Target0, out float4 o
    float2 uv = pos.xy / fullDimF;
    if (splitScreen > 0.5 && uv.x < 0.5) discard;
    uint stencil = tStencil.Load(int3(px, 0)).y;
-   bool isChara = (stencil & 2u) != 0u;
+   bool isChara = (stencil & 0x02u) != 0u;
+   bool isSkin  = (stencil & 0x42u) == 0x42u;
+   bool isCharaCloth = isChara && !isSkin;
+   // vEyePos.w >= 0 enables skin/cloth split + environmental bounce-rim; < -0.5 reverts to legacy unified isChara for A/B
+   bool charaBlendOn = (vEyePos.w >= -0.5);
 
    float3 fullViewN = DecodeOctNormal(tNormal.Load(int3(px, 0)).xy);
    float3 fullWorldN = normalize(fullViewN.x * mV2W0.xyz + fullViewN.y * mV2W1.xyz + fullViewN.z * mV2W2.xyz);
+   float3 fullPos = WorldPosFromFullUV((float2(px) + 0.5) / fullDimF, depth);
+   float3 toEye = vEyePos.xyz - fullPos;
+   float camDist = length(toEye);
+   float ndv = saturate(dot(fullWorldN, toEye / max(camDist, 1e-4)));
 
    // Edge-aware joint-bilateral 4K upsample from half-res DXR buffers (exact q11 quad alignment: p = (px - 1) * 0.5!)
    float4 gi = float4(0.0, 0.0, 0.0, 1.0);
@@ -119,9 +130,6 @@ void main(float4 pos : SV_Position, out float4 outOcc : SV_Target0, out float4 o
       float2 f = saturate(p - floor(p));
       float4 bw = float4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
 
-      float3 fullPos = WorldPosFromFullUV((float2(px) + 0.5) / fullDimF, depth);
-      float camDist = length(fullPos - vEyePos.xyz);
-      float ndv = saturate(dot(fullWorldN, normalize(vEyePos.xyz - fullPos)));
       float planeTol = max(0.8, camDist * 0.0025) / max(ndv, 0.25);
       // The plane of the surface in clip space, so that no tap has to be moved into world space. This pixel is on it, so only the steps from here to a tap count:
       // the distance is dot(step, planeL) / (dot(step, planeW) + clipW), in full-res pixels and depth
@@ -147,12 +155,14 @@ void main(float4 pos : SV_Position, out float4 outOcc : SV_Target0, out float4 o
          float4 qg = tHalfNormal.Load(int3(q, 0));
          bool qChara = (qg.z >= 0.5);
          float3 qViewN = DecodeOctNormal(qg.xy);
-         float3 qWorldN = normalize(qViewN.x * mV2W0.xyz + qViewN.y * mV2W1.xyz + qViewN.z * mV2W2.xyz);
          float3 toTap = float3(q * 2 + 1 - px, qz - depth);
          float pDist = abs(dot(toTap, planeL)) / max(abs(dot(toTap, planeW) + clipW), 1e-6);
          if (pDist < bestDist && qChara == isChara) { bestDist = pDist; bestQ = q; }
 
-         float w = (bw[i] + 0.02) * exp2(-1.44269504 * pDist / planeTol) * pow(saturate(dot(fullWorldN, qWorldN)), 8.0);
+         float nd = saturate(dot(fullViewN, qViewN));
+         float nd2 = nd * nd;
+         float nd4 = nd2 * nd2;
+         float w = (bw[i] + 0.02) * exp2(-1.44269504 * pDist / planeTol) * (nd4 * nd4);
          if (qChara != isChara) w = 0.0;
          if (w > 1e-5)
          {
@@ -203,6 +213,8 @@ void main(float4 pos : SV_Position, out float4 outOcc : SV_Target0, out float4 o
    float dirMod = 1.0;
    float dirKick = 1.0;
    float bentAlign = 1.0;
+   float domNdotL = 0.0;
+   float domAniso = 0.0;
    float sunDirAO = saturate(gi.a);
    if (useGI > 0.5)
    {
@@ -212,38 +224,95 @@ void main(float4 pos : SV_Position, out float4 outOcc : SV_Target0, out float4 o
       if (dirLen > 1e-4 && dirLen < 4.0)
       {
          float3 domDir = domVec / dirLen;
-         float aniso = saturate(dirLen * 1.40);
-         float ndotl = dot(fullWorldN, domDir);
-         float envLobe = lerp(0.42, 1.68, saturate(ndotl * 0.55 + 0.50));
-         float charaLobe = lerp(0.56, 1.56, saturate(ndotl * 0.55 + 0.52));
-         dirMod = lerp(1.0, isChara ? charaLobe : envLobe, aniso);
-         dirKick = 1.0 + aniso * pow(saturate(ndotl), 2.2) * (isChara ? 0.16 : 0.20);
-         bentAlign = lerp(1.0, lerp(0.76, 1.12, saturate(ndotl * 0.5 + 0.5)), aniso * (isChara ? 0.35 : 0.70));
+         domAniso = saturate(dirLen * 1.40);
+         domNdotL = dot(fullWorldN, domDir);
+         float envLobe = lerp(0.55, 1.48, saturate(domNdotL * 0.55 + 0.50));
+         float clothLobe = lerp(0.64, 1.42, saturate(domNdotL * 0.55 + 0.52));
+         float skinLobe = lerp(0.62, 1.38, saturate(domNdotL * 0.55 + 0.52));
+         float charaLobe = charaBlendOn ? (isSkin ? skinLobe : clothLobe) : lerp(0.62, 1.42, saturate(domNdotL * 0.55 + 0.52));
+         dirMod = lerp(1.0, isChara ? charaLobe : envLobe, domAniso);
+         float kickW = isChara ? (charaBlendOn ? (isSkin ? 0.12 : 0.14) : 0.12) : 0.16;
+         dirKick = 1.0 + domAniso * pow(saturate(domNdotL), 2.2) * kickW;
+         if (!isChara)
+            bentAlign = lerp(1.0, lerp(0.74, 1.12, saturate(domNdotL * 0.5 + 0.5)), domAniso * 0.68);
+         else if (charaBlendOn && isCharaCloth)
+            bentAlign = lerp(1.0, lerp(0.80, 1.12, saturate(domNdotL * 0.5 + 0.5)), domAniso * 0.38);
+         else if (charaBlendOn && isSkin)
+            bentAlign = lerp(1.0, lerp(0.80, 1.10, saturate(domNdotL * 0.5 + 0.5)), domAniso * 0.36);
+         else
+            bentAlign = lerp(1.0, lerp(0.74, 1.12, saturate(domNdotL * 0.5 + 0.5)), domAniso * 0.32);
       }
    }
 
-   // Single-application directional geometric RTAO (enters through albedo.a only; no double amplification in ambientScale!):
+   // Physical light removal + localized bounce balance (with Skin vs Character-Cloth separation):
+   //  - GBuffer0.a (outOcc.a) carries gentle contact AO only, so direct sunlight & cel-ramp skin transitions stay spotless
+   //  - t9.rgb (ambientScale = outLight.a, hardware blend ONE, SRC_ALPHA) removes ambient physically in enclosed spaces:
+   //    environment (0.14 floor) > character cloth/shoes (0.54 floor, stays crisp white!) > porcelain skin/faces (0.60 floor)
    float giAO = saturate(gi.a);
-   float dirBlend = isChara ? 0.28 : 0.65;
+   float dirBlend = !isChara ? 0.78 : (charaBlendOn ? (isSkin ? 0.34 : 0.42) : 0.30);
    float dirAO = lerp(giAO, sunDirAO, dirBlend);
-   float dirDelta = sunDirAO - giAO;
-   float effectiveAO = saturate(dirAO + dirDelta * (isChara ? 0.10 : 0.28));
-   float aoOcc = saturate(1.0 - (1.0 - effectiveAO) * aoStrength * (isChara ? 0.34 : 0.62));
+   float effectiveAO = isChara ? saturate(dirAO) : saturate(min(dirAO, giAO * 0.35 + sunDirAO * 0.65));
+   float occW = !isChara ? 0.34 : (charaBlendOn ? (isSkin ? 0.18 : 0.20) : 0.22);
+   float aoOcc = saturate(1.0 - (1.0 - giAO) * aoStrength * occW);
    outOcc = float4(1.0, 1.0, 1.0, aoOcc);
 
-   float shirtBounceScale = 1.0 - (1.0 - roomKey) * 0.55 * saturate(dynG);
+   float shirtBounceScale = 1.0 - (1.0 - roomKey) * 0.25 * saturate(dynG);
 
-   // Target 1 (ds-cll_t9): constant ambient rebalance + bent-normal sculpting (AO already applied once above!)
-   float3 bounce = max(gi.rgb, 0.0) * giStrength * (isChara ? 0.92 : 1.22) * dirMod * dirKick * shirtBounceScale;
+   // Target 1 (ds-cll_t9): physical ambient light removal via ambientScale + localized sunlit/emissive RTGI bounce
+   float bounceGain = !isChara ? 0.84 : (charaBlendOn ? (isSkin ? 0.78 : 0.88) : 0.72);
+   float3 bounce = max(gi.rgb, 0.0) * giStrength * bounceGain * dirMod * dirKick * shirtBounceScale;
    if (isChara)
    {
-      // Restrain strong warm/saturated RTGI bounce on characters so Kishida Mel's pale porcelain skin tone stays faithful at sunset & outdoors
       const float bounceLum = dot(bounce, float3(0.2126, 0.7152, 0.0722));
-      bounce = lerp(bounceLum.xxx, bounce, 0.5) / (1.0 + bounceLum / 0.12);
+      if (charaBlendOn)
+      {
+         // Cloth catches rich sunset/grass/crystal bounce color (80% chroma, knee 0.36);
+         // Skin keeps Kishida porcelain clarity (60% chroma, knee 0.22) with delicate shadow-side pastel wrap!
+         const float chromaKeep = isSkin ? 0.60 : 0.80;
+         const float softKnee   = isSkin ? 0.22 : 0.36;
+         bounce = lerp(bounceLum.xxx, bounce, chromaKeep) / (1.0 + bounceLum / softKnee);
+         // Directional environmental bounce-rim along the grazing silhouette edge facing the dominant room bounce/window/crystal
+         const float rimPow = isSkin ? 3.2 : 2.8;
+         const float rimAlign = isSkin ? smoothstep(0.0, 0.70, domNdotL) : smoothstep(-0.10, 0.65, domNdotL);
+         const float rimGain = isSkin ? 0.35 : 0.45;
+         const float rimW = pow(1.0 - ndv, rimPow) * domAniso * rimAlign * rimGain;
+         bounce *= (1.0 + rimW);
+      }
+      else
+      {
+         bounce = lerp(bounceLum.xxx, bounce, 0.5) / (1.0 + bounceLum / 0.12);
+      }
    }
-   float targetAmbScale = (isChara ? 0.90 : 0.78) * bentAlign;
-   targetAmbScale = clamp(targetAmbScale, isChara ? 0.60 : 0.42, isChara ? 0.98 : 0.88);
-   float ambientScale = hasGI ? lerp(1.0, targetAmbScale, saturate(giStrength)) : 1.0;
+   float aoRemoval, baseAmb, ambFloor;
+   if (!isChara)
+   {
+      aoRemoval = lerp(1.0, pow(effectiveAO, 1.45), saturate(aoStrength) * 0.96);
+      baseAmb = 0.88;
+      ambFloor = 0.14;
+   }
+   else if (charaBlendOn && isCharaCloth)
+   {
+      // Uniforms, white gym shirts, socks, shoes, and Reflector armor ground softly into room shade without turning muddy gray
+      aoRemoval = lerp(1.0, effectiveAO, saturate(aoStrength) * 0.46);
+      baseAmb = 0.94;
+      ambFloor = 0.54;
+   }
+   else if (charaBlendOn && isSkin)
+   {
+      // Porcelain skin/faces keep a generous safety floor so close-ups stay luminous & faithful to Kishida's grade
+      aoRemoval = lerp(1.0, effectiveAO, saturate(aoStrength) * 0.36);
+      baseAmb = 0.92;
+      ambFloor = 0.60;
+   }
+   else
+   {
+      aoRemoval = lerp(1.0, effectiveAO, saturate(aoStrength) * 0.42);
+      baseAmb = 0.94;
+      ambFloor = 0.56;
+   }
+   float targetAmbScale = clamp(baseAmb * aoRemoval * bentAlign, ambFloor, 0.98);
+   float ambWeight = max(saturate(giStrength), saturate(aoStrength));
+   float ambientScale = hasGI ? lerp(1.0, targetAmbScale, ambWeight) : 1.0;
    float outA = (useShadows > 0.5) ? saturate(sh) : ambientScale;
    outLight = float4(bounce, outA);
 }

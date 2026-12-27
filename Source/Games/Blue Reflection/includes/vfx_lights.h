@@ -610,8 +610,35 @@ namespace VfxLights
       uint64_t scene_frame = 1000, last_effects_frame = 0, last_update_frame = 0, last_emission_frame = 0, first_emission_frame = 0;
       double last_effects = -1e9, last_update = -1e9, last_emission = -1e9;
       bool scene_known = false, captured = false, layer_rejected = false, emission_captured = false, statistics_copied = false;
+      bool moments_skipped_this_frame = false;
       bool culled = false, lists_ready = false, lists_failed = false;
+      bool scene_changed_effects = false, scene_changed_emission = false;
    };
+
+   // Forces immediate light history reset on floor/map transitions or hard camera cuts
+   inline void NotifySceneChanged(DeviceState& state)
+   {
+      state.scene_changed_effects = true;
+      state.scene_changed_emission = true;
+   }
+
+   // Steady-state 30 Hz interleaving of heavy 4K tile reductions (even frames = world emission, odd frames = effect moments),
+   // while always capturing immediately on frame 1 / after idle (and during snapshots) and keeping 60 Hz lighting & SoftParticles!
+   inline bool ShouldCaptureEffectsThisFrame(const DeviceState& state)
+   {
+#if DEVELOPMENT
+      if (FrameSnapshot::IsRecording()) return true;
+#endif
+      return state.last_update_frame == 0 || (state.scene_frame - state.last_update_frame) >= 2 || (state.scene_frame & 1u) != 0u;
+   }
+
+   inline bool ShouldCaptureEmissionThisFrame(const DeviceState& state)
+   {
+#if DEVELOPMENT
+      if (FrameSnapshot::IsRecording()) return true;
+#endif
+      return state.last_emission_frame == 0 || (state.scene_frame - state.last_emission_frame) >= 2 || (state.scene_frame & 1u) == 0u;
+   }
 
    inline double GetSeconds()
    {
@@ -798,6 +825,16 @@ namespace VfxLights
       if (original) original->GetDesc(&desc);
       desc.IndependentBlendEnable = TRUE;
       desc.RenderTarget[1] = desc.RenderTarget[0];
+      // state.moments uses alpha-less R11G11B10_FLOAT (half ROP bandwidth); sanitize DEST_ALPHA blends if any ever appear
+      const auto sanitize_blend = [](D3D11_BLEND b) {
+         if (b == D3D11_BLEND_DEST_ALPHA) return D3D11_BLEND_ONE;
+         if (b == D3D11_BLEND_INV_DEST_ALPHA) return D3D11_BLEND_ZERO;
+         return b;
+      };
+      desc.RenderTarget[1].SrcBlend = sanitize_blend(desc.RenderTarget[1].SrcBlend);
+      desc.RenderTarget[1].DestBlend = sanitize_blend(desc.RenderTarget[1].DestBlend);
+      desc.RenderTarget[1].SrcBlendAlpha = sanitize_blend(desc.RenderTarget[1].SrcBlendAlpha);
+      desc.RenderTarget[1].DestBlendAlpha = sanitize_blend(desc.RenderTarget[1].DestBlendAlpha);
       desc.RenderTarget[1].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
       for (UINT i = 2; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) desc.RenderTarget[i] = desc.RenderTarget[0];
       DeviceState::Blend blend;
@@ -1019,7 +1056,9 @@ namespace VfxLights
    // Binds what the draw needs: the second target with the blending for both, the depth buffer as an input, and the shader for that. Or only what the game changed since the last effect
    inline void OnEffectDraw(ID3D11Device* device, ID3D11DeviceContext* context, DeviceState& state, uint32_t index, uint32_t vs_hash)
    {
-      bool moments = enabled && !state.captured && !state.layer_rejected && state.scene_known; // Without the lighting of a scene there is nothing to light
+      const bool capture_moments = ShouldCaptureEffectsThisFrame(state);
+      if (enabled && !capture_moments) state.moments_skipped_this_frame = true;
+      bool moments = enabled && capture_moments && !state.captured && !state.layer_rejected && state.scene_known; // Without the lighting of a scene there is nothing to light
       bool soft = soft_particles && state.scene_drawn && state.frame - state.to_depth_frame <= 60 && patched_ready[index][variant_soft - 1].load(std::memory_order_acquire) == 2;
       const bool in_batch = state.batch_context.load(std::memory_order_relaxed) == context;
       if ((!moments && !soft && !in_batch) || !Own(state)) return;
@@ -1230,6 +1269,11 @@ namespace VfxLights
    {
       if (state.captured || !Own(state)) return;
       state.captured = true;
+      if (!ShouldCaptureEffectsThisFrame(state))
+      {
+         state.moments_skipped_this_frame = true;
+         return;
+      }
       const double now = GetSeconds();
       const bool has_effects = state.frame_draws != 0 && state.layer_rtv && state.scene_known;
       if (has_effects)
@@ -1250,7 +1294,9 @@ namespace VfxLights
          status = Status::compiling;
          return;
       }
-      const bool has_history = state.lights.buffer && state.scene_frame - state.last_update_frame <= 30;
+      const bool scene_reset = state.scene_changed_effects;
+      state.scene_changed_effects = false;
+      const bool has_history = !scene_reset && state.lights.buffer && state.scene_frame - state.last_update_frame <= 30;
       Settings settings = {};
       settings.delta_time = has_history ? std::clamp(float(now - state.last_update), 0.f, 0.1f) : 1.f / 60.f;
       settings.has_emitters = has_effects;
@@ -1303,6 +1349,7 @@ namespace VfxLights
    {
       if (!emissive_enabled || emissive_strength <= 0.f || state.emission_captured || !Own(state)) return;
       state.emission_captured = true;
+      if (!ShouldCaptureEmissionThisFrame(state)) return;
       if (!state.scene_known || state.scene_offset != 0) return;
       com_ptr<ID3D11ShaderResourceView> inputs[5]; // t4 to t8: depth, albedo, F0 and flags, normal, emission
       context->PSGetShaderResources(4, 5, &inputs[0]);
@@ -1318,7 +1365,9 @@ namespace VfxLights
          return;
       }
       const double now = GetSeconds();
-      const bool has_history = state.lights.buffer && state.scene_frame - state.last_emission_frame <= 30;
+      const bool scene_reset = state.scene_changed_emission;
+      state.scene_changed_emission = false;
+      const bool has_history = !scene_reset && state.lights.buffer && state.scene_frame - state.last_emission_frame <= 30;
       Settings settings = {};
       settings.delta_time = has_history ? std::clamp(float(now - state.last_emission), 0.f, 0.1f) : 1.f / 60.f;
       settings.has_emitters = 1;
@@ -1616,7 +1665,8 @@ namespace VfxLights
    // At the end of the frame, on the thread that records it
    inline void ResetFrameOnRecordThread(DeviceState& state)
    {
-      vfx_draws_last_frame.store(state.frame_draws, std::memory_order_relaxed);
+      if (!state.moments_skipped_this_frame || state.frame_draws != 0)
+         vfx_draws_last_frame.store(state.frame_draws, std::memory_order_relaxed);
       clc_injected_draws.store(state.frame_swaps, std::memory_order_relaxed);
       if (state.frame_swaps == 0) active_effect_lights = active_emissive_lights = active_spot_lights = 0;
       injected_light_count.store(active_effect_lights.load(std::memory_order_relaxed) + active_emissive_lights.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -1629,8 +1679,9 @@ namespace VfxLights
       if (state.scene_known)
       {
          state.scene_frame++;
-         state.idle_effect_frames = state.frame_draws != 0 ? 0 : state.idle_effect_frames + 1;
-         state.idle_frames = state.frame_draws != 0 || state.emission_captured ? 0 : state.idle_frames + 1;
+         if (!state.moments_skipped_this_frame)
+            state.idle_effect_frames = state.frame_draws != 0 ? 0 : state.idle_effect_frames + 1;
+         state.idle_frames = state.frame_draws != 0 || state.emission_captured || state.moments_skipped_this_frame ? 0 : state.idle_frames + 1;
       }
       if (!state.batch_context.load(std::memory_order_relaxed))
       {
@@ -1651,6 +1702,7 @@ namespace VfxLights
       for (auto& list : state.game_lists) list = nullptr;
       state.frame_draws = state.frame_swaps = 0;
       state.scene_known = state.captured = state.layer_rejected = state.emission_captured = state.statistics_copied = false;
+      state.moments_skipped_this_frame = false;
       state.culled = state.lists_ready = state.lists_failed = false;
       state.owner.store(0, std::memory_order_release);
    }

@@ -314,10 +314,12 @@ float4 main(
 	float3 hitColor = sScene.SampleLevel(__smpsScene, bestPos.xy, 0).rgb;
 	if (!all(hitColor >= 0.0 && hitColor <= 65000.0))
 		hitColor = 0.0;
-	// By the brightest channel, so that colored lights keep their hue
+	// By the brightest channel, so that colored lights keep their hue.
+	// SDR keeps vanilla's 1.35 ceiling; HDR lifts the soft rolloff ceiling (passed via ssrPad.y) so sunlit windows and Heartscape crystals glint in reflections.
 	const float peak = max(hitColor.r, max(hitColor.g, hitColor.b));
 	const float over = max(peak - 1.0, 0.0);
-	hitColor *= (min(peak, 1.0) + (over / (1.0 + over)) * 0.35) / max(peak, 1e-6);
+	const float overCeiling = ssrPad.y > 0.0 ? ssrPad.y : 0.35;
+	hitColor *= (min(peak, 1.0) + (over / (1.0 + over)) * overCeiling) / max(peak, 1e-6);
 
 	// Smooth screen-border, travel-distance, depth-thickness, camera-angle, backface, and sliver fades
 	const float2 borderDist = min(bestPos.xy, 1.0 - bestPos.xy);
@@ -497,7 +499,9 @@ float4 main(
 	const float fogDist = viewDist * fog.x + fog.y;
 
 	const float3 f0 = sGBuf1.Load(int4(pix.xy, 0, 0)).xyz;
-	const float occ = sGBuf0.Load(pix).w;
+	const float4 gb0 = sGBuf0.Load(pix);
+	const float occ = gb0.w;
+	const float albLum = dot(max(gb0.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
 
 	const float3 viewDir = normalize(vEye.xyz - worldPos);
 	const float ndotv = saturate(dot(worldNormal, viewDir));
@@ -507,17 +511,34 @@ float4 main(
 	const float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
 
 	// Roughness-aware Fresnel (exact game formula) + opaque classroom frosted-glass detection
+	// Dark screens (laptops & TVs with albLum < 0.12) are excluded from frosted glass and promoted to crisp dark reflective glass,
+	// matching PackHalfResInputs in Luma_BR_DXR_PackInputs.hlsl while leaving frosted doors (albLum 0.22..0.44) & windows (0.17..0.49) untouched!
 	const float f0Max = max(f0.r, max(f0.g, f0.b));
 	const float f0Min = min(f0.r, min(f0.g, f0.b));
-	const float frostedGlassW = (1.0 - smoothstep(0.15, 0.30, abs(worldNormal.y)))
+	const float vertPane = 1.0 - smoothstep(0.15, 0.30, abs(worldNormal.y));
+	const float achromaticF0 = 1.0 - smoothstep(0.03, 0.07, f0Max - f0Min);
+	const float darkF0Band = smoothstep(0.32, 0.36, f0Max) * (1.0 - smoothstep(0.55, 0.59, f0Max));
+	const float belowFrostedF0 = 1.0 - smoothstep(0.478, 0.490, f0Max);
+	const float darkScreenLum = max(1.0 - smoothstep(0.095, 0.125, albLum), belowFrostedF0 * (1.0 - smoothstep(0.22, 0.26, albLum)));
+	const float darkScreenW = vertPane * achromaticF0 * darkF0Band
+		* smoothstep(0.40, 0.45, gloss) * (1.0 - smoothstep(0.71, 0.76, gloss))
+		* darkScreenLum;
+	const float crtScreenW = vertPane * achromaticF0
+		* smoothstep(0.43, 0.47, f0Max)
+		* smoothstep(0.225, 0.250, gloss) * (1.0 - smoothstep(0.370, 0.395, gloss))
+		* (1.0 - smoothstep(0.250, 0.300, albLum));
+	const float screenW = saturate(max(darkScreenW, crtScreenW));
+	const float frostedGlassW = vertPane
 		* smoothstep(0.45, 0.65, gloss)
 		* smoothstep(0.45, 0.48, f0Max) * (1.0 - smoothstep(0.52, 0.55, f0Max))
-		* (1.0 - smoothstep(0.03, 0.07, f0Max - f0Min));
+		* achromaticF0
+		* smoothstep(0.095, 0.130, albLum)
+		* (1.0 - screenW);
 	// Exterior school building panes: smooth clear glass authored as gloss 101/255, f0 32/255 (keep in sync with DXR_ExteriorPaneWeight)
-	const float exteriorPaneW = (1.0 - smoothstep(0.15, 0.30, abs(worldNormal.y)))
+	const float exteriorPaneW = vertPane
 		* smoothstep(0.368, 0.382, gloss) * (1.0 - smoothstep(0.405, 0.418, gloss))
 		* smoothstep(0.105, 0.116, f0Max) * (1.0 - smoothstep(0.134, 0.146, f0Max))
-		* (1.0 - smoothstep(0.03, 0.07, f0Max - f0Min));
+		* achromaticF0;
 	const float linoWeight = smoothstep(0.78, 0.90, worldNormal.y)
 		* smoothstep(0.025, 0.042, gloss)
 		* (1.0 - smoothstep(0.10, 0.15, gloss))
@@ -549,8 +570,13 @@ float4 main(
 		const float3 linoFresnel = min(fresnel * floorBoost, float3(0.45, 0.45, 0.45));
 		fresnel = lerp(fresnel, linoFresnel, linoWeight);
 	}
-	// Slightly stronger overall reflection on frosted classroom glass
+	// Slightly stronger overall reflection on frosted classroom glass; crisp realistic dark glass Fresnel on TVs & laptops
 	fresnel = min(fresnel * lerp(1.0, 1.12, frostedGlassW), max(fresnel, 1.0));
+	if (screenW > 0.001)
+	{
+		const float3 screenFresnel = lerp(min(f0, float3(0.24, 0.24, 0.24)), max(f0, float3(0.85, 0.85, 0.85)), fresnelPow);
+		fresnel = lerp(fresnel, screenFresnel, screenW);
+	}
 
 	const float occWeight = occ * vAmbOccRat.z + vAmbOccRat.w;
 	const float fresnelMax = max(fresnel.r, max(fresnel.g, fresnel.b));
@@ -564,7 +590,7 @@ float4 main(
 
 	// On opaque frosted classroom windows, sample the ambient cubemap at a softly diffused frosted mip
 	// (preserving vanilla's luminous translucent milky feel) and blend with cleanly denoised, softly diffused DXR reflections.
-	const float effGloss = lerp(gloss, min(gloss, 0.38), frostedGlassW);
+	const float effGloss = lerp(lerp(gloss, min(gloss, 0.38), frostedGlassW), 0.96, screenW);
 	const float mipLod = vAmbParam.z * (1.0 - effGloss);
 	const float3 reflWorld = reflect(-viewDir, worldNormal);
 	float3 cubemap = sAmbSpc0.SampleLevel(__smpsAmbSpc0, reflWorld, mipLod).rgb;
@@ -572,12 +598,13 @@ float4 main(
 
 	// True roughness-matched diffusion: waxed linoleum uses speckle-modulated mid-mip diffusion,
 	// opaque frosted classroom windows sample smooth satin frosted mip (~0.95) for creamy noise-free diffusion without wide smearing,
-	// and other DXR surfaces cap at 1.0 to avoid double-blurring!
-	const float baseLod = (ssrPad.x > 0.5) ? min(mipLod, 1.0) : clamp(mipLod, 0.0, 4.95);
+	// water keeps sharp mip (<= 0.25) so distant horizon buildings stay crisp, and other DXR surfaces cap at 1.0!
+	const float isWater = smoothstep(0.82, 0.88, gloss) * smoothstep(0.55, 0.72, worldNormal.y);
+	const float baseLod = (ssrPad.x > 0.5) ? min(mipLod, lerp(1.0, 0.25, isWater)) : clamp(mipLod, 0.0, 4.95);
 	const float frostedLod = lerp(baseLod, 1.05, frostedGlassW);
 	// Exterior panes trace an exact mirror ray: a slight softening hides the hard outlines of the foliage cards in the ray tracing scene
 	const float paneLod = (ssrPad.x > 0.5) ? lerp(frostedLod, 1.4, exteriorPaneW) : frostedLod;
-	const float rlrLod = lerp(paneLod, lerp(1.55, 2.75, linoSpeckle), linoWeight);
+	const float rlrLod = lerp(lerp(paneLod, lerp(1.55, 2.75, linoSpeckle), linoWeight), 0.0, screenW);
 	float4 rlr = sRLR.SampleLevel(__smpsRLR, uv, rlrLod);
 	const float alphaLod = clamp(max(vMerge.y, rlrLod * 0.95), 0.0, 4.6);
 	if (rlrLod > alphaLod)
@@ -591,16 +618,11 @@ float4 main(
 	// blend cleanly denoised frosted DXR (~66%) with luminous milky classroom cubemap (~34%) so reflections stay
 	// softly diffused, boil-free, and localized without turning into a mirror or smearing wide!
 	const float baseRoughAtten = lerp(lerp(0.75, 1.0, smoothstep(0.05, 0.25, gloss)), 0.88, linoWeight);
-	const float roughAtten = lerp(baseRoughAtten, 0.66, frostedGlassW);
+	const float roughAtten = lerp(lerp(baseRoughAtten, 0.66, frostedGlassW), 1.0, screenW);
 	const float blend = saturate(rlr.a * vMerge.x * roughAtten);
-	float3 reflColor = lerp(cubemap, rlr.rgb, blend);
 
-	// 3-layer height fog (exact game formula)
-	reflColor = ApplyHeightFogLayer(reflColor, worldPos, viewDist, hFogType[0], cHFog[0], hFogParam[0], 0);
-	reflColor = ApplyHeightFogLayer(reflColor, worldPos, viewDist, hFogType[1], cHFog[1], hFogParam[1], 20);
-	reflColor = ApplyHeightFogLayer(reflColor, worldPos, viewDist, hFogType[2], cHFog[2], hFogParam[2], 40);
-
-	// Atmospheric scattering (exact game formula)
+	// Atmospheric scattering (exact game formula) computed before cubemap merge so off-screen water sky
+	// reflections match the live horizon inscatter smoothly with zero seam at the top screen border.
 	const float cosTheta = dot(viewDir, litDir.xyz);
 	const float3 ext = saturate(exp2(fogDist * Scat[0].xyz));
 	const float phaseDenom = max(Scat[2].w * cosTheta + Scat[3].w, 0.0001);
@@ -608,11 +630,29 @@ float4 main(
 	const float miePhase = invSqrtPhase * invSqrtPhase * invSqrtPhase;
 	const float rayleighPhase = cosTheta * cosTheta + 1.0;
 	const float3 inscatter = Scat[2].xyz * rayleighPhase + Scat[3].xyz * miePhase + Scat[1].xyz;
-	reflColor = lerp(inscatter, reflColor, ext);
 
-	// Specular occlusion & scene add (exact game formula, NaN/negative-safe)
-	const float specFade = lerp(smoothstep(0.0015, 0.0045, specMetric), 1.0, linoWeight);
-	const float3 shadedRefl = lerp(reflColor * fresnel * occWeight, reflColor * fresnel, specOcc) * occWeight * specFade;
+	const float3 waterCubemap = cubemap * 1.45 + inscatter * (0.30 * (1.0 - saturate(reflWorld.y * 2.2)));
+	float3 reflColor = lerp(lerp(cubemap, waterCubemap, isWater), rlr.rgb, blend);
+
+	// 3-layer height fog & atmospheric scattering (exact game formula for non-water surfaces).
+	// On water, mrlr is hardware additive-blended (ONE, ONE) on top of ds-cllrr which ALREADY added the full
+	// (1 - ext) * inscatter atmospheric veil once. Adding height fog (cHFog blue up to 4.5!) and inscatter a second
+	// time blows far water blue out to ~2.2+ and buries reflected distant ruins. Attenuating water reflections strictly
+	// by atmospheric transmittance ext produces exact single-scattered radiative transfer:
+	//   ext * [(1 - F) * waterBody + F * reflColor] + (1 - ext) * inscatter
+	float3 foggedRefl = ApplyHeightFogLayer(reflColor, worldPos, viewDist, hFogType[0], cHFog[0], hFogParam[0], 0);
+	foggedRefl = ApplyHeightFogLayer(foggedRefl, worldPos, viewDist, hFogType[1], cHFog[1], hFogParam[1], 20);
+	foggedRefl = ApplyHeightFogLayer(foggedRefl, worldPos, viewDist, hFogType[2], cHFog[2], hFogParam[2], 40);
+	const float3 stdRefl = lerp(inscatter, foggedRefl, ext);
+	// On water, keep crisp atmospheric transmittance (slightly lifted for far legibility) with zero double-added fog/inscatter
+	const float3 waterRefl = reflColor * lerp(ext, sqrt(ext), 0.35);
+	reflColor = lerp(stdRefl, waterRefl, isWater);
+
+	// Specular occlusion & matching water Fresnel (exact complement of ds-cllrr's (1 - waterF) transmission term)
+	const float3 waterFresnel = saturate(lerp(max(f0, float3(0.055, 0.06, 0.065)), fMax, om2 * om));
+	const float3 effFresnel = lerp(fresnel, waterFresnel, isWater);
+	const float specFade = lerp(smoothstep(0.0015, 0.0045, specMetric), 1.0, max(linoWeight, isWater));
+	const float3 shadedRefl = lerp(reflColor * effFresnel * occWeight, reflColor * effFresnel, specOcc) * occWeight * specFade;
 	const float4 scene = sScene.Load(pix);
 	return float4(max(scene.rgb + max(shadedRefl, 0.0), 0.0), scene.a);
 }

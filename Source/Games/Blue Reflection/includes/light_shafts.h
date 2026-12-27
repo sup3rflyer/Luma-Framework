@@ -28,7 +28,13 @@ namespace LightShafts
       uint64_t last_history_record_frame = 0;
       uint32_t last_history_present_frame = 0;
       bool has_history = false;
+      bool scene_changed_reset = false;
    };
+
+   inline void NotifySceneChanged(DeviceState& state)
+   {
+      state.scene_changed_reset = true;
+   }
 
    inline void RegisterShaders()
    {
@@ -132,7 +138,8 @@ namespace LightShafts
       }
       const uint64_t rec_frame = HDROutput::record_frame_counter.load(std::memory_order_relaxed);
       const uint32_t pres_frame = cb_luma_global_settings.FrameIndex;
-      bool camera_cut = false;
+      bool camera_cut = state.scene_changed_reset;
+      state.scene_changed_reset = false;
       {
          com_ptr<ID3D11Buffer> cb0;
          context->PSGetConstantBuffers(0, 1, &cb0);

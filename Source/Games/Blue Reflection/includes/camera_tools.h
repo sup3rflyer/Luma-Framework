@@ -24,12 +24,16 @@
 //      xmm0 = vertical FOV in radians (multiplied next by 0.5f at +0x1120C50). Supports smooth FOV Offset in degrees.
 //  - Hook 3 (BLUE_REFLECTION.exe+0x86E883, after verifying 26 bytes at +0x86E87E): CameraCFieldMap derives its free-orbit yaw from
 //      S_CAMERA::eye. rax = that eye, [rsp+0x30] = its orbit target. Hands it the eye from before our own changes.
+//  - Hook 4 (BLUE_REFLECTION.exe+0x000AC1DE, after verifying 39 bytes at +0x000AC1D9): CameraCCostume::ApplyInput lower pitch clamp.
+//      The international release changed CameraCCostume's lower pitch initializer (0x01104AC0 -> exe+0x0187F344) from DegToRad(-50)
+//      to DegToRad(0), blocking downward tilt in the Dressing Room Model Viewer. Restores [this+0x324] = -m_maxPitch (-50 deg).
 //  - Not every camera goes through hook 1: battles (CameraCPreset, 0x00865C90) write their pose elsewhere, and menus and loading screens
 //      may have none. Whatever depends on it stops when it stays silent, see "PoseHookFreshness".
 namespace CameraTools
 {
    inline bool free_cam = false;
    inline bool unlock_low_angles = true;    // Dynamically unlocks the game's strict low-angle camera pitch clamp via right stick
+   inline bool restore_dressing_room_tilt = true; // Restores original [-50, +50] deg vertical pitch in Dressing Room Model Viewer (clamped to 0 deg in international release)
    inline bool smooth_follow = true;        // Modern critically-damped camera follow ease-in/ease-out & subtle look-ahead
    inline float smooth_follow_strength = 0.65f; // 0 = off, 1 = cinematic silky follow
    inline bool cutscene_wiggle = false;     // Right stick looks around in cutscenes and glides back to the authored shot on release
@@ -52,12 +56,14 @@ namespace CameraTools
    inline std::atomic<bool> fov_hook_ok = false;
    inline std::atomic<bool> pad_hook_ok = false;
    inline std::atomic<bool> yaw_hook_ok = false;
+   inline std::atomic<bool> costume_pitch_hook_ok = false;
    inline std::atomic<bool> di_kbd_hook_ok = false;
    inline std::atomic<bool> event_check_ok = false;
    inline std::atomic<bool> game_tick_ok = false;  // The game's frame start time (exe+0x1B9BDE8) can be read
    inline std::atomic<bool> invert_flags_ok = false; // The game's Camera X/Y Invert settings (exe+0x1856854 / 0x1856850) can be read
    inline std::atomic<bool> cutscene_sync_active = false;
    inline std::atomic<bool> in_cutscene_last = false;
+   inline std::atomic<bool> in_costume_preview = false;
    inline std::atomic<uint64_t> last_pad_input_ms = 0; // Updated on any real gamepad button/stick/trigger activity
    inline std::atomic<bool> block_game_controller = false;
    using DIKeyboardCallbackFn = HRESULT(*)(HRESULT orig_hr, uint8_t* keys256);
@@ -125,9 +131,11 @@ namespace CameraTools
       safetyhook::MidHook fov_hook;
       safetyhook::MidHook pad_hook;
       safetyhook::MidHook yaw_hook;
+      safetyhook::MidHook costume_pitch_hook;
       safetyhook::InlineHook di_get_state_hook;
       std::mutex di_init_mutex;
       uintptr_t exe_base = 0;
+      float costume_orig_min_pitch = 0.f;
       FnGetEventMgr fn_get_event_mgr = nullptr;
       FnIsEventActive fn_is_event_active = nullptr;
       std::mutex mutex;
@@ -371,63 +379,56 @@ namespace CameraTools
       return false;
    }
 
-   inline bool ReadLivePlayerChestPos(uintptr_t exe_base, float out_chest[3])
+   __declspec(noinline) inline bool TryReadLivePlayerChestPos(uintptr_t exe_base, float out_chest[3]) noexcept
    {
       if (!exe_base) return false;
-      const auto readable = [](uintptr_t addr, size_t len) -> bool
+      __try
       {
-         if (addr < 0x10000u) return false;
-         MEMORY_BASIC_INFORMATION mbi = {};
-         if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) return false;
-         if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
-         const DWORD p = mbi.Protect & 0xFFu;
-         if (p != PAGE_READONLY && p != PAGE_READWRITE && p != PAGE_WRITECOPY &&
-             p != PAGE_EXECUTE_READ && p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY)
-            return false;
-         const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-         return addr <= end && len <= (end - addr);
-      };
-      const uintptr_t world_slot = exe_base + 0x01B6FEB8u;
-      if (!readable(world_slot, 8)) return false;
-      const uintptr_t fmworld = *reinterpret_cast<const uintptr_t*>(world_slot);
-      if (!readable(fmworld + 0x7C0u, 8)) return false;
-      const uintptr_t fmplayer = *reinterpret_cast<const uintptr_t*>(fmworld + 0x7C0u);
-      if (!readable(fmplayer, 0xB8u)) return false;
-      const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(fmplayer);
-      if (vt != exe_base + 0x01371628u) return false; // Verify FMPlayer vtable
-      const auto* const pos = reinterpret_cast<const float*>(fmplayer + 0xA8u);
-      if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return false;
-      out_chest[0] = pos[0];
-      out_chest[1] = pos[1] + 110.f; // Hinako chest/shoulder pivot height
-      out_chest[2] = pos[2];
-      return true;
+         const uintptr_t fmworld = *reinterpret_cast<const uintptr_t*>(exe_base + 0x01B6FEB8u);
+         if (fmworld < 0x10000u) return false;
+         const uintptr_t fmplayer = *reinterpret_cast<const uintptr_t*>(fmworld + 0x7C0u);
+         if (fmplayer < 0x10000u) return false;
+         if (*reinterpret_cast<const uintptr_t*>(fmplayer) != exe_base + 0x01371628u) return false; // Verify FMPlayer vtable
+         const auto* const pos = reinterpret_cast<const float*>(fmplayer + 0xA8u);
+         const float px = pos[0], py = pos[1], pz = pos[2];
+         if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) return false;
+         out_chest[0] = px;
+         out_chest[1] = py + 110.f; // Hinako chest/shoulder pivot height
+         out_chest[2] = pz;
+         return true;
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+   }
+
+   inline bool ReadLivePlayerChestPos(uintptr_t exe_base, float out_chest[3])
+   {
+      return TryReadLivePlayerChestPos(exe_base, out_chest);
    }
 
    // CameraCFieldMap drives both the fixed school rooms and the freely orbiting Common. FieldPreStick (0x0086E540) only feeds
    // the right stick into its rotation when BOTH *(this->[+0x4B8] + 0x54) != 0 AND *(this + 0x4C0) != 0.
    // Its pose call returns to 0x0086DF59, where `this` still sits in the caller's home slot [rsp+0x1D0].
    // Returns 1 = free orbit, 0 = fixed/rail, -1 = unknown (another controller or an unexpected layout).
+   __declspec(noinline) inline int TryReadNativeFreeOrbit(uintptr_t exe_base, uintptr_t hook_rsp) noexcept
+   {
+      if (!exe_base || hook_rsp < 0x10000u) return -1;
+      __try
+      {
+         // Return address is at hook_rsp + 0x48, so the caller's rsp was hook_rsp + 0x50
+         const uintptr_t self = *reinterpret_cast<const uintptr_t*>(hook_rsp + 0x50u + 0x1D0u);
+         if (self < 0x10000u || *reinterpret_cast<const uintptr_t*>(self) != exe_base + 0x013C4C68u) return -1; // CameraCFieldMap vtable
+         if (*reinterpret_cast<const uint8_t*>(self + 0x4C0u) == 0u) return 0;
+         const uintptr_t area = *reinterpret_cast<const uintptr_t*>(self + 0x4B8u);
+         if (area < 0x10000u) return -1;
+         return *reinterpret_cast<const uint8_t*>(area + 0x54u) != 0u ? 1 : 0;
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+   }
+
    inline int ReadNativeFreeOrbit(uintptr_t exe_base, uintptr_t caller_rva, uintptr_t hook_rsp)
    {
       if (!exe_base || caller_rva != 0x0086DF59u) return -1;
-      const auto readable = [](uintptr_t addr, size_t len) -> bool
-      {
-         if (addr < 0x10000u) return false;
-         MEMORY_BASIC_INFORMATION mbi = {};
-         if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) return false;
-         if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
-         const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-         return addr <= end && len <= end - addr;
-      };
-      // Return address is at hook_rsp + 0x48, so the caller's rsp was hook_rsp + 0x50
-      const uintptr_t self_slot = hook_rsp + 0x50u + 0x1D0u;
-      if (!readable(self_slot, 8)) return -1;
-      const uintptr_t self = *reinterpret_cast<const uintptr_t*>(self_slot);
-      if (!readable(self, 0x6DCu) || *reinterpret_cast<const uintptr_t*>(self) != exe_base + 0x013C4C68u) return -1; // CameraCFieldMap vtable
-      if (*reinterpret_cast<const uint8_t*>(self + 0x4C0u) == 0u) return 0;
-      const uintptr_t area = *reinterpret_cast<const uintptr_t*>(self + 0x4B8u);
-      if (!readable(area, 0x55u)) return -1;
-      return *reinterpret_cast<const uint8_t*>(area + 0x54u) != 0u ? 1 : 0;
+      return TryReadNativeFreeOrbit(exe_base, hook_rsp);
    }
 
    // Live in-game Camera X-Invert (0x000B1D20 -> exe+0x1856854) and Camera Y-Invert (0x000B1D30 -> exe+0x1856850) settings.
@@ -450,17 +451,26 @@ namespace CameraTools
 
    // The up vector the game is about to set: 4th argument of its pose call (0x000B3320 saves r9 to [rsp+0x20], [hook_rsp+0x68] by then).
    // The caller being recognised proves the stack layout.
+   __declspec(noinline) inline bool TryReadCameraUp(uintptr_t hook_rsp, float out_up[3]) noexcept
+   {
+      if (hook_rsp < 0x10000u) return false;
+      __try
+      {
+         const auto* const up = *reinterpret_cast<const float* const*>(hook_rsp + 0x68u);
+         if (reinterpret_cast<uintptr_t>(up) < 0x10000u) return false;
+         const float x = up[0], y = up[1], z = up[2];
+         const float len2 = x * x + y * y + z * z;
+         if (!std::isfinite(len2) || len2 < 1e-6f) return false;
+         out_up[0] = x; out_up[1] = y; out_up[2] = z;
+         return true;
+      }
+      __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+   }
+
    inline bool ReadCameraUp(uintptr_t caller_rva, uintptr_t hook_rsp, float out_up[3])
    {
       if (caller_rva == 0) return false;
-      const auto* const up = *reinterpret_cast<const uint8_t* const*>(hook_rsp + 0x68u);
-      if (reinterpret_cast<uintptr_t>(up) < 0x10000u || !VerifyReadableBytes(up, up, 12)) return false;
-      float v[3];
-      std::memcpy(v, up, 12);
-      const float len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-      if (!std::isfinite(len2) || len2 < 1e-6f) return false;
-      std::memcpy(out_up, v, 12);
-      return true;
+      return TryReadCameraUp(hook_rsp, out_up);
    }
 
    // The field camera's current yaw (GetYaw 0x0087C780), pitch (GetPitch 0x0087C370), and native pitch clamp bounds
@@ -541,6 +551,7 @@ namespace CameraTools
          if (ret_addr > s.exe_base && ret_addr - s.exe_base < 0x02005000u)
             caller_rva = ret_addr - s.exe_base;
       }
+      in_costume_preview.store(caller_rva == 0x000AC3F4u, std::memory_order_relaxed);
       const bool in_cutscene = IsNativeCutscene(s, caller_rva);
       in_cutscene_last.store(in_cutscene, std::memory_order_relaxed);
       float live_player_chest[3] = {};
@@ -851,6 +862,20 @@ namespace CameraTools
       live_vfov_rad.store(out_rad, std::memory_order_relaxed);
    }
 
+   // CameraCCostume::ApplyInput (BLUE_REFLECTION.exe+0x000AC1DE) right before `movss xmm0, [rax+0x324]`:
+   // rax = CameraCCostume* this; [rax+0x320] = m_maxPitch (+50 deg), [rax+0x324] = m_minPitch (0 deg in international release).
+   // Mirroring m_maxPitch restores the original [-50, +50] deg vertical pitch range in the Dressing Room Model Viewer.
+   inline void OnCostumePitchHook(safetyhook::Context& ctx)
+   {
+      const ActiveCallGuard guard;
+      if (ctx.rax < 0x10000u) return;
+      auto* const self = reinterpret_cast<uint8_t*>(ctx.rax);
+      const float max_pitch = *reinterpret_cast<const float*>(self + 0x320u);
+      if (!std::isfinite(max_pitch) || max_pitch <= 0.1f || max_pitch >= 1.6f) return;
+      auto& s = Get();
+      *reinterpret_cast<float*>(self + 0x324u) = restore_dressing_room_tilt ? -max_pitch : s.costume_orig_min_pitch;
+   }
+
    // Unified post-backend pad hook at CDX11StandardPad::Update+0x1A3 (BLUE_REFLECTION.exe+0x00DD5683).
    // Runs right after Steam Input, XInput, AND DirectInput8 (DIJOYSTATE2) populate [rdi+0x160..+0x20F]:
    //  1. When FreeCam is active: mutes all axes/POV/buttons so Hinako & game menus receive zero input.
@@ -1070,7 +1095,29 @@ namespace CameraTools
       if (ok_cam && !ok_yaw)
          reshade::log::message(reshade::log::level::warning, "Blue Reflection CameraTools: field camera yaw not hooked, follow smoothing stays off in free-orbit areas");
 
+      // 0x000AC1D9: CameraCCostume::ApplyInput lower pitch clamp (`mov rax, [rsp+0x60]; movss xmm0, [rax+0x324]; comiss xmm0, [rsp+0x24]; jbe +0x13; ...`).
+      // Hooked at 0x000AC1DE (8-byte `movss xmm0, [rax+0x324]`) so [rax+0x324] is updated live before the clamp executes.
+      static constexpr uint8_t kCostumePitchBytes[39] = {
+         0x48, 0x8B, 0x44, 0x24, 0x60, 0xF3, 0x0F, 0x10, 0x80, 0x24, 0x03, 0x00, 0x00,
+         0x0F, 0x2F, 0x44, 0x24, 0x24, 0x76, 0x13, 0x48, 0x8B, 0x44, 0x24, 0x60, 0xF3,
+         0x0F, 0x10, 0x80, 0x24, 0x03, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x44, 0x24, 0x24
+      };
+      bool ok_costume_pitch = false;
+      if (VerifyReadableBytes(base + 0x000AC1D9u, kCostumePitchBytes, sizeof(kCostumePitchBytes)))
+      {
+         s.costume_orig_min_pitch = 0.f;
+         if (VerifyReadableBytes(base + 0x0187F344u, base + 0x0187F344u, sizeof(float)))
+         {
+            const float orig_min = *reinterpret_cast<const float*>(base + 0x0187F344u);
+            if (std::isfinite(orig_min) && orig_min >= -1.6f && orig_min <= 1.6f)
+               s.costume_orig_min_pitch = orig_min;
+         }
+         auto res = safetyhook::MidHook::create(const_cast<uint8_t*>(base + 0x000AC1DEu), OnCostumePitchHook, safetyhook::MidHook::StartDisabled);
+         if (res) { s.costume_pitch_hook = std::move(*res); ok_costume_pitch = static_cast<bool>(s.costume_pitch_hook.enable()); }
+      }
+
       yaw_hook_ok.store(ok_yaw, std::memory_order_release);
+      costume_pitch_hook_ok.store(ok_costume_pitch, std::memory_order_release);
       cam_hook_ok.store(ok_cam, std::memory_order_release);
       fov_hook_ok.store(ok_fov, std::memory_order_release);
       pad_hook_ok.store(ok_pad, std::memory_order_release);
@@ -1149,6 +1196,7 @@ namespace CameraTools
       pose_hook_active.store(active, std::memory_order_relaxed);
       if (active) return true;
       in_cutscene_last.store(false, std::memory_order_relaxed);
+      in_costume_preview.store(false, std::memory_order_relaxed);
       free_cam = false; // Also if the overlay or the dev tools turned it on
       s.wait_freecam_combo_release = false;
       block_game_controller.store(false, std::memory_order_release);
@@ -1297,6 +1345,7 @@ namespace CameraTools
       if (s.fov_hook) (void)s.fov_hook.disable();
       if (s.pad_hook) (void)s.pad_hook.disable();
       if (s.yaw_hook) (void)s.yaw_hook.disable();
+      if (s.costume_pitch_hook) (void)s.costume_pitch_hook.disable();
       if (s.di_get_state_hook) (void)s.di_get_state_hook.disable();
       const uint64_t deadline = GetTickCount64() + 50u;
       while (active_calls.load(std::memory_order_acquire) != 0u && GetTickCount64() < deadline)
@@ -1305,7 +1354,9 @@ namespace CameraTools
       s.fov_hook = {};
       s.pad_hook = {};
       s.yaw_hook = {};
+      s.costume_pitch_hook = {};
       s.di_get_state_hook = {};
+      costume_pitch_hook_ok.store(false, std::memory_order_release);
       di_kbd_hook_ok.store(false, std::memory_order_release);
       if (s.xinput_dll) { FreeLibrary(s.xinput_dll); s.xinput_dll = nullptr; s.xinput_get_state = nullptr; }
    }

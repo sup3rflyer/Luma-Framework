@@ -54,8 +54,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
    float2 octN; float f0Max; bool isCharaSurf; float gloss;
    DXR_UnpackHalfNormal(tHalfNormal.Load(int3(id.xy, 0)), octN, f0Max, isCharaSurf, gloss);
-   // Respect Gust's matte/diffused art direction: skip ultra-matte and near-matte non-dielectric surfaces cleanly
-   if (gloss < 0.025 || (gloss < 0.06 && f0Max < 0.04))
+   // Respect Gust's matte/diffused art direction: skip only true zero-contribution matte surfaces (gloss 0.042..0.06 fades smoothly via matteFade & fresnelFade below!)
+   if (gloss < 0.025 || (gloss < 0.042 && f0Max < 0.015))
    {
       uReflOut[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
       uReflHitT[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -77,7 +77,7 @@ void main(uint3 id : SV_DispatchThreadID)
    float linoWeight = (!isCharaSurf && !isWater)
       ? smoothstep(0.78, 0.90, worldN.y) * smoothstep(0.025, 0.042, gloss) * (1.0 - smoothstep(0.10, 0.15, gloss)) * smoothstep(0.025, 0.050, f0Max)
       : 0.0;
-   const float maxCamDist = isWater ? 28000.0 : 12000.0;
+   const float maxCamDist = isWater ? 100000.0 : 12000.0;
    // Skip distant fogged horizon/mountain backdrop to prevent 24-bit depth-precision self-intersection zebra stripes & save rays
    if (camDist > maxCamDist)
    {
@@ -85,15 +85,15 @@ void main(uint3 id : SV_DispatchThreadID)
       uReflHitT[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
       return;
    }
-   float farFade = 1.0 - smoothstep(isWater ? 19000.0 : 8500.0, maxCamDist, camDist);
+   float farFade = 1.0 - smoothstep(isWater ? 65000.0 : 8500.0, maxCamDist, camDist);
 
    float3 V = normalize(vEye.xyz - worldPos);
    float ndotv = max(dot(worldN, V), 0.001);
 
    // Match mrlr's Fresnel reflectance mask without hole-punching textured frosted glass (f0~0.039-0.059, gloss~0.21):
-   // Only hard-skip truly dead matte surfaces (f0 < 0.022 at low grazing); low-f0 matte walls (f0~0.027) fade smoothly below.
+   // Skip dead matte bark/rock/dirt (f0 < 0.012 at weak grazing) as well as non-dielectric matte walls.
    float fresnelMax = lerp(f0Max, max(gloss, f0Max), pow(1.0 - ndotv, 5.0));
-   if (max(f0Max, fresnelMax * 0.32) < 0.024 && gloss < 0.35)
+   if ((max(f0Max, fresnelMax * 0.32) < 0.024 && gloss < 0.35) || (f0Max < 0.012 && fresnelMax < 0.055 && gloss < 0.30))
    {
       uReflOut[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
       uReflHitT[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -104,16 +104,17 @@ void main(uint3 id : SV_DispatchThreadID)
    float3 origin = worldPos + worldN * originBias;
 
    uint frameIdx = uint(litCol0.w);
-   // One ray is only enough where the ray is deterministic (exact mirror, water). Every randomly sampled lobe gets the full count,
-   // glossy ones included: at 1 spp their hits flip between near and far surfaces each frame and boil.
-   uint spp = (roughness < 0.02 || isWater || fresnelMax < 0.03) ? 1u : clamp(uint(jitterAndMisc.w), 1u, 2u);
+   // Full 2 spp on waxed school linoleum & frosted classroom glass doors (the only broad rough lobes prone to 1-spp boiling);
+   // 1 spp on exact mirrors/water (deterministic) and on wet Common rocks/crystals/walls where ReBLUR SVGF denoises cleanly.
+   const bool need2Spp = !isWater && roughness >= 0.02 && (linoWeight > 0.05 || frostedW > 0.05);
+   uint spp = need2Spp ? clamp(uint(jitterAndMisc.w), 1u, 2u) : 1u;
    float3 sunDir = normalize(-litDir0.xyz);
    float3 reflSunCol = litCol0.rgb;
    float sunLum = dot(max(reflSunCol, 0.0), float3(0.2126, 0.7152, 0.0722));
    if (sunLum > 1.8) reflSunCol *= (1.8 + (sunLum - 1.8) / (1.0 + (sunLum - 1.8) * 0.5)) / max(sunLum, 1e-4);
    float3 reflFillCol = min(max(litCol1.rgb, 0.0), 1.5);
    int2 halfDim = max(int2(rtDim), int2(1, 1));
-   float rayTMax = isWater ? 32000.0 : min(15000.0, 8000.0 / (0.25 + roughness));
+   float rayTMax = isWater ? 120000.0 : min(15000.0, 8000.0 / (0.25 + roughness));
 
    float3 colorSum = 0.0;
    float hitSum = 0.0;
@@ -163,9 +164,9 @@ void main(uint3 id : SV_DispatchThreadID)
       // run the bindless alpha-test loop so sunset sky shines cleanly through individual leaf gaps!
       RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
       q.TraceRayInline(gTLAS, RAY_FLAG_NONE, 0xFF, ray);
-      // Candidates don't arrive front to back, so a hedge is tested card by card until the closest leaf is known: in the Courtyard a ray through
-      // the hedges meets 37 cards at the median, 174 at the 99th percentile and 237 at most. This is only a guard against a runaway loop
-      const uint kMaxAlphaTests = 512u;
+      // Candidates don't arrive front to back: clear mirror/water glass keeps 64 cutout tests for crisp hedge silhouettes,
+      // while glossy/rough reflection cones saturate quickly through dense forest canopies (24 / 12 tests cuts warp divergence sharply).
+      const uint kMaxAlphaTests = (sampleRough < 0.08) ? 64u : (sampleRough < 0.25 ? 24u : 12u);
       uint alphaIters = 0u;
       while (q.Proceed())
       {
@@ -255,7 +256,7 @@ void main(uint3 id : SV_DispatchThreadID)
          float baseCharaGlossFade = isChara ? smoothstep(0.06, 0.16, gloss) : lerp(0.55, 1.0, smoothstep(0.04, 0.16, gloss));
          float charaGlossFade = lerp(baseCharaGlossFade, 0.90, linoWeight);
          float roughFade = isWater
-            ? (1.0 - smoothstep(14000.0, 32000.0, hitT))
+            ? (1.0 - smoothstep(55000.0, 120000.0, hitT))
             : ((1.0 - smoothstep(1800.0, 8000.0, hitT * (0.25 + lerp(roughness, 0.42, linoWeight)))) * charaGlossFade);
          if (roughFade <= 0.001) continue;
 
@@ -279,7 +280,7 @@ void main(uint3 id : SV_DispatchThreadID)
                   float3 screenPos = DXR_WorldPos(jitteredHitUV, sceneZ);
                   float hitCamDist = length(hitPos - vEye.xyz);
                   float worldErr = length(screenPos - hitPos);
-                  float errTol = clamp(hitCamDist * 0.035, 8.0, 65.0) * (isChara ? 0.5 : 1.0);
+                  float errTol = clamp(hitCamDist * 0.035, 8.0, isWater ? 260.0 : 65.0) * (isChara ? 0.5 : 1.0);
                   float errFade = 1.0 - smoothstep(errTol * 0.45, errTol * 1.45, worldErr);
 
                   // Soft screen-border feathering eliminates hard edge pops on side glass doors & corridors
@@ -302,11 +303,11 @@ void main(uint3 id : SV_DispatchThreadID)
                         screenRad = max(rawScreen, 0.0);
                         float lum = dot(screenRad, float3(0.2126, 0.7152, 0.0722));
                         if (lum > 6.0) screenRad *= 6.0 / lum;
-                        // On shaded textured 3D static walls/props, gently cap screen-space mixing so foreground character occlusion
-                        // silhouettes can never carve a sharp screen-space cutout onto reflected far walls, while bright sunlit
-                        // patches, windows, lamps, and glowing Common crystals (lum > 0.35) retain 100% screen radiance!
+                        // On smooth/linoleum shaded walls (sampleRough < 0.25 or linoleum), gently cap screen-space mixing so foreground character
+                        // occlusion silhouettes can never carve a sharp screen-space cutout onto reflected far walls; rough surfaces (>= 0.25)
+                        // blur wide enough that direct screen radiance is spotless and skips the expensive 3D fallback + sun shadow ray!
                         bool hasBindless3D = (!isChara && metaFull.geoInfo.x != 0xFFFFFFFFu && (metaFull.geoInfo.z & 1u) != 0u && metaFull.geoInfo.y > 0u && metaFull.geoInfo.y < 1024u);
-                        if (hasBindless3D)
+                        if (hasBindless3D && (sampleRough < 0.25 || linoWeight > 0.05))
                            screenWeight *= lerp(0.55, 1.0, smoothstep(0.30, 1.10, lum));
                      }
                      else
@@ -435,13 +436,18 @@ void main(uint3 id : SV_DispatchThreadID)
                }
             }
 
-            RayDesc sray;
-            sray.Origin = hitPos + (hasHitN ? hitWorldN * 1.2 : float3(0.0, 0.0, 0.0)) + sunDir * 1.5;
-            sray.Direction = sunDir;
-            sray.TMin = 0.5;
-            sray.TMax = 10000.0;
-            float sunBlockerT;
-            float sunVis = DXR_SunRayBlocked(gTLAS, tInstMeta, tTriAttr, tDynSubmeshes, sray, RAY_FLAG_NONE, 0.0035, 2.5, sunBlockerT) ? 0.0 : 1.0;
+            float sunVis = 0.0;
+            if (sunLum > 0.04 && (isChara || !hasHitN || dot(hitWorldN, sunDir) > -0.15))
+            {
+               RayDesc sray;
+               sray.Origin = hitPos + (hasHitN ? hitWorldN * 1.2 : float3(0.0, 0.0, 0.0)) + sunDir * 1.5;
+               sray.Direction = sunDir;
+               sray.TMin = 0.5;
+               sray.TMax = 3500.0;
+               float sunBlockerT;
+               const uint sunAlphaCap = (sampleRough < 0.12) ? 24u : 8u;
+               sunVis = DXR_SunRayBlocked(gTLAS, tInstMeta, tTriAttr, tDynSubmeshes, sray, RAY_FLAG_NONE, 0.006, 3.0, sunBlockerT, sunAlphaCap) ? 0.0 : 1.0;
+            }
 
             if (isChara)
             {
@@ -490,6 +496,40 @@ void main(uint3 id : SV_DispatchThreadID)
          colorSum += hitRad * roughFade;
          hitSum += roughFade;
          hitTSum += hitT * roughFade;
+      }
+      else if (isWater && ray.Direction.y > 0.005)
+      {
+         // Water sky-miss: project the escaped sky ray onto tSceneColor when it lands on an unoccluded sky pixel
+         // (depth >= 0.99999), reflecting the real live skyplane, clouds & sunset gradient so distant buildings
+         // silhouette sharply against bright sky instead of vanishing into the dim pre-baked cubemap.
+         float3 skyPt = origin + ray.Direction * 50000.0;
+         float4 sClip = mul(float4(skyPt, 1.0), mW2P);
+         if (sClip.w > 0.01)
+         {
+            float3 sNdc = sClip.xyz / sClip.w;
+            float2 sUV = float2(sNdc.x * 0.5 + 0.5, 0.5 - sNdc.y * 0.5);
+            float2 jUV = sUV + jitterAndMisc.xy / screenSize.xy;
+            if (all(jUV > 0.002) && all(jUV < 0.998) && sNdc.z > 0.0)
+            {
+               int2 sPx = clamp(int2(jUV * screenSize.zw), int2(0, 0), halfDim - 1);
+               float sZ = tHalfDepth.Load(int3(sPx, 0));
+               if (sZ >= 0.99999)
+               {
+                  float3 rawSky = tSceneColor.SampleLevel(sLinear, jUV, 0).rgb;
+                  if (all(isfinite(rawSky)))
+                  {
+                     float3 skyRad = max(rawSky, 0.0);
+                     float sLum = dot(skyRad, float3(0.2126, 0.7152, 0.0722));
+                     if (sLum > 1.6) skyRad *= 1.6 / sLum;
+                     float sEdge = min(min(jUV.x, 1.0 - jUV.x), min(jUV.y, 1.0 - jUV.y));
+                     float sWeight = smoothstep(0.002, 0.075, sEdge);
+                     colorSum += skyRad * (0.85 * sWeight);
+                     hitSum += sWeight;
+                     hitTSum += 65000.0 * sWeight;
+                  }
+               }
+            }
+         }
       }
    }
 
